@@ -24,6 +24,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <sodium.h>
 #include <string>
@@ -121,13 +122,15 @@ inline auto base64url_encode(std::string_view bytes) -> std::string {
     return out;
 }
 
-// Strict: no padding, no whitespace, no characters outside the alphabet, no stray trailing bits.
+// Strict URL-safe base64 without padding (alphabet, padding, whitespace and trailing-bit checks via libsodium).
 inline auto base64url_decode(std::string_view text) -> std::optional<std::string> {
     std::string out((text.size() / 4 * 3) + 3, '\0');
     std::size_t len = 0;
+    const char* end = nullptr;
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
     if (sodium_base642bin(reinterpret_cast<unsigned char*>(out.data()), out.size(), text.data(), text.size(), nullptr,
-                          &len, nullptr, sodium_base64_VARIANT_URLSAFE_NO_PADDING) != 0) {
+                          &len, &end, sodium_base64_VARIANT_URLSAFE_NO_PADDING) != 0 ||
+        end != std::to_address(text.end())) {
         return std::nullopt;
     }
     out.resize(len);

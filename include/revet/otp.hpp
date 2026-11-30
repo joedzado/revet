@@ -14,6 +14,8 @@
 #include <chrono>
 #include <cstdint>
 #include <format>
+#include <limits>
+#include <list>
 #include <map>
 #include <mutex>
 #include <string>
@@ -28,7 +30,18 @@ inline auto base32_decode(std::string_view text) -> std::string {
     std::string out;
     std::uint32_t buffer = 0;
     int bits = 0;
+    bool seen_padding = false;
     for (const char raw : text) {
+        if (raw == ' ' || raw == '\t' || raw == '\r' || raw == '\n') {
+            continue;
+        }
+        if (raw == '=') {
+            seen_padding = true;
+            continue;
+        }
+        if (seen_padding) {
+            return {};
+        }
         const char c = (raw >= 'a' && raw <= 'z') ? static_cast<char>(raw - 'a' + 'A') : raw;
         std::uint32_t value = 0;
         if (c >= 'A' && c <= 'Z') {
@@ -36,7 +49,7 @@ inline auto base32_decode(std::string_view text) -> std::string {
         } else if (c >= '2' && c <= '7') {
             value = static_cast<std::uint32_t>(c - '2') + 26;
         } else {
-            continue; // padding and spaces
+            return {};
         }
         buffer = (buffer << 5U) | value;
         bits += 5;
@@ -69,12 +82,18 @@ inline auto base32_encode(std::string_view bytes) -> std::string {
 }
 
 inline auto now_step(std::chrono::system_clock::time_point t = std::chrono::system_clock::now()) -> std::uint64_t {
-    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count()) /
-           30;
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+    if (secs <= 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(secs) / 30;
 }
 
 // 6 digits for the 30-second step `counter`. `secret` is raw bytes (base32_decode it first).
 inline auto code(std::string_view secret, std::uint64_t counter) -> std::string {
+    if (secret.empty()) {
+        return {};
+    }
     std::string message(8, '\0');
     for (int i = 7; i >= 0; --i) {
         message.at(static_cast<std::size_t>(i)) = static_cast<char>(counter & 0xFFU);
@@ -92,10 +111,24 @@ inline auto code(std::string_view secret, std::uint64_t counter) -> std::string 
 // The step `code` matches, allowing one step of clock drift either way; 0 if none.
 inline auto matching_step(std::string_view secret, std::string_view submitted,
                           std::uint64_t now = now_step()) -> std::uint64_t {
-    const auto steps = std::to_array<std::uint64_t>({now - 1, now, now + 1});
-    const auto* const match = std::ranges::find_if(
-        steps, [&](std::uint64_t step) -> bool { return crypto::secure_eq(code(secret, step), submitted); });
-    return match == steps.end() ? 0 : *match;
+    if (secret.empty() || submitted.size() != 6) {
+        return 0;
+    }
+    const std::array<std::uint64_t, 3> steps = {
+        now > 1 ? now - 1 : 0,
+        now,
+        now < std::numeric_limits<std::uint64_t>::max() ? now + 1 : 0,
+    };
+    std::uint64_t matched = 0;
+    for (const std::uint64_t step : steps) {
+        if (step == 0) {
+            continue;
+        }
+        if (crypto::secure_eq(code(secret, step), submitted) && matched == 0) {
+            matched = step;
+        }
+    }
+    return matched;
 }
 
 // Accepts each code once: a code seen at or before the last accepted step is refused.
@@ -119,40 +152,110 @@ private:
 // After `max_failures` failures for a key, that key is locked for `lockout`.
 class Throttle {
 public:
-    Throttle(int max_failures, std::chrono::seconds lockout) : max_(max_failures), lockout_(lockout) {}
+    Throttle(int max_failures, std::chrono::seconds lockout) : max_(std::max(1, max_failures)), lockout_(lockout) {}
 
     auto locked(const std::string& key) -> bool {
         const std::scoped_lock lock(mu_);
-        const auto it = entries_.find(key);
-        return it != entries_.end() && it->second.until > std::chrono::steady_clock::now();
+        const auto it = index_.find(key);
+        return it != index_.end() && it->second->until > std::chrono::steady_clock::now();
     }
     void fail(const std::string& key) {
         const std::scoped_lock lock(mu_);
-        // Keys can be attacker-chosen (usernames), so don't let the map grow without bound.
-        if (entries_.size() >= 10000) {
-            const auto now = std::chrono::steady_clock::now();
-            std::erase_if(entries_, [&](const auto& kv) -> auto { return kv.second.until <= now; });
+        const auto now = std::chrono::steady_clock::now();
+        if (const auto it = index_.find(key); it != index_.end()) {
+            const auto node = it->second;
+            node->last_seen = now;
+            if (node->is_locked) {
+                if (node->until > now) {
+                    return; // already locked; preserve expiry ordering in locked_lru_
+                }
+                node->is_locked = false;
+                node->failures = 0;
+                unlocked_lru_.splice(unlocked_lru_.begin(), locked_lru_, node);
+            } else {
+                unlocked_lru_.splice(unlocked_lru_.begin(), unlocked_lru_, node);
+            }
+            if (++node->failures >= max_) {
+                node->until = now + lockout_;
+                node->failures = 0;
+                node->is_locked = true;
+                locked_lru_.splice(locked_lru_.begin(), unlocked_lru_, node);
+            }
+            return;
         }
-        auto& e = entries_[key];
-        if (++e.failures >= max_) {
-            e.until = std::chrono::steady_clock::now() + lockout_;
+
+        evict_if_full(now);
+        Entry e{.key = key, .failures = 1, .until = {}, .last_seen = now, .is_locked = false};
+        if (e.failures >= max_) {
+            e.until = now + lockout_;
             e.failures = 0;
+            e.is_locked = true;
+            locked_lru_.push_front(std::move(e));
+            index_.emplace(locked_lru_.front().key, locked_lru_.begin());
+        } else {
+            unlocked_lru_.push_front(std::move(e));
+            index_.emplace(unlocked_lru_.front().key, unlocked_lru_.begin());
         }
     }
     void reset(const std::string& key) {
         const std::scoped_lock lock(mu_);
-        entries_.erase(key);
+        const auto it = index_.find(key);
+        if (it == index_.end()) {
+            return;
+        }
+        const auto node = it->second;
+        const bool was_locked = node->is_locked;
+        index_.erase(it);
+        if (was_locked) {
+            locked_lru_.erase(node);
+        } else {
+            unlocked_lru_.erase(node);
+        }
     }
 
 private:
+    static constexpr std::size_t k_max_entries = 10000;
+
     struct Entry {
+        std::string key;
         int failures = 0;
         std::chrono::steady_clock::time_point until;
+        std::chrono::steady_clock::time_point last_seen;
+        bool is_locked = false;
     };
+
+    void evict_if_full(std::chrono::steady_clock::time_point now) {
+        // Drop any expired lockouts from the tail (locked_lru_ is ordered by expiry).
+        while (!locked_lru_.empty() && locked_lru_.back().until <= now) {
+            index_.erase(locked_lru_.back().key);
+            locked_lru_.pop_back();
+        }
+        // Drop idle unlocked entries from the tail.
+        while (index_.size() >= k_max_entries && !unlocked_lru_.empty() &&
+               (now - unlocked_lru_.back().last_seen) >= lockout_) {
+            index_.erase(unlocked_lru_.back().key);
+            unlocked_lru_.pop_back();
+        }
+        // Hard cap: evict oldest unlocked entry first; only evict an active lockout if every slot is locked.
+        while (index_.size() >= k_max_entries) {
+            if (!unlocked_lru_.empty()) {
+                index_.erase(unlocked_lru_.back().key);
+                unlocked_lru_.pop_back();
+            } else if (!locked_lru_.empty()) {
+                index_.erase(locked_lru_.back().key);
+                locked_lru_.pop_back();
+            } else {
+                break;
+            }
+        }
+    }
+
     std::mutex mu_;
     int max_;
     std::chrono::seconds lockout_;
-    std::map<std::string, Entry> entries_;
+    std::list<Entry> unlocked_lru_;
+    std::list<Entry> locked_lru_;
+    std::map<std::string, std::list<Entry>::iterator> index_;
 };
 
 } // namespace web::otp

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@
 #include <functional>
 #include <optional>
 #include <sodium.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -48,17 +50,18 @@ struct Config {
 inline auto config() -> Config& {
     static Config cfg = [] -> Config {
         Config c;
-        const auto from_env = [](const char* name, std::chrono::seconds& out) -> void {
+        const auto from_env = [](const char* name, std::chrono::seconds& out, long max_seconds) -> void {
             if (const char* v = std::getenv(name); v != nullptr) {
+                errno = 0;
                 char* end = nullptr;
                 const long n = std::strtol(v, &end, 10);
-                if (end != v && *end == '\0' && n > 0) {
-                    out = std::chrono::seconds(n);
+                if (errno != ERANGE && end != v && *end == '\0' && n > 0) {
+                    out = std::chrono::seconds(std::min(n, max_seconds));
                 }
             }
         };
-        from_env("REVET_ACCESS_TTL_SECONDS", c.access_ttl);
-        from_env("REVET_REFRESH_TTL_SECONDS", c.refresh_ttl);
+        from_env("REVET_ACCESS_TTL_SECONDS", c.access_ttl, 30L * 24 * 3600);
+        from_env("REVET_REFRESH_TTL_SECONDS", c.refresh_ttl, 365L * 24 * 3600);
         return c;
     }();
     return cfg;
@@ -213,6 +216,9 @@ inline auto parse_refresh_token(std::string_view token) -> std::optional<ParsedR
 }
 
 inline auto make_access_token(const Principal& p, long long expires_at) -> std::string {
+    if (p.user_id.empty() || p.user_id.contains('|') || p.session_id.contains('|')) {
+        throw std::invalid_argument("auth: user_id and session_id must not contain '|'");
+    }
     return web::crypto::encrypt(std::string(k_access_tag) + "|" + p.user_id + "|" + p.session_id + "|" +
                                 std::to_string(expires_at));
 }

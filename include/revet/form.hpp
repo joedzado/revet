@@ -1,6 +1,8 @@
 #pragma once
 #include "html.hpp"
 
+#include "css.hpp"
+
 #include <optional>
 #include <string>
 #include <string_view>
@@ -18,7 +20,8 @@ struct Email {
     static constexpr const char* inputmode = "email";
     static constexpr const char* autocomplete = "email";
     static constexpr const char* label = "Email";
-    static constexpr ctll::fixed_string regex_pattern = "[^@]+@[^@]+\\.[a-zA-Z]+";
+    static constexpr ctll::fixed_string regex_pattern =
+        "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.[a-zA-Z]{2,}";
     static constexpr bool has_regex = true;
     static constexpr bool is_textarea = false;
 };
@@ -172,10 +175,10 @@ struct Field {
     std::string value;
     std::string name;
     std::string error;
-    const html::css_class* _style = nullptr;
+    std::optional<html::css_class> _style;
 
     Field() = default;
-    explicit Field(const html::css_class& s) : _style(&s) {}
+    explicit Field(const html::css_class& s) : _style(s) {}
 
     void validate(bool required) {
         error.clear();
@@ -208,7 +211,7 @@ struct Field {
     operator html::Node() const {
         // NOLINTEND(*-explicit-constructor)
         std::string class_attr;
-        if (_style != nullptr) {
+        if (_style.has_value()) {
             html::detail::style_registry()[_style->name] = _style->rules;
             for (const auto& [sel, r] : _style->pseudo) {
                 html::detail::style_registry()[_style->name + sel] = r;
@@ -227,14 +230,17 @@ struct Field {
             extra += std::format(" style=\"border-color:{}\"", k_error_color);
         }
 
+        const std::string escaped_name = sanitize::html_escape(name);
         html::Node input_node;
         if constexpr (FieldType::is_textarea) {
-            input_node = html::Node{html::raw_tag{}, "<textarea name=\"" + name + R"(" rows="5")" + class_attr + extra +
-                                                         ">" + sanitize::html_escape(value) + "</textarea>"};
+            input_node = html::Node{html::raw_tag{}, "<textarea name=\"" + escaped_name + R"(" rows="5")" + class_attr +
+                                                         extra + ">" + sanitize::html_escape(value) + "</textarea>"};
         } else {
+            const std::string escaped_value =
+                std::string_view(FieldType::input_type) == "password" ? std::string{} : sanitize::html_escape(value);
             input_node = html::Node{html::raw_tag{},
                                     std::format(R"(<input type="{}" name="{}" value="{}"{}{}>)", FieldType::input_type,
-                                                name, sanitize::html_escape(value), class_attr, extra)};
+                                                escaped_name, escaped_value, class_attr, extra)};
         }
 
         html::Node error_node;

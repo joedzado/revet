@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <string_view>
 
 // ── i18n:: compile-time string table ──────────────────────────────────────────
@@ -13,6 +14,8 @@ namespace i18n {
 
 namespace detail {
 // The current request's locale, as an index into the generated locale list.
+// Note: thread_local works for sync handlers; async coroutine propagation across
+// threads requires web.hpp integration.
 inline auto locale_idx() -> int& {
     thread_local int idx = 0;
     return idx;
@@ -21,9 +24,12 @@ inline auto locale_idx() -> int& {
 
 template<int N>
 struct Str {
-    std::array<std::string_view, N> data;
+    static_assert(N > 0, "i18n::Str requires at least one locale");
+    std::array<std::string_view, static_cast<std::size_t>(N)> data;
     [[nodiscard]] auto get() const -> std::string_view {
-        return data.at(detail::locale_idx());
+        const int idx = detail::locale_idx();
+        const auto safe = (idx >= 0 && idx < N) ? static_cast<std::size_t>(idx) : std::size_t{0};
+        return data.at(safe);
     }
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, translated strings are passed directly as text
     operator std::string_view() const {

@@ -162,6 +162,9 @@ auto parse_auth_data(std::string_view d) -> std::expected<AuthData, Error> {
 }
 
 auto check_flags_and_rp(const Config& cfg, const AuthData& a) -> std::optional<Error> {
+    if (cfg.rp_id.empty()) {
+        return Error::wrong_rp_id;
+    }
     const auto expected = sha256(cfg.rp_id);
     if (!web::crypto::secure_eq(a.rp_id_hash, as_view(expected))) {
         return Error::wrong_rp_id;
@@ -331,6 +334,9 @@ auto verify_assertion(const Config& cfg, std::string_view challenge, std::string
     auto data = parse_auth_data(authenticator_data);
     if (!data) {
         return std::unexpected(data.error());
+    }
+    if ((data->flags & k_flag_at) != 0) {
+        return std::unexpected(Error::bad_auth_data);
     }
     if (const auto bad = check_flags_and_rp(cfg, *data)) {
         return std::unexpected(*bad);

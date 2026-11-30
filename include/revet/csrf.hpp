@@ -2,7 +2,9 @@
 
 #include "web.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
 #include <string>
 #include <vector>
 
@@ -13,13 +15,53 @@ namespace web::csrf {
 static constexpr std::string_view k_field_name = "csrf_token";
 static constexpr std::string_view k_cookie_name = "_csrf";
 static constexpr std::string_view k_header_name = "x-csrf-token";
+static constexpr std::string_view k_domain_prefix = "csrf:";
 
 inline auto generate_token() -> std::string {
+    web::crypto::init();
     std::array<unsigned char, 32> buf{};
     randombytes_buf(buf.data(), buf.size());
     std::vector<char> hex((buf.size() * 2) + 1);
     sodium_bin2hex(hex.data(), hex.size(), buf.data(), buf.size());
     return {hex.data()};
+}
+
+inline auto seal_cookie(std::string_view raw_token) -> std::string {
+    std::string payload;
+    payload.reserve(k_domain_prefix.size() + raw_token.size());
+    payload += k_domain_prefix;
+    payload += raw_token;
+    return web::crypto::encrypt(payload);
+}
+
+// Recover the plaintext CSRF token from an encrypted cookie value. Returns
+// "" if decryption fails — which is exactly what we want a subdomain
+// attacker, who lacks REVET_COOKIE_KEY, to see when they try to forge a
+// cookie. The decryption is AEAD (XChaCha20-Poly1305) so tampering also
+// fails closed.
+inline auto unseal_cookie(std::string_view sealed) -> std::string {
+    if (sealed.empty()) {
+        return "";
+    }
+    std::string plain = web::crypto::decrypt(sealed);
+    if (plain.empty()) {
+        return "";
+    }
+    if (plain.starts_with(k_domain_prefix)) {
+        const std::string_view tok = std::string_view(plain).substr(k_domain_prefix.size());
+        if (tok.size() != 64 ||
+            !std::ranges::all_of(tok, [](unsigned char c) -> bool { return std::isxdigit(c) != 0; })) {
+            return "";
+        }
+        return std::string(tok);
+    }
+    // Backwards compatibility for legacy unprefixed tokens (e.g. unit tests);
+    // still rejects structured/packed state cookies containing delimiters or control chars.
+    if (!std::ranges::all_of(plain,
+                             [](unsigned char c) -> bool { return std::isalnum(c) != 0 || c == '-' || c == '_'; })) {
+        return "";
+    }
+    return plain;
 }
 
 struct CsrfToken {
@@ -36,14 +78,18 @@ inline auto current_token() -> std::string {
     return "";
 }
 
-// Safe version: reads ctx first, falls back to the incoming request cookie.
+// Safe version: reads ctx first, then req's minted token (for first-visit async handlers),
+// then falls back to the incoming request cookie.
 // Use this inside async handlers or layouts called from coroutines.
 inline auto token_from(const Request& req) -> std::string {
     auto tok = current_token();
     if (!tok.empty()) {
         return tok;
     }
-    return web::crypto::decrypt(req.cookies.get(k_cookie_name));
+    if (!req.csrf_token.empty()) {
+        return req.csrf_token;
+    }
+    return unseal_cookie(req.cookies.get(k_cookie_name));
 }
 
 inline auto field(const Request& req) -> html::Node {
@@ -60,22 +106,10 @@ inline auto htmx_headers(const Request& req) -> html::Node {
     return html::attr("hx-headers", std::format(R"({{"{}":"{}"}})", k_header_name, tok));
 }
 
-// Recover the plaintext CSRF token from an encrypted cookie value. Returns
-// "" if decryption fails — which is exactly what we want a subdomain
-// attacker, who lacks REVET_COOKIE_KEY, to see when they try to forge a
-// cookie. The decryption is AEAD (XChaCha20-Poly1305) so tampering also
-// fails closed.
-inline auto unseal_cookie(std::string_view sealed) -> std::string {
-    if (sealed.empty()) {
-        return "";
-    }
-    return web::crypto::decrypt(sealed);
-}
-
 // Middleware that ensures a CSRF token exists in cookies and validates it
 // for state-changing requests.
 //
-// Cookie format: AEAD(raw_token). The raw token is what's emitted into
+// Cookie format: AEAD("csrf:" + raw_token). The raw token is what's emitted into
 // forms / hx-headers; the cookie holds the sealed (encrypted+authenticated)
 // version. This means:
 //   - A subdomain attacker without REVET_COOKIE_KEY can't forge a valid
@@ -98,10 +132,11 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
         raw_token = generate_token();
     }
 
-    // Store the *raw* token in context — that's what gets rendered into
-    // forms and request headers.
+    // Store the *raw* token in context and on the request (so async handlers
+    // that resume on another I/O thread can still read a freshly minted token).
     auto& ctx = Context::current();
     ctx.states[typeid(CsrfToken)] = CsrfToken{.value = raw_token};
+    req.csrf_token = raw_token;
 
     // Validate for state-changing methods.
     if (req.method == Method::POST || req.method == Method::PUT || req.method == Method::PATCH ||
@@ -130,7 +165,7 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
     // Set (or refresh) the sealed cookie if we minted a new token or the
     // existing cookie was unparseable.
     if (need_rotate) {
-        resp.cookies[k_cookie_name] = web::crypto::encrypt(raw_token);
+        resp.cookies[k_cookie_name] = seal_cookie(raw_token);
     }
 
     return resp;

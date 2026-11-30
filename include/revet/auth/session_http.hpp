@@ -97,6 +97,9 @@ template<typename Open>
 auto logout_all(const web::Request& /*req*/, Open open) -> web::Response {
     const auto& who = web::api::principal<tokens::Principal>();
     auto h = open();
+    if (!tokens::session_active(h, who.session_id)) {
+        return web::api::error(web::status::unauthorized, "unauthorized");
+    }
     const auto n = tokens::revoke_all(h, who.user_id);
     revet::json::Writer w;
     w.object().key("ok").value(true).key("signed_out").value(static_cast<long long>(n)).end();
@@ -132,6 +135,12 @@ template<typename Open>
 auto delete_account(const web::Request& /*req*/, Open open) -> web::Response {
     const auto& who = web::api::principal<tokens::Principal>();
     auto h = open();
+    if (!user_exists(h, who.user_id)) {
+        return web::api::error(web::status::not_found, "not_found");
+    }
+    if (!tokens::session_active(h, who.session_id)) {
+        return web::api::error(web::status::unauthorized, "unauthorized");
+    }
     if (!delete_user(h, who.user_id)) {
         return web::api::error(web::status::not_found, "not_found");
     }

@@ -1,4 +1,5 @@
 #include <format>
+#include <limits>
 #include <memory>
 #include <revet/json.hpp>
 #include <simdjson.h>
@@ -84,7 +85,11 @@ Value::operator int32_t() {
     if (num.error() != 0U) {
         throw ParseError("Expected integer");
     }
-    return static_cast<int32_t>(num.value());
+    const int64_t val = num.value();
+    if (val < std::numeric_limits<int32_t>::min() || val > std::numeric_limits<int32_t>::max()) {
+        throw ParseError("Integer out of int32_t range");
+    }
+    return static_cast<int32_t>(val);
 }
 
 Value::operator int64_t() {
@@ -100,7 +105,11 @@ Value::operator uint32_t() {
     if (num.error() != 0U) {
         throw ParseError("Expected unsigned integer");
     }
-    return static_cast<uint32_t>(num.value());
+    const uint64_t val = num.value();
+    if (val > std::numeric_limits<uint32_t>::max()) {
+        throw ParseError("Unsigned integer out of uint32_t range");
+    }
+    return static_cast<uint32_t>(val);
 }
 
 Value::operator uint64_t() {

@@ -10,6 +10,7 @@
 //   const auto* fmt = v->find("fmt");                  // map lookup by text key
 //   const auto* x = key->find(-2);                     // ... or by integer key
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -121,19 +122,51 @@ inline constexpr std::uint64_t max_items = 256;
 namespace detail {
 
 inline auto same_key(const Value& a, const Value& b) -> bool {
+    if (a.v.index() != b.v.index()) {
+        return false;
+    }
     if (const auto* x = a.as_int()) {
-        const auto* y = b.as_int();
-        return y != nullptr && *x == *y;
+        return *x == *b.as_int();
     }
     if (const auto* x = a.as_text()) {
-        const auto* y = b.as_text();
-        return y != nullptr && *x == *y;
+        return *x == *b.as_text();
     }
     if (const auto* x = a.as_bytes()) {
-        const auto* y = b.as_bytes();
-        return y != nullptr && *x == *y;
+        return *x == *b.as_bytes();
     }
-    return false; // arrays, maps and simple values as keys are never considered equal
+    if (const auto* x = std::get_if<bool>(&a.v)) {
+        return *x == *std::get_if<bool>(&b.v);
+    }
+    if (std::holds_alternative<Null>(a.v)) {
+        return true;
+    }
+    if (const auto* x = a.as_array()) {
+        const auto* y = b.as_array();
+        return std::ranges::equal(*x, *y, same_key);
+    }
+    if (const auto* x = a.as_map()) {
+        const auto* y = b.as_map();
+        if (x->size() != y->size()) {
+            return false;
+        }
+        for (const auto& ea : *x) {
+            bool found = false;
+            for (const auto& eb : *y) {
+                if (same_key(ea.key, eb.key)) {
+                    if (!same_key(ea.value, eb.value)) {
+                        return false;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 inline auto valid_utf8(std::string_view s) -> bool {

@@ -7,6 +7,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "thread_pool.hpp"
 
@@ -28,6 +29,20 @@ void run_callback(F&& f) noexcept {
         (void)std::fputc('\n', stderr);
     } catch (...) {
         (void)std::fputs("task completion callback failed\n", stderr);
+    }
+}
+
+inline void log_unhandled_exception(const std::exception_ptr& ep) noexcept {
+    try {
+        if (ep) {
+            std::rethrow_exception(ep);
+        }
+    } catch (const std::exception& e) {
+        (void)std::fputs("unhandled task exception: ", stderr);
+        (void)std::fputs(e.what(), stderr);
+        (void)std::fputc('\n', stderr);
+    } catch (...) {
+        (void)std::fputs("unhandled task exception\n", stderr);
     }
 }
 
@@ -58,8 +73,10 @@ public:
                 if (p.continuation) {
                     return p.continuation; // resume parent
                 }
-                // top-level: fire callback, self-destruct
-                if (p.on_done && p.result) {
+                // top-level: report unhandled exception or fire callback, then self-destruct
+                if (p.exception) {
+                    log_unhandled_exception(p.exception);
+                } else if (p.on_done && p.result) {
                     run_callback([&] -> void { p.on_done(std::move(p.result).value()); });
                 }
                 h.destroy();
@@ -143,7 +160,9 @@ public:
                 if (p.continuation) {
                     return p.continuation;
                 }
-                if (p.on_done) {
+                if (p.exception) {
+                    log_unhandled_exception(p.exception);
+                } else if (p.on_done) {
                     run_callback([&] -> void { p.on_done(); });
                 }
                 h.destroy();

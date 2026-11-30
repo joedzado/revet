@@ -51,6 +51,17 @@ inline auto fields(const web::Request& req, std::initializer_list<std::string_vi
     }
 }
 
+inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return;
+    }
+    std::size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s.at(n)) & 0xC0U) == 0x80U) {
+        --n;
+    }
+    s.resize(n);
+}
+
 } // namespace detail
 
 template<typename Open>
@@ -62,6 +73,7 @@ auto request(const web::Request& req, Open open) -> web::Response {
 
     Purpose purpose = Purpose::sign_in;
     std::string user_id;
+    std::string session_id;
     if (const auto header = req.headers.get("authorization"); !header.empty()) {
         // A token that does not verify is an error, not a quiet downgrade to creating a new account.
         const auto who = std::string_view(header).starts_with("Bearer ")
@@ -72,9 +84,13 @@ auto request(const web::Request& req, Open open) -> web::Response {
         }
         purpose = Purpose::link;
         user_id = who->user_id;
+        session_id = who->session_id;
     }
 
     auto h = open();
+    if (purpose == Purpose::link && !tokens::session_active(h, session_id)) {
+        return web::api::error(web::status::unauthorized, "unauthorized");
+    }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
     switch (magic::request(h, (*f)[0], purpose, user_id)) {
         case RequestResult::invalid_email:
@@ -96,21 +112,21 @@ auto verify(const web::Request& req, Open open) -> web::Response {
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
     auto device = (*f)[1];
-    if (device.size() > 128) {
-        device.resize(128);
-    }
+    detail::truncate_utf8(device, 128);
 
     // A link token (adding an address) completes only for the account it was requested for, so the caller
-    // must send that account's access token. A sign-in token needs no header.
-    std::string signed_in;
+    // must send that account's access token from an active session. A sign-in token needs no header.
+    std::optional<tokens::Principal> caller;
     if (const auto header = req.headers.get("authorization");
         !header.empty() && std::string_view(header).starts_with("Bearer ")) {
-        if (const auto who = tokens::verify_access(std::string_view(header).substr(7))) {
-            signed_in = who->user_id;
-        }
+        caller = tokens::verify_access(std::string_view(header).substr(7));
     }
 
     auto h = open();
+    std::string signed_in;
+    if (caller && tokens::session_active(h, caller->session_id)) {
+        signed_in = caller->user_id;
+    }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
     const auto done = magic::complete(h, (*f)[0], web::auth::detail::now(), signed_in);
     if (!done) {

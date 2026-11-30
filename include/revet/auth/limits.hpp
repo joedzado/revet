@@ -63,10 +63,13 @@ inline void reset() {
 }
 
 // A JSON body's credential_id, else refresh_token's session part. Empty when the body names neither,
-// which leaves only the per-address limit.
+// which leaves only the per-address limit. Oversized bodies get a sentinel key so padding cannot bypass it.
 inline auto body_key(const Request& req) -> std::string {
-    if (req.raw_body.empty() || req.raw_body.size() > std::size_t{64} * 1024) {
+    if (req.raw_body.empty()) {
         return {};
+    }
+    if (req.raw_body.size() > std::size_t{64} * 1024) {
+        return "oversized";
     }
     try {
         revet::json::Document doc(req.raw_body);
@@ -89,8 +92,11 @@ inline auto body_key(const Request& req) -> std::string {
 // The address a "mail me a link" request names, as the mail code will see it: from a JSON body
 // {"email": ...} or a form field. Empty when there is none or it is not an address.
 inline auto email_key(const Request& req) -> std::string {
+    if (req.raw_body.size() > std::size_t{64} * 1024) {
+        return "email:oversized";
+    }
     std::string raw;
-    if (!req.raw_body.empty() && req.raw_body.size() <= std::size_t{64} * 1024) {
+    if (!req.raw_body.empty()) {
         try {
             revet::json::Document doc(req.raw_body);
             raw = doc.root().get("email", "");

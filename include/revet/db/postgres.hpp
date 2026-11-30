@@ -13,6 +13,7 @@
 #include <optional>
 #include <ranges>
 #include <revet/task.hpp>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -93,8 +94,11 @@ public:
         clean(c);
         give_back(c);
     }
-    std::mutex& write_mutex() {
-        return write_mu_;
+    void acquire_write() {
+        write_sem_.acquire();
+    }
+    void release_write() noexcept {
+        write_sem_.release();
     }
 
 private:
@@ -132,7 +136,7 @@ private:
     std::vector<PGconn*> conns_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::mutex write_mu_;
+    std::binary_semaphore write_sem_{1};
 };
 
 // ── Handle<Intent> ────────────────────────────────────────────────────────────
@@ -140,13 +144,16 @@ private:
 template<typename Intent = Read>
 class Handle {
 public:
-    Handle(Pool& pool) : pool_(pool), conn_(pool.acquire()) {
+    Handle(Pool& pool) : pool_(pool) {
         if constexpr (std::is_same_v<Intent, Write>) {
-            write_lock_.emplace(pool.write_mutex());
+            write_lock_.emplace(pool_);
         }
+        conn_ = pool_.acquire();
     }
     ~Handle() {
-        pool_.release(conn_);
+        if (conn_ != nullptr) {
+            pool_.release(conn_);
+        }
     }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
@@ -276,9 +283,25 @@ private:
         return result;
     }
 
+    struct WriteGuard {
+        Pool* pool = nullptr;
+        explicit WriteGuard(Pool& p) : pool(&p) {
+            pool->acquire_write();
+        }
+        ~WriteGuard() {
+            if (pool != nullptr) {
+                pool->release_write();
+            }
+        }
+        WriteGuard(const WriteGuard&) = delete;
+        auto operator=(const WriteGuard&) -> WriteGuard& = delete;
+        WriteGuard(WriteGuard&&) = delete;
+        auto operator=(WriteGuard&&) -> WriteGuard& = delete;
+    };
+
     Pool& pool_;
-    PGconn* conn_;
-    std::optional<std::unique_lock<std::mutex>> write_lock_;
+    std::optional<WriteGuard> write_lock_;
+    PGconn* conn_ = nullptr;
 };
 
 // ── Transaction ───────────────────────────────────────────────────────────────

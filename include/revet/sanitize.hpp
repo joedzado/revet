@@ -12,7 +12,7 @@ namespace sanitize {
 // Escapes HTML special characters to prevent XSS.
 constexpr auto html_escape(std::string_view s) -> std::string {
     std::string out;
-    out.reserve(s.size() * 6);
+    out.reserve(s.size());
     for (const char c : s) {
         switch (c) {
             case '&':
