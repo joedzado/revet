@@ -49,9 +49,18 @@ struct Node {
     constexpr Node(const std::string& s) : str(escape_text(s)) {}
     constexpr Node(std::string_view s) : str(escape_text(s)) {}
     // Literals may use the " #id" and " .class" shorthand. Runtime strings never can.
-    constexpr Node(const char* s)
-        : str(std::string_view(s).starts_with(" #") || std::string_view(s).starts_with(" .") ? sanitize::html_escape(s)
-                                                                                             : escape_text(s)) {}
+    constexpr Node(const char* s) : str(escape_cstr(s)) {}
+
+    static constexpr auto escape_cstr(const char* s) -> std::string {
+        if (s == nullptr) {
+            return {};
+        }
+        const std::string_view sv(s);
+        if (sv.starts_with(" #") || sv.starts_with(" .")) {
+            return sanitize::html_escape(sv);
+        }
+        return escape_text(sv);
+    }
     constexpr Node(raw_tag /*unused*/, std::string s) : str(std::move(s)) {}
 
     template<std::integral T>
@@ -81,7 +90,8 @@ inline auto num(double v, int decimals = 3) -> std::string {
     if (!std::isfinite(v)) {
         return "0";
     }
-    std::string s = std::format("{:.{}f}", v, decimals);
+    const int prec = std::clamp(decimals, 0, 20);
+    std::string s = std::format("{:.{}f}", v, prec);
     if (s.contains('.')) {
         s.erase(s.find_last_not_of('0') + 1);
         if (s.back() == '.') {
@@ -98,7 +108,7 @@ inline auto num(double v, int decimals = 3) -> std::string {
 struct attr_value {
     std::string s;
     constexpr attr_value(std::string_view v) : s(v) {}
-    constexpr attr_value(const char* v) : s(v) {}
+    constexpr attr_value(const char* v) : s(v == nullptr ? std::string{} : std::string(v)) {}
     constexpr attr_value(std::string v) : s(std::move(v)) {}
     // Anything else that converts to text, such as an i18n::Str.
     template<typename T>
@@ -128,8 +138,51 @@ auto fragment(Args&&... args) -> Node {
     return Node{raw_tag{}, std::move(result)};
 }
 
+namespace detail {
+constexpr auto is_valid_attr_char(char c) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+           c == ':' || c == '.';
+}
+
+constexpr auto is_valid_attr_name(std::string_view name) -> bool {
+    return !name.empty() && std::ranges::all_of(name, is_valid_attr_char);
+}
+
+constexpr auto ascii_lower(char c) -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// Neutralizes </tag_name (case-insensitive) inside raw-text elements (<script>, <style>) so content cannot break out.
+constexpr auto escape_closing_tag(std::string_view content, std::string_view tag_name) -> std::string {
+    std::string out;
+    out.reserve(content.size());
+    const size_t needle_len = 2 + tag_name.size();
+    for (size_t i = 0; i < content.size(); ++i) {
+        if (content.at(i) == '<' && i + needle_len <= content.size() && content.at(i + 1) == '/') {
+            bool match = true;
+            for (size_t j = 0; j < tag_name.size(); ++j) {
+                if (ascii_lower(content.at(i + 2 + j)) != ascii_lower(tag_name.at(j))) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                out += "<\\/";
+                ++i; // skip '/'
+                continue;
+            }
+        }
+        out += content.at(i);
+    }
+    return out;
+}
+} // namespace detail
+
 struct attr_t {
     constexpr auto operator()(std::string_view name, const attr_value& value) const -> Node {
+        if (!detail::is_valid_attr_name(name)) {
+            return {};
+        }
         return Node{raw_tag{}, std::format(" {}=\"{}\"", name, sanitize::html_escape(value.s))};
     }
 
@@ -191,8 +244,8 @@ struct attr_t {
     [[nodiscard]] constexpr auto method(const attr_value& v) const {
         return (*this)("method", v);
     }
-    [[nodiscard]] constexpr auto action(const attr_value& v) const {
-        return (*this)("action", v);
+    [[nodiscard]] auto action(const attr_value& v) const {
+        return (*this)("action", sanitize::safe_url(v.s));
     }
     [[nodiscard]] constexpr auto autocomplete(const attr_value& v) const {
         return (*this)("autocomplete", v);
@@ -218,7 +271,10 @@ struct attr_t {
     [[nodiscard]] constexpr auto class_(const attr_value& v) const {
         return (*this)("class", v);
     }
-    [[nodiscard]] auto data(std::string_view key, const attr_value& value) const {
+    [[nodiscard]] auto data(std::string_view key, const attr_value& value) const -> Node {
+        if (!detail::is_valid_attr_name(key)) {
+            return {};
+        }
         return (*this)(std::format("data-{}", key), value);
     }
 
@@ -292,7 +348,10 @@ struct attr_t {
         return (*this)("aria-label", v);
     }
     // aria("pressed", "true") -> aria-pressed="true"
-    [[nodiscard]] auto aria(std::string_view name, const attr_value& v) const {
+    [[nodiscard]] auto aria(std::string_view name, const attr_value& v) const -> Node {
+        if (!detail::is_valid_attr_name(name)) {
+            return {};
+        }
         return (*this)(std::format("aria-{}", name), v);
     }
     [[nodiscard]] constexpr auto inputmode(const attr_value& v) const {
@@ -331,7 +390,7 @@ struct id {
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, the html DSL builds nodes and attributes from plain
     // values
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", name)};
+        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
@@ -355,7 +414,7 @@ struct typed_id {
     std::string_view name;
     constexpr explicit typed_id(std::string_view n) : name(n) {}
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", name)};
+        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
@@ -371,7 +430,7 @@ struct typed_id<bool> {
     std::string_view cls;
     constexpr explicit typed_id(std::string_view n, std::string_view c) : name(n), cls(c) {}
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", name)};
+        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
@@ -410,6 +469,9 @@ constexpr auto split(std::initializer_list<Node> children) -> std::pair<std::str
 
 constexpr auto tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
     auto [attrs, content] = split(children);
+    if (name == "script" || name == "style") {
+        content = escape_closing_tag(content, name);
+    }
     return std::format("<{}{}>{}</{}>", name, attrs, content, name);
 }
 
@@ -586,11 +648,14 @@ auto classes(Args&&... args) -> Node {
             if (!result.empty()) {
                 result += ' ';
             }
-            result += s;
+            result += sanitize::html_escape(s);
         }
     };
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay,hicpp-no-array-decay)
     (add(std::forward<Args>(args)), ...);
+    if (result.empty()) {
+        return {};
+    }
     return raw(std::format(" .{}", result));
 }
 

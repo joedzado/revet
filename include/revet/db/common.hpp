@@ -3,8 +3,10 @@
 
 #pragma once
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <format>
+#include <limits>
 #include <optional>
 #include <ranges>
 #include <stdexcept>
@@ -53,7 +55,22 @@ auto convert(const std::optional<std::string>& cell, size_t col) -> T {
                 if constexpr (std::is_integral_v<T>) {
                     double d = 0;
                     const auto [p2, e2] = std::from_chars(s.data(), std::to_address(s.end()), d);
-                    if (e2 == std::errc{} && p2 == std::to_address(s.end()) &&
+                    const auto in_range = [](double v) -> bool {
+                        if (!std::isfinite(v) || std::trunc(v) != v) {
+                            return false;
+                        }
+                        if (v < static_cast<double>(std::numeric_limits<T>::lowest())) {
+                            return false;
+                        }
+                        // For 64-bit integers, static_cast<double>(max()) rounds up to 2^63 or 2^64,
+                        // which is strictly greater than max(), so require strict <.
+                        if constexpr (sizeof(T) >= 8) {
+                            return v < static_cast<double>(std::numeric_limits<T>::max());
+                        } else {
+                            return v <= static_cast<double>(std::numeric_limits<T>::max());
+                        }
+                    };
+                    if (e2 == std::errc{} && p2 == std::to_address(s.end()) && in_range(d) &&
                         d == static_cast<double>(static_cast<T>(d))) {
                         return static_cast<T>(d);
                     }

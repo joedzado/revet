@@ -42,6 +42,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace web {
@@ -94,6 +95,20 @@ inline auto data_dir_ref() -> std::filesystem::path& {
 }
 inline void data_dir(std::filesystem::path dir) {
     data_dir_ref() = std::move(dir);
+}
+
+// Per-socket read/write timeout (SO_RCVTIMEO / SO_SNDTIMEO) applied to accepted clients.
+// Bounds slowloris clients that stall mid-header or mid-body. Default 30s.
+inline constexpr int DEFAULT_SOCKET_TIMEOUT_SEC = 30;
+inline auto socket_timeout_sec_ref() -> int& {
+    static int secs = DEFAULT_SOCKET_TIMEOUT_SEC;
+    return secs;
+}
+inline auto socket_timeout_sec() -> int {
+    return socket_timeout_sec_ref();
+}
+inline void socket_timeout_sec(int secs) {
+    socket_timeout_sec_ref() = secs;
 }
 } // namespace config
 
@@ -373,7 +388,16 @@ struct CookieJar : ParamMap {
     }
 };
 
-enum class Method : std::uint8_t { GET, POST, PUT, DEL, PATCH, HEAD, OPTIONS }; // DEL = DELETE (reserved keyword)
+enum class Method : std::uint8_t {
+    GET,
+    POST,
+    PUT,
+    DEL,
+    PATCH,
+    HEAD,
+    OPTIONS,
+    UNKNOWN
+}; // DEL = DELETE (reserved keyword)
 
 constexpr auto to_string(Method m) -> std::string_view {
     switch (m) {
@@ -391,6 +415,8 @@ constexpr auto to_string(Method m) -> std::string_view {
             return "HEAD";
         case Method::OPTIONS:
             return "OPTIONS";
+        case Method::UNKNOWN:
+            return "UNKNOWN";
     }
     return "";
 }
@@ -418,6 +444,33 @@ struct UploadedFile {
     std::filesystem::path validated_dir; // target dir; set by parser from upload config
 };
 
+namespace detail {
+struct TempDirGuard {
+    std::filesystem::path path;
+    TempDirGuard() = default;
+    explicit TempDirGuard(std::filesystem::path p) : path(std::move(p)) {}
+    TempDirGuard(const TempDirGuard&) = delete;
+    auto operator=(const TempDirGuard&) -> TempDirGuard& = delete;
+    TempDirGuard(TempDirGuard&&) = delete;
+    auto operator=(TempDirGuard&&) -> TempDirGuard& = delete;
+    ~TempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    }
+};
+
+template<typename T>
+struct StateKey {};
+
+template<typename T>
+struct FlashKey {};
+
+template<typename T>
+struct PrincipalKey {};
+} // namespace detail
+
 struct Request {
     Method method = Method::GET;
     std::string http_version;
@@ -427,10 +480,12 @@ struct Request {
     ParamMap headers;
     ParamMap cookies;
     ParamMap params;
-    std::vector<UploadedFile> files; // populated at parse time; use Context::current().files for post-guard paths
+    mutable std::vector<UploadedFile> files; // populated at parse time; updated by upload guards
     bool body_too_large = false;
     std::string raw_body; // populated for Content-Type: application/json bodies (POST, PUT, PATCH, DELETE)
     std::string peer_ip; // socket peer address (IPv4/IPv6 text); empty when unknown. Not the end client behind a proxy.
+    mutable std::string csrf_token; // populated by csrf::middleware so async handlers can read freshly minted tokens
+    std::shared_ptr<detail::TempDirGuard> upload_tmp_guard; // owns upload tmp dir for the request's full lifetime
 };
 
 struct Response {
@@ -463,13 +518,11 @@ struct Context {
         return ctx;
     }
     // Drops everything a previous request left on this thread.
+    // Upload temp directories are owned by Request::upload_tmp_guard so async handlers
+    // that outlive this thread's turn keep their files until completion.
     void reset() {
         states.clear();
-        if (!upload_tmp.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(upload_tmp, ec);
-            upload_tmp.clear();
-        }
+        upload_tmp.clear();
         files.clear();
     }
 };
@@ -493,10 +546,21 @@ struct State {
         return data.value();
     }
 
+    static void set(State<T> val) {
+        Context::current().states[std::type_index(typeid(detail::StateKey<T>))] = std::move(val);
+    }
+
     static auto current() -> State<T> {
         auto& ctx = Context::current();
-        if (ctx.states.contains(std::type_index(typeid(T)))) {
-            return std::any_cast<State<T>>(ctx.states.at(std::type_index(typeid(T))));
+        if (const auto it = ctx.states.find(std::type_index(typeid(detail::StateKey<T>))); it != ctx.states.end()) {
+            if (const auto* p = std::any_cast<State<T>>(&it->second)) {
+                return *p;
+            }
+        }
+        if (const auto it = ctx.states.find(std::type_index(typeid(T))); it != ctx.states.end()) {
+            if (const auto* p = std::any_cast<State<T>>(&it->second)) {
+                return *p;
+            }
         }
         return {std::nullopt};
     }
@@ -521,11 +585,21 @@ struct Flash {
         return data.value();
     }
 
+    static void set(Flash<T> val) {
+        Context::current().states[std::type_index(typeid(detail::FlashKey<T>))] = std::move(val);
+    }
+
     static auto current() -> Flash<T> {
         auto& ctx = Context::current();
-        if (ctx.states.contains(std::type_index(typeid(T)))) {
-            auto val = std::any_cast<Flash<T>>(ctx.states.at(std::type_index(typeid(T))));
-            return val;
+        if (const auto it = ctx.states.find(std::type_index(typeid(detail::FlashKey<T>))); it != ctx.states.end()) {
+            if (const auto* p = std::any_cast<Flash<T>>(&it->second)) {
+                return *p;
+            }
+        }
+        if (const auto it = ctx.states.find(std::type_index(typeid(T))); it != ctx.states.end()) {
+            if (const auto* p = std::any_cast<Flash<T>>(&it->second)) {
+                return *p;
+            }
         }
         return {std::nullopt};
     }
@@ -590,19 +664,42 @@ inline auto mime_for(std::string_view path) -> std::string_view {
 }
 
 // The file a request path names, inside the public root. Empty (so a 404) for anything that could leave
-// it: an absolute path (`root / "/etc/passwd"` is `/etc/passwd`), a `..` component, or a NUL. Route params
-// are percent-decoded, so `serve_file(req.params.get("file"))` receives all of these straight from a client.
+// it: an absolute path (`root / "/etc/passwd"` is `/etc/passwd`), a `..` component, a symlink escaping
+// public_root(), or a NUL. Route params are percent-decoded, so `serve_file(req.params.get("file"))`
+// receives all of these straight from a client.
 inline auto resolve_path(std::string_view path) -> std::filesystem::path {
     const std::filesystem::path rel{std::string(path)};
-    if (path.empty() || path.find('\0') != std::string_view::npos || rel.has_root_path() ||
+    if (path.empty() || path.contains('\0') || rel.has_root_path() ||
         std::ranges::any_of(rel, [](const std::filesystem::path& part) -> bool { return part == ".."; })) {
         return {};
     }
+    std::error_code ec;
     const auto& root = public_root();
-    return root.empty() ? rel : root / rel;
+    const auto base = root.empty() ? std::filesystem::canonical(std::filesystem::current_path(ec), ec)
+                                   : std::filesystem::canonical(root, ec);
+    if (ec) {
+        return {};
+    }
+    auto target = std::filesystem::weakly_canonical(base / rel, ec);
+    if (ec) {
+        return {};
+    }
+    auto base_s = base.string();
+    if (!base_s.ends_with('/')) {
+        base_s += '/';
+    }
+    const auto target_s = target.string();
+    if (target_s != base.string() && !target_s.starts_with(base_s)) {
+        return {};
+    }
+    return target;
 }
 
 inline auto read_file(const std::filesystem::path& full_path, std::string_view content_type) -> Response {
+    std::error_code ec;
+    if (full_path.empty() || !std::filesystem::is_regular_file(full_path, ec) || ec) {
+        return {.body = "Not Found", .status = status::not_found};
+    }
     std::ifstream f(full_path, std::ios::binary);
     if (!f) {
         return {.body = "Not Found", .status = status::not_found};
@@ -728,17 +825,32 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
             }
 
             if (hname == "content-disposition") {
-                if (auto n = hval.find("name=\""); n != std::string::npos) {
-                    n += 6;
-                    if (const auto e = hval.find('"', n); e != std::string::npos) {
-                        field_name = hval.substr(n, e - n);
+                const auto extract_cd_param = [](std::string_view header,
+                                                 std::string_view key) -> std::optional<std::string_view> {
+                    const std::string needle = std::string(key) + "=\"";
+                    size_t search = 0;
+                    while (true) {
+                        const size_t pos_k = header.find(needle, search);
+                        if (pos_k == std::string_view::npos) {
+                            return std::nullopt;
+                        }
+                        if (pos_k == 0 || header.at(pos_k - 1) == ';' || header.at(pos_k - 1) == ' ' ||
+                            header.at(pos_k - 1) == '\t') {
+                            const size_t val_start = pos_k + needle.size();
+                            const size_t val_end = header.find('"', val_start);
+                            if (val_end != std::string_view::npos) {
+                                return header.substr(val_start, val_end - val_start);
+                            }
+                            return std::nullopt;
+                        }
+                        search = pos_k + 1;
                     }
+                };
+                if (const auto n = extract_cd_param(hval, "name")) {
+                    field_name = std::string(*n);
                 }
-                if (auto f = hval.find("filename=\""); f != std::string::npos) {
-                    f += 10;
-                    if (const auto e = hval.find('"', f); e != std::string::npos) {
-                        filename = sanitize_filename(hval.substr(f, e - f));
-                    }
+                if (const auto f = extract_cd_param(hval, "filename")) {
+                    filename = sanitize_filename(*f);
                 }
             } else if (hname == "content-type") {
                 content_type = hval;
@@ -773,6 +885,13 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
                     break;
                 }
                 out.write(data.data(), static_cast<std::streamsize>(data.size()));
+                out.flush();
+                if (!out) {
+                    out.close();
+                    std::error_code ec;
+                    std::filesystem::remove(dest, ec);
+                    break;
+                }
             }
 
             UploadedFile f;
@@ -814,11 +933,37 @@ inline auto redirect_safe(std::string_view loc) -> Response {
     if (loc.empty() || loc.at(0) != '/') {
         return redirect("/");
     }
+    if (loc.size() >= 2 && (loc.at(1) == '/' || loc.at(1) == '\\')) {
+        return redirect("/");
+    }
+    for (const char c : loc) {
+        const auto u = static_cast<unsigned char>(c);
+        if (c == '\\' || u < 0x20 || u == 0x7F) {
+            return redirect("/");
+        }
+    }
     return redirect(loc);
 }
 
 inline auto back(const Request& req) -> Response {
-    return redirect_safe(req.headers.get("referer", "/"));
+    const std::string referer = req.headers.get("referer");
+    if (referer.empty()) {
+        return redirect("/");
+    }
+    std::string_view ref = referer;
+    if (ref.starts_with("http://") || ref.starts_with("https://")) {
+        const size_t scheme_end = ref.find("://");
+        const std::string_view after_scheme = ref.substr(scheme_end + 3);
+        const size_t path_start = after_scheme.find('/');
+        const std::string_view ref_host =
+            path_start == std::string_view::npos ? after_scheme : after_scheme.substr(0, path_start);
+        const std::string req_host = req.headers.get("host");
+        if (req_host.empty() || ws::detail::lower(ref_host) != ws::detail::lower(req_host)) {
+            return redirect("/");
+        }
+        ref = path_start == std::string_view::npos ? std::string_view("/") : after_scheme.substr(path_start);
+    }
+    return redirect_safe(ref);
 }
 
 inline auto to_response(std::string s) -> Response {
@@ -907,6 +1052,46 @@ inline auto peer_ip(int fd) -> std::string {
 }
 } // namespace detail
 
+namespace detail {
+inline auto strip_crlf(std::string_view s) -> std::string {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if (c != '\r' && c != '\n' && c != '\0') {
+            out += c;
+        }
+    }
+    return out;
+}
+
+inline auto is_header_tchar(char c) -> bool {
+    const auto u = static_cast<unsigned char>(c);
+    if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
+        return true;
+    }
+    switch (c) {
+        case '!':
+        case '#':
+        case '$':
+        case '%':
+        case '&':
+        case '\'':
+        case '*':
+        case '+':
+        case '-':
+        case '.':
+        case '^':
+        case '_':
+        case '`':
+        case '|':
+        case '~':
+            return true;
+        default:
+            return false;
+    }
+}
+} // namespace detail
+
 // `leftover`, when given, receives any bytes read past the header section (WebSocket upgrades need them).
 inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
     // Read until full header section (\r\n\r\n) or 64 KB guard
@@ -916,6 +1101,9 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         std::array<char, 4096> hbuf{};
         while (!raw.contains("\r\n\r\n")) {
             const ssize_t n = recv(fd, hbuf.data(), hbuf.size(), 0);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
             if (n <= 0) {
                 break;
             }
@@ -962,6 +1150,8 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         req.method = Method::HEAD;
     } else if (m_str == "OPTIONS") {
         req.method = Method::OPTIONS;
+    } else {
+        req.method = Method::UNKNOWN;
     }
 
     const size_t p_end = first_line.find(' ', m_end + 1);
@@ -1001,41 +1191,49 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         if (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
             return {};
         }
-        if (const size_t sep = line.find(':'); sep != std::string_view::npos) {
-            const std::string key(ws::detail::trim(line.substr(0, sep), " \t\r\n"));
-            std::string val(ws::detail::trim(line.substr(sep + 1), " \t\r\n"));
+        const size_t sep = line.find(':');
+        if (sep == std::string_view::npos || sep == 0) {
+            return {};
+        }
+        // RFC 9110 §5.1 / RFC 9112 §5.1: no whitespace between field-name and ':', and field-name must be tchar.
+        const std::string_view raw_key = line.substr(0, sep);
+        if (!std::ranges::all_of(raw_key, detail::is_header_tchar)) {
+            return {};
+        }
+        std::string val(ws::detail::trim(line.substr(sep + 1), " \t\r\n"));
 
-            std::string lkey = key;
-            std::ranges::transform(lkey, lkey.begin(),
-                                   [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
+        std::string lkey(raw_key);
+        std::ranges::transform(lkey, lkey.begin(),
+                               [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
 
-            if (routing_header(lkey) && req.headers.data.contains(lkey)) {
-                duplicate_routing_header = true;
+        if (routing_header(lkey) && req.headers.data.contains(lkey)) {
+            duplicate_routing_header = true;
+        }
+        req.headers.data[lkey] = val;
+        if (lkey == "cookie") {
+            const auto parsed = parse_params(val, ';', false);
+            for (const auto& [ck, cv] : parsed.data) {
+                req.cookies.data[ck] = cv;
             }
-            req.headers.data[lkey] = val;
-            if (lkey == "cookie") {
-                // std::println(stderr, "Cookies: {}", val);
-                req.cookies = parse_params(val, ';', false);
+        }
+        if (lkey == "content-length") {
+            ++content_length_count;
+            unsigned long long n = 0;
+            const char* const begin = val.data();
+            const char* const end = std::to_address(val.end());
+            const auto [ptr, ec] = std::from_chars(begin, end, n);
+            // Trailing junk ("5abc", "5 0") is a length two parsers can disagree on.
+            const bool too_big = ec == std::errc::result_out_of_range;
+            if (ptr != end || (ec != std::errc{} && !too_big)) {
+                content_length_bad = true;
+            } else if (too_big || n > config::max_body_bytes()) {
+                req.body_too_large = true;
+                content_length = 0;
+            } else {
+                content_length = static_cast<size_t>(n);
             }
-            if (lkey == "content-length") {
-                ++content_length_count;
-                unsigned long long n = 0;
-                const char* const begin = val.data();
-                const char* const end = std::to_address(val.end());
-                const auto [ptr, ec] = std::from_chars(begin, end, n);
-                // Trailing junk ("5abc", "5 0") is a length two parsers can disagree on.
-                const bool too_big = ec == std::errc::result_out_of_range;
-                if (ptr != end || (ec != std::errc{} && !too_big)) {
-                    content_length_bad = true;
-                } else if (too_big || n > config::max_body_bytes()) {
-                    req.body_too_large = true;
-                    content_length = 0;
-                } else {
-                    content_length = static_cast<size_t>(n);
-                }
-            } else if (lkey == "transfer-encoding") {
-                saw_transfer_encoding = true;
-            }
+        } else if (lkey == "transfer-encoding") {
+            saw_transfer_encoding = true;
         }
         head_start = line_end + 2;
     }
@@ -1049,8 +1247,8 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
     }
 
     // Body for the methods that carry one
-    if (req.method == Method::POST || req.method == Method::PUT || req.method == Method::PATCH ||
-        req.method == Method::DEL) {
+    if (content_length_count > 0 && (req.method == Method::POST || req.method == Method::PUT ||
+                                     req.method == Method::PATCH || req.method == Method::DEL)) {
         const size_t header_end = req_str.find("\r\n\r\n");
         if (header_end != std::string_view::npos) {
             std::string body(req_str.substr(header_end + 4));
@@ -1058,13 +1256,19 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
                 std::array<char, 4096> bbuf{};
                 while (body.size() < content_length) {
                     const ssize_t n = recv(fd, bbuf.data(), bbuf.size(), 0);
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
                     if (n <= 0) {
                         break;
                     }
                     body.append(bbuf.data(), static_cast<size_t>(n));
                 }
             }
-            if (content_length_count > 0 && body.size() > content_length) {
+            if (body.size() < content_length) {
+                return {};
+            }
+            if (body.size() > content_length) {
                 body.resize(content_length);
             }
 
@@ -1078,10 +1282,18 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
                     if (const auto semi = boundary.find(';'); semi != std::string_view::npos) {
                         boundary = boundary.substr(0, semi);
                     }
-                    auto& ctx = Context::current();
-                    ctx.upload_tmp = detail::make_upload_tmp();
-                    ctx.files = detail::parse_multipart(body, boundary, ctx.upload_tmp, req.form);
-                    req.files = ctx.files;
+                    boundary = ws::detail::trim(boundary, " \t");
+                    if (boundary.size() >= 2 && boundary.front() == '"' && boundary.back() == '"') {
+                        boundary = boundary.substr(1, boundary.size() - 2);
+                    }
+                    if (!boundary.empty()) {
+                        auto guard = std::make_shared<detail::TempDirGuard>(detail::make_upload_tmp());
+                        auto& ctx = Context::current();
+                        ctx.upload_tmp = guard->path;
+                        ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
+                        req.files = ctx.files;
+                        req.upload_tmp_guard = std::move(guard);
+                    }
                 }
             } else if (ct.starts_with("application/json")) {
                 req.raw_body = std::move(body);
@@ -1097,6 +1309,9 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
 inline void send_all(int fd, std::string_view data) {
     while (!data.empty()) {
         const ssize_t sent = ::send(fd, data.data(), data.size(), 0);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
         if (sent <= 0) {
             break;
         }
@@ -1111,15 +1326,19 @@ inline void send_response(int fd, const Response& resp) {
                         "Content-Type: {}\r\n"
                         "Content-Length: {}\r\n"
                         "Connection: close\r\n",
-                        resp.status.code, resp.status.text, resp.content_type, resp.body.size());
+                        resp.status.code, detail::strip_crlf(resp.status.text), detail::strip_crlf(resp.content_type),
+                        resp.body.size());
 
     if (!resp.location.empty()) {
-        std::string loc = resp.location;
-        std::erase_if(loc, [](char c) -> bool { return c == '\r' || c == '\n'; });
-        head += std::format("Location: {}\r\n", loc);
+        head += std::format("Location: {}\r\n", detail::strip_crlf(resp.location));
     }
     for (const auto& [k, v] : resp.headers.data) {
-        head += std::format("{}: {}\r\n", k, v);
+        std::string clean_k = detail::strip_crlf(k);
+        std::erase(clean_k, ':');
+        if (clean_k.empty()) {
+            continue;
+        }
+        head += std::format("{}: {}\r\n", clean_k, detail::strip_crlf(v));
     }
     {
         // Emit `Secure` when configured. Sources: process-wide opt-in via
@@ -1129,11 +1348,20 @@ inline void send_response(int fd, const Response& resp) {
         const bool secure = web::config::secure_cookies();
         const std::string_view suffix = secure ? "; Secure" : "";
         for (const auto& [k, v] : resp.cookies.data) {
-            if (v.empty()) {
-                head += std::format("Set-Cookie: {}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}\r\n", k, suffix);
+            std::string clean_k = detail::strip_crlf(k);
+            std::erase_if(clean_k, [](char c) -> bool { return c == ';' || c == '='; });
+            if (clean_k.empty()) {
+                continue;
+            }
+            std::string clean_v = detail::strip_crlf(v);
+            std::erase(clean_v, ';');
+            if (clean_v.empty()) {
+                head +=
+                    std::format("Set-Cookie: {}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}\r\n", clean_k, suffix);
             } else {
                 const std::string age = resp.cookie_max_age ? std::format("; Max-Age={}", *resp.cookie_max_age) : "";
-                head += std::format("Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Lax{}{}\r\n", k, v, age, suffix);
+                head += std::format("Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Lax{}{}\r\n", clean_k, clean_v, age,
+                                    suffix);
             }
         }
     }
@@ -1148,10 +1376,10 @@ struct SSEWriter {
     void send(std::string_view data, std::string_view event = {}, std::string_view id = {}) const {
         std::string msg;
         if (!id.empty()) {
-            msg += std::format("id: {}\n", id);
+            msg += std::format("id: {}\n", detail::strip_crlf(id));
         }
         if (!event.empty()) {
-            msg += std::format("event: {}\n", event);
+            msg += std::format("event: {}\n", detail::strip_crlf(event));
         }
         // One "data:" line per line of `data`.
         if (!data.empty()) {
@@ -1165,20 +1393,20 @@ struct SSEWriter {
             }
         }
         msg += '\n';
-        ::send(fd, msg.data(), msg.size(), 0);
+        send_all(fd, msg);
     }
 
     void comment(std::string_view text = {}) const {
         std::string msg = ": ";
-        msg += text;
+        msg += detail::strip_crlf(text);
         msg += "\n\n";
-        ::send(fd, msg.data(), msg.size(), 0);
+        send_all(fd, msg);
     }
 
     [[nodiscard]] auto alive() const -> bool {
         char buf = 0;
         const ssize_t r = ::recv(fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT);
-        return r > 0 || (r < 0 && errno == EAGAIN);
+        return r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
     }
 };
 
@@ -1334,6 +1562,10 @@ inline void dispatch_async(std::shared_ptr<const Request> req, const AsyncHandle
         std::println(stderr, "Error handling request: {}", e.what());
         done(detail::internal_error_response(*req));
         return;
+    } catch (...) {
+        std::println(stderr, "Error handling request: unknown exception");
+        done(detail::internal_error_response(*req));
+        return;
     }
     if (!reached) {
         done(from_pipeline);
@@ -1397,6 +1629,37 @@ inline auto sse_gate(const Request& req, const std::vector<Middleware>& guards) 
     }
     return refused;
 }
+inline constexpr int k_max_sse_connections = 256;
+
+// Counts open SSE connections process-wide; holds one slot for its lifetime.
+class SseSlot {
+public:
+    [[nodiscard]] static auto acquire() -> std::optional<SseSlot> {
+        auto& live = counter();
+        if (live.fetch_add(1) >= k_max_sse_connections) {
+            live.fetch_sub(1);
+            return std::nullopt;
+        }
+        return SseSlot{};
+    }
+    SseSlot(SseSlot&& other) noexcept : owns_(std::exchange(other.owns_, false)) {}
+    auto operator=(SseSlot&&) -> SseSlot& = delete;
+    SseSlot(const SseSlot&) = delete;
+    auto operator=(const SseSlot&) -> SseSlot& = delete;
+    ~SseSlot() {
+        if (owns_) {
+            counter().fetch_sub(1);
+        }
+    }
+
+private:
+    SseSlot() = default;
+    static auto counter() -> std::atomic<int>& {
+        static std::atomic<int> live{0};
+        return live;
+    }
+    bool owns_ = true;
+};
 } // namespace detail
 
 inline auto ascii_lower(std::string_view s) -> std::string {
@@ -1439,7 +1702,20 @@ inline auto ws_origin_allowed(const Request& req) -> bool {
 inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
     Context::current().reset();
     std::string leftover;
-    auto req = parse_request(client_fd, &leftover);
+    Request req;
+    try {
+        req = parse_request(client_fd, &leftover);
+    } catch (const std::exception& e) {
+        std::println(stderr, "Error parsing request: {}", e.what());
+        send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
+        close(client_fd);
+        return;
+    } catch (...) {
+        std::println(stderr, "Error parsing request: unknown exception");
+        send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
+        close(client_fd);
+        return;
+    }
     req.peer_ip = detail::peer_ip(client_fd);
     if (req.path.path.empty()) {
         close(client_fd);
@@ -1453,6 +1729,19 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
         } else {
             resp = to_response(std::string("413 Payload Too Large"));
             resp.status = status::payload_too_large;
+        }
+        send_response(client_fd, resp);
+        close(client_fd);
+        return;
+    }
+
+    if (req.method == Method::UNKNOWN) {
+        Response resp;
+        if (const auto handler = detail::error_handler_for(status::not_implemented)) {
+            resp = handler(req);
+        } else {
+            resp = to_response(std::string("501 Not Implemented"));
+            resp.status = status::not_implemented;
         }
         send_response(client_fd, resp);
         close(client_fd);
@@ -1510,8 +1799,11 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             revet::background::spawn([client_fd, slot = std::move(*slot), leftover = std::move(leftover),
                                       ws_fn = it->ws, guards = it->guards,
                                       req](const std::stop_token& stop) mutable -> void {
+                // Declared before on_stop so on_stop is always destroyed before ~Conn() closes client_fd.
+                std::shared_ptr<ws::Conn> conn;
+                auto shutdown_fd = [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); };
                 // At shutdown, unblock reads and writes so the handler returns and the thread can be joined.
-                const std::stop_callback on_stop(stop, [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); });
+                std::optional<std::stop_callback<decltype(shutdown_fd)>> on_stop(std::in_place, stop, shutdown_fd);
                 std::optional<Response> refused;
                 try {
                     refused = detail::sse_gate(req, guards);
@@ -1519,14 +1811,19 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
                     std::println(stderr, "WebSocket middleware error: {}", e.what());
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
+                } catch (...) {
+                    std::println(stderr, "WebSocket middleware error: unknown exception");
+                    refused = to_response(std::string("500 Internal Server Error"));
+                    refused->status = status::internal_error;
                 }
                 if (refused) {
                     send_response(client_fd, *refused);
+                    on_stop.reset();
                     close(client_fd);
                     return;
                 }
                 // Conn owns fd from here: it closes when the last reference drops.
-                const auto conn = ws::Conn::make(client_fd, std::move(slot));
+                conn = ws::Conn::make(client_fd, std::move(slot));
                 conn->prime(std::move(leftover));
                 const auto deflate = ws::negotiate_deflate(req.headers.get("sec-websocket-extensions"));
                 const std::string extensions =
@@ -1551,16 +1848,21 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
                     }
                     sent += static_cast<size_t>(n);
                 }
-                conn->set_deflate(deflate);
                 try {
+                    conn->set_deflate(deflate);
                     ws_fn(req, *conn);
                 } catch (const std::exception& e) {
                     std::println(stderr, "WebSocket handler error: {}", e.what());
+                } catch (...) {
+                    std::println(stderr, "WebSocket handler error: unknown exception");
                 }
                 conn->close();
             });
-        } catch (const std::system_error& e) {
+        } catch (const std::exception& e) {
             std::println(stderr, "WebSocket thread: {}", e.what());
+            close(client_fd);
+        } catch (...) {
+            std::println(stderr, "WebSocket thread: unknown exception");
             close(client_fd);
         }
         return;
@@ -1568,8 +1870,30 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
 
     // SSE — its own thread, so the pool isn't held for the connection's duration
     if (req.method == Method::GET && it->sse) {
-        revet::background::spawn(
-            [client_fd, sse_fn = it->sse, guards = it->guards, req](const std::stop_token& stop) -> void {
+        auto slot = detail::SseSlot::acquire();
+        if (!slot) {
+            send_response(client_fd,
+                          Response{.body = "Too many SSE connections", .status = status::service_unavailable});
+            close(client_fd);
+            return;
+        }
+        try {
+            revet::background::spawn([client_fd, slot = std::move(*slot), sse_fn = it->sse, guards = it->guards,
+                                      req](const std::stop_token& stop) -> void {
+                (void)slot;
+                // Close fd on exit AFTER on_stop is destroyed (avoids FD-reuse race).
+                struct FdCloser {
+                    int fd;
+                    explicit FdCloser(int f) noexcept : fd(f) {}
+                    FdCloser(const FdCloser&) = delete;
+                    auto operator=(const FdCloser&) -> FdCloser& = delete;
+                    FdCloser(FdCloser&&) = delete;
+                    auto operator=(FdCloser&&) -> FdCloser& = delete;
+                    ~FdCloser() {
+                        close(fd);
+                    }
+                };
+                const FdCloser closer{client_fd};
                 // At shutdown, unblock writes so the handler returns and the thread can be joined.
                 const std::stop_callback on_stop(stop, [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); });
                 std::optional<Response> refused;
@@ -1577,6 +1901,10 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
                     refused = detail::sse_gate(req, guards);
                 } catch (const std::exception& e) {
                     std::println(stderr, "SSE middleware error: {}", e.what());
+                    refused = to_response(std::string("500 Internal Server Error"));
+                    refused->status = status::internal_error;
+                } catch (...) {
+                    std::println(stderr, "SSE middleware error: unknown exception");
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
                 }
@@ -1589,16 +1917,24 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
                                                       "Connection: keep-alive\r\n"
                                                       "X-Accel-Buffering: no\r\n"
                                                       "\r\n";
-                    ::send(client_fd, sse_head.data(), sse_head.size(), 0);
+                    send_all(client_fd, sse_head);
                     SSEWriter writer{.fd = client_fd};
                     try {
                         sse_fn(req, writer);
                     } catch (const std::exception& e) {
                         std::println(stderr, "SSE handler error: {}", e.what());
+                    } catch (...) {
+                        std::println(stderr, "SSE handler error: unknown exception");
                     }
                 }
-                close(client_fd);
             });
+        } catch (const std::exception& e) {
+            std::println(stderr, "SSE thread: {}", e.what());
+            close(client_fd);
+        } catch (...) {
+            std::println(stderr, "SSE thread: unknown exception");
+            close(client_fd);
+        }
         return;
     }
 
@@ -1654,6 +1990,14 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             resp = to_response(std::string("500 Internal Server Error"));
             resp.status = status::internal_error;
         }
+    } catch (...) {
+        std::println(stderr, "Error handling request: unknown exception");
+        if (const auto handler = detail::error_handler_for(status::internal_error)) {
+            resp = handler(req);
+        } else {
+            resp = to_response(std::string("500 Internal Server Error"));
+            resp.status = status::internal_error;
+        }
     }
     send_response(client_fd, resp);
     close(client_fd);
@@ -1671,10 +2015,9 @@ inline void listen(const std::vector<Route>& all_routes) {
         throw StartupError("REVET_COOKIE_KEY is not set, and REVET_REQUIRE_COOKIE_KEY=1 forbids the hostname fallback",
                            1);
     }
-    const int rthreads =
-        cfg.request_threads > 0 ? cfg.request_threads : static_cast<int>(std::thread::hardware_concurrency());
-    const int ithreads =
-        cfg.io_threads > 0 ? cfg.io_threads : 4 * static_cast<int>(std::thread::hardware_concurrency());
+    const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+    const int rthreads = cfg.request_threads > 0 ? cfg.request_threads : static_cast<int>(hw);
+    const int ithreads = cfg.io_threads > 0 ? cfg.io_threads : 4 * static_cast<int>(hw);
 
     detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
     detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
@@ -1706,6 +2049,11 @@ inline void listen(const std::vector<Route>& all_routes) {
             if (client_fd < 0) {
                 continue;
             }
+            if (const int timeout_sec = config::socket_timeout_sec(); timeout_sec > 0) {
+                timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
+                setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            }
 
             detail::request_pool()->submit([client_fd, &all_routes] -> void { on_client(client_fd, all_routes); });
         }
@@ -1736,18 +2084,43 @@ inline auto Response::flash(const T& val) -> Response& {
 namespace web::api {
 // JSON error response — {"error":"<msg>"} with the given status
 inline auto error(Status s, std::string_view msg) -> Response {
-    auto escaped = [](const char& c) -> std::string_view {
-        if (c == '"') {
-            return "\\\"";
+    std::string body;
+    body.reserve(msg.size() + 16);
+    body += R"({"error":")";
+    for (const char c : msg) {
+        const auto u = static_cast<unsigned char>(c);
+        switch (c) {
+            case '"':
+                body += "\\\"";
+                break;
+            case '\\':
+                body += "\\\\";
+                break;
+            case '\b':
+                body += "\\b";
+                break;
+            case '\f':
+                body += "\\f";
+                break;
+            case '\n':
+                body += "\\n";
+                break;
+            case '\r':
+                body += "\\r";
+                break;
+            case '\t':
+                body += "\\t";
+                break;
+            default:
+                if (u < 0x20) {
+                    body += std::format("\\u{:04x}", static_cast<unsigned>(u));
+                } else {
+                    body += c;
+                }
+                break;
         }
-        if (c == '\\') {
-            return "\\\\";
-        }
-        return {&c, 1};
-    };
-    std::string body = R"({"error":")" +
-                       (msg | std::views::transform(escaped) | std::views::join | std::ranges::to<std::string>()) +
-                       "\"}";
+    }
+    body += "\"}";
     return {.body = std::move(body), .content_type = "application/json", .status = s};
 }
 
@@ -1788,7 +2161,7 @@ inline auto bearer(std::function<std::optional<T>(std::string_view)> resolve) ->
             return api::error(status::unauthorized, "missing token");
         }
         if (auto result = r(std::string_view(auth).substr(7))) {
-            Context::current().states[typeid(T)] = std::move(*result);
+            Context::current().states[typeid(detail::PrincipalKey<T>)] = std::move(*result);
             return next();
         }
         return api::error(status::unauthorized, "invalid token");
@@ -1799,7 +2172,7 @@ inline auto bearer(std::function<std::optional<T>(std::string_view)> resolve) ->
 // protected by a bearer<T> guard — throws std::bad_any_cast otherwise.
 template<typename T>
 inline auto principal() -> const T& {
-    return std::any_cast<const T&>(Context::current().states.at(typeid(T)));
+    return std::any_cast<const T&>(Context::current().states.at(typeid(detail::PrincipalKey<T>)));
 }
 
 inline auto bearer_static(std::string expected) -> Middleware {

@@ -77,9 +77,17 @@ inline auto sha1(std::string_view message) -> Sha1Digest {
     return out;
 }
 
+inline void secure_wipe(std::string& s) {
+    volatile char* p = s.data();
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        p[i] = '\0';
+    }
+}
+
 inline auto hmac_sha1(std::string key, std::string_view message) -> Sha1Digest {
     if (key.size() > 64) {
         const auto hashed = sha1(key);
+        secure_wipe(key);
         key.assign(reinterpret_cast<const char*>(hashed.data()), hashed.size());
     }
     key.resize(64, '\0');
@@ -90,7 +98,11 @@ inline auto hmac_sha1(std::string key, std::string_view message) -> Sha1Digest {
         outer[i] = static_cast<char>(key[i] ^ 0x5C);
     }
     const auto inner_hash = sha1(inner.append(message));
-    return sha1(outer.append(reinterpret_cast<const char*>(inner_hash.data()), inner_hash.size()));
+    const auto result = sha1(outer.append(reinterpret_cast<const char*>(inner_hash.data()), inner_hash.size()));
+    secure_wipe(key);
+    secure_wipe(inner);
+    secure_wipe(outer);
+    return result;
 }
 
 // Lowercase hex MD5, as Postgres md5() prints it.

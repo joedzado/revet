@@ -1,14 +1,15 @@
 // Output, processes, files, hashes and framework location.
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <fcntl.h>
 #include <fstream>
 #include <map>
@@ -110,6 +111,20 @@ auto c_array(std::vector<std::string>& v) -> std::vector<char*> {
     return out;
 }
 
+auto make_cloexec_pipe(std::array<int, 2>& fds) -> bool {
+    if (pipe(fds.data()) != 0) {
+        return false;
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX fcntl
+    if (fcntl(fds.at(0), F_SETFD, FD_CLOEXEC) != 0 || fcntl(fds.at(1), F_SETFD, FD_CLOEXEC) != 0) {
+        close(fds.at(0));
+        close(fds.at(1));
+        fds = {-1, -1};
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 auto spawn(const std::vector<std::string>& argv, const SpawnOptions& opts) -> Child {
@@ -120,12 +135,13 @@ auto spawn(const std::vector<std::string>& argv, const SpawnOptions& opts) -> Ch
 
     std::array<int, 2> out_pipe = {-1, -1};
     std::array<int, 2> err_pipe = {-1, -1};
-    if (opts.out == Io::Pipe && pipe(out_pipe.data()) != 0) {
+    if (opts.out == Io::Pipe && !make_cloexec_pipe(out_pipe)) {
         return child;
     }
-    if (opts.err == Io::Pipe && pipe(err_pipe.data()) != 0) {
+    if (opts.err == Io::Pipe && !make_cloexec_pipe(err_pipe)) {
         if (out_pipe.at(0) >= 0) {
-            close(out_pipe.at(0)), close(out_pipe.at(1));
+            close(out_pipe.at(0));
+            close(out_pipe.at(1));
         }
         return child;
     }
@@ -136,9 +152,13 @@ auto spawn(const std::vector<std::string>& argv, const SpawnOptions& opts) -> Ch
         if (io == Io::Null) {
             posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0);
         } else if (io == Io::Pipe) {
-            posix_spawn_file_actions_adddup2(&actions, pipe_fds.at(1), fd);
-            posix_spawn_file_actions_addclose(&actions, pipe_fds.at(0));
-            posix_spawn_file_actions_addclose(&actions, pipe_fds.at(1));
+            if (pipe_fds.at(1) != fd) {
+                posix_spawn_file_actions_adddup2(&actions, pipe_fds.at(1), fd);
+                posix_spawn_file_actions_addclose(&actions, pipe_fds.at(1));
+            }
+            if (pipe_fds.at(0) != fd) {
+                posix_spawn_file_actions_addclose(&actions, pipe_fds.at(0));
+            }
         }
     };
     route(opts.in, 0, {-1, -1}); // stdin is never piped
@@ -226,6 +246,7 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
     opts.in = Io::Null;
     opts.out = Io::Pipe;
     opts.err = Io::Pipe;
+    opts.new_session = true;
     const Child c = spawn(argv, opts);
     if (c.pid < 0) {
         r.started = false;
@@ -234,7 +255,7 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
         return r;
     }
 
-    const auto deadline = std::time(nullptr) + timeout_s;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(timeout_s);
     std::array<pollfd, 2> fds = {
         {{.fd = c.out_fd, .events = POLLIN, .revents = 0}, {.fd = c.err_fd, .events = POLLIN, .revents = 0}}};
     std::array<std::string*, 2> sinks = {&r.out, &r.err};
@@ -245,12 +266,14 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
     while (open_fds > 0) {
         int wait_ms = -1;
         if (timeout_s > 0) {
-            const auto left = deadline - std::time(nullptr);
-            if (left <= 0) {
+            const auto left_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now())
+                    .count();
+            if (left_ms <= 0) {
                 timed_out = true;
                 break;
             }
-            wait_ms = static_cast<int>(left * 1000);
+            wait_ms = static_cast<int>(std::min<long long>(left_ms, INT_MAX));
         }
         if (stop.stop_requested()) {
             timed_out = true;
@@ -283,7 +306,7 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
         }
     }
     if (timed_out) {
-        kill(c.pid, SIGKILL);
+        kill(-c.pid, SIGKILL);
     }
     std::ranges::for_each(fds | std::views::filter([](const pollfd& f) -> bool { return f.fd >= 0; }),
                           [](const pollfd& f) -> void { close(f.fd); });
@@ -306,8 +329,10 @@ auto run_inherit(const std::vector<std::string>& argv, const fs::path& cwd) -> i
 
 auto which(std::string_view name) -> std::optional<fs::path> {
     if (name.contains('/')) {
-        if (access(std::string(name).c_str(), X_OK) == 0) {
-            return fs::path(name);
+        fs::path p(name);
+        std::error_code ec;
+        if (fs::is_regular_file(p, ec) && access(p.c_str(), X_OK) == 0) {
+            return p;
         }
         return std::nullopt;
     }
@@ -356,6 +381,10 @@ void write_file(const fs::path& p, std::string_view content) {
         fail("cannot write " + p.string());
     }
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
+    if (!out) {
+        fail("failed writing " + p.string());
+    }
 }
 
 auto split_lines_keepends(std::string_view s) -> std::vector<std::string> {
@@ -442,6 +471,56 @@ auto find_up(const fs::path& start, const std::function<bool(const fs::path&)>& 
         }
     }
     return std::nullopt;
+}
+
+// ── Validation ──────────────────────────────────────────────────────────────
+
+auto is_valid_project_name(std::string_view name) -> bool {
+    if (name.empty() || name == "." || name == "..") {
+        return false;
+    }
+    return std::ranges::all_of(name, [](char c) -> bool {
+        const auto u = static_cast<unsigned char>(c);
+        return std::isalnum(u) != 0 || c == '.' || c == '_' || c == '-';
+    });
+}
+
+auto is_valid_package_name(std::string_view name) -> bool {
+    if (name.empty() || name.front() == '-' || name.front() == '.') {
+        return false;
+    }
+    return std::ranges::all_of(name, [](char c) -> bool {
+        const auto u = static_cast<unsigned char>(c);
+        return std::isalnum(u) != 0 || c == '_' || c == '-' || c == '.' || c == '+';
+    });
+}
+
+auto is_valid_package_version(std::string_view version) -> bool {
+    if (version.empty() || version.front() == '-') {
+        return false;
+    }
+    return std::ranges::all_of(version, [](char c) -> bool {
+        const auto u = static_cast<unsigned char>(c);
+        return std::isalnum(u) != 0 || c == '.' || c == '_' || c == '-' || c == '+' || c == '@' || c == '/';
+    });
+}
+
+auto is_valid_package_ref(std::string_view ref) -> bool {
+    const size_t slash = ref.find('/');
+    if (slash == std::string_view::npos) {
+        return is_valid_package_name(ref);
+    }
+    return is_valid_package_name(ref.substr(0, slash)) && is_valid_package_version(ref.substr(slash + 1));
+}
+
+auto is_valid_search_query(std::string_view query) -> bool {
+    if (query.empty() || query.front() == '-') {
+        return false;
+    }
+    return std::ranges::all_of(query, [](char c) -> bool {
+        const auto u = static_cast<unsigned char>(c);
+        return std::isalnum(u) != 0 || c == '_' || c == '-' || c == '.' || c == '+';
+    });
 }
 
 // ── Hashes ──────────────────────────────────────────────────────────────────

@@ -115,14 +115,33 @@ public:
         return *this = *this - o;
     }
 
-    // Value comparison: 1.50 equals 1.5.
+    // Value comparison: 1.50 equals 1.5. Never overflows or throws for valid Decimals.
     friend auto operator==(const Decimal& a, const Decimal& b) -> bool {
         return (a <=> b) == std::strong_ordering::equal;
     }
     friend auto operator<=>(const Decimal& a, const Decimal& b) -> std::strong_ordering {
-        const auto [x, y, scale] = aligned(a, b);
-        (void)scale;
-        return x <=> y;
+        if (a.value_ == 0 && b.value_ == 0) {
+            return std::strong_ordering::equal;
+        }
+        if (a.value_ <= 0 && b.value_ > 0) {
+            return std::strong_ordering::less;
+        }
+        if (a.value_ >= 0 && b.value_ < 0) {
+            return std::strong_ordering::greater;
+        }
+        if (a.scale_ == b.scale_) {
+            return a.value_ <=> b.value_;
+        }
+        if (a.scale_ > b.scale_) {
+            const wide p = pow10(a.scale_ - b.scale_);
+            const wide q = a.value_ / p;
+            const wide r = a.value_ % p;
+            if (q != b.value_) {
+                return q <=> b.value_;
+            }
+            return r <=> wide{0};
+        }
+        return 0 <=> (b <=> a);
     }
 
     // Changes scale, rounding if digits are dropped.
@@ -140,6 +159,9 @@ public:
         check_scale(result_scale);
         if (divisor.value_ == 0) {
             throw DecimalError("decimal: division by zero");
+        }
+        if (value_ == 0) {
+            return {0, result_scale};
         }
         // value / 10^s ÷ d / 10^t = (value * 10^(r + t - s)) / d, at scale r.
         const int shift = result_scale + divisor.scale_ - scale_;

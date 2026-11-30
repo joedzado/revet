@@ -60,6 +60,7 @@ public:
     struct Options {
         std::chrono::seconds connect_timeout{10};
         std::chrono::seconds total_timeout{30};
+        size_t max_response_bytes = 64UL * 1024UL * 1024UL;
     };
 
     CurlClient() = default;
@@ -109,6 +110,7 @@ private:
 // Global client management
 namespace global {
 auto default_client() -> Client&;
+auto default_client_ptr() -> std::shared_ptr<Client>;
 void set_client(std::shared_ptr<Client> client);
 } // namespace global
 

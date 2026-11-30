@@ -76,7 +76,10 @@ public:
             return {};
         }
         const double wait = (1.0 - b.tokens) / rule_.per_second;
-        return {.allowed = false, .retry_after = std::chrono::seconds(std::max<long>(1, std::lround(std::ceil(wait))))};
+        constexpr double k_max_wait_secs = 365.0 * 86400.0 * 100.0;
+        const double clamped_wait = std::isfinite(wait) ? std::min(wait, k_max_wait_secs) : 1.0;
+        return {.allowed = false,
+                .retry_after = std::chrono::seconds(std::max<long>(1, std::lround(std::ceil(clamped_wait))))};
     }
 
     [[nodiscard]] auto size() const -> std::size_t {
@@ -102,11 +105,16 @@ private:
     };
 
     static auto sanitize(Rule r) -> Rule {
-        if (!(r.burst >= 1)) {
-            r.burst = 1;
+        constexpr double k_max_rate = 1e9;
+        if (!std::isfinite(r.burst) || r.burst < 1.0) {
+            r.burst = 1.0;
+        } else if (r.burst > k_max_rate) {
+            r.burst = k_max_rate;
         }
-        if (!(r.per_second > 0)) {
+        if (!std::isfinite(r.per_second) || r.per_second <= 0.0) {
             r.per_second = 1e-6;
+        } else if (r.per_second > k_max_rate) {
+            r.per_second = k_max_rate;
         }
         if (r.max_keys == 0) {
             r.max_keys = 1;
@@ -116,8 +124,9 @@ private:
 
     // A bucket idle long enough to be full again is the same as no bucket: drop it.
     void expire(Clock::time_point now) {
-        const auto full_after =
-            std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(rule_.burst / rule_.per_second));
+        constexpr double k_max_expire_secs = 365.0 * 86400.0 * 100.0;
+        const double secs = std::min(rule_.burst / rule_.per_second, k_max_expire_secs);
+        const auto full_after = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(secs));
         while (!lru_.empty() && now - lru_.back().updated >= full_after) {
             index_.erase(lru_.back().key);
             lru_.pop_back();
@@ -149,6 +158,19 @@ inline auto parse_ip(std::string_view text, std::array<unsigned char, 16>& out) 
         return AF_INET6;
     }
     return 0;
+}
+
+inline auto normalize_ip(std::string_view text) -> std::string {
+    std::array<unsigned char, 16> raw{};
+    const int family = parse_ip(text, raw);
+    if (family == 0) {
+        return std::string(text);
+    }
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    if (inet_ntop(family, raw.data(), buf.data(), buf.size()) != nullptr) {
+        return buf.data();
+    }
+    return std::string(text);
 }
 
 inline auto trim(std::string_view s) -> std::string_view {
@@ -253,8 +275,11 @@ inline auto trusted_proxies() -> TrustedProxies& {
 // peer is a trusted proxy; then the list is walked from the right and the first address that is not
 // itself a trusted proxy is the client. A client-supplied header from an untrusted peer is ignored.
 inline auto client_ip(const Request& req, const TrustedProxies& trusted) -> std::string {
-    if (req.peer_ip.empty() || !trusted.contains(req.peer_ip)) {
-        return req.peer_ip;
+    if (req.peer_ip.empty()) {
+        return {};
+    }
+    if (!trusted.contains(req.peer_ip)) {
+        return detail::normalize_ip(req.peer_ip);
     }
     const auto header = req.headers.get("x-forwarded-for");
     std::string_view rest = header;
@@ -272,7 +297,7 @@ inline auto client_ip(const Request& req, const TrustedProxies& trusted) -> std:
             break;
         }
     }
-    return result;
+    return detail::normalize_ip(result);
 }
 
 inline auto client_ip(const Request& req) -> std::string {
@@ -310,9 +335,17 @@ inline auto by_key(std::shared_ptr<Limiter> limiter, std::function<std::string(c
 
 // Limit by client address. Requests with no known address share one bucket, so a failure to
 // identify the peer limits harder rather than not at all.
+inline auto by_ip(std::shared_ptr<Limiter> limiter, TrustedProxies trusted) -> Middleware {
+    return by_key(std::move(limiter), [trusted = std::move(trusted)](const Request& req) -> std::string {
+        const auto ip = client_ip(req, trusted);
+        return ip.empty() ? std::string("unknown") : ip;
+    });
+}
+
 inline auto by_ip(std::shared_ptr<Limiter> limiter, const TrustedProxies* trusted = nullptr) -> Middleware {
-    return by_key(std::move(limiter), [trusted](const Request& req) -> std::string {
-        const auto ip = client_ip(req, trusted != nullptr ? *trusted : trusted_proxies());
+    std::optional<TrustedProxies> copy = trusted != nullptr ? std::optional<TrustedProxies>(*trusted) : std::nullopt;
+    return by_key(std::move(limiter), [copy = std::move(copy)](const Request& req) -> std::string {
+        const auto ip = client_ip(req, copy ? *copy : trusted_proxies());
         return ip.empty() ? std::string("unknown") : ip;
     });
 }

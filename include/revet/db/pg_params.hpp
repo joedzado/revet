@@ -23,7 +23,11 @@ inline auto to_pg_param(T&& arg) -> std::string {
     } else if constexpr (std::is_floating_point_v<U>) {
         return std::format("{:.17g}", static_cast<double>(arg));
     } else if constexpr (std::is_integral_v<U>) {
-        return std::format("{}", static_cast<int64_t>(arg));
+        if constexpr (std::is_unsigned_v<U>) {
+            return std::format("{}", static_cast<uint64_t>(arg));
+        } else {
+            return std::format("{}", static_cast<int64_t>(arg));
+        }
     } else if constexpr (requires { arg.to_string(); } && !std::is_convertible_v<U, std::string_view>) {
         return arg.to_string(); // revet::Decimal and similar
     } else {

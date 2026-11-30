@@ -26,9 +26,14 @@ public:
 
     // Asks every thread to stop, then joins them all.
     ~Threads() {
-        const std::scoped_lock lock(mu_);
-        std::ranges::for_each(threads_, [](Entry& e) -> void { e.thread.request_stop(); });
-        threads_.clear();
+        std::vector<Entry> to_join;
+        {
+            const std::scoped_lock lock(mu_);
+            shutting_down_ = true;
+            to_join = std::move(threads_);
+            threads_.clear();
+        }
+        std::ranges::for_each(to_join, [](Entry& e) -> void { e.thread.request_stop(); });
     }
 
     // Runs f(stop_token) on a new thread. f should return soon after the token is stopped.
@@ -36,6 +41,9 @@ public:
     void spawn(F f) {
         const auto done = std::make_shared<std::atomic<bool>>(false);
         const std::scoped_lock lock(mu_);
+        if (shutting_down_) {
+            return;
+        }
         std::erase_if(threads_, [](const Entry& e) -> bool { return e.done->load(); });
         // NOLINTNEXTLINE(bugprone-exception-escape): the thread body catches everything f throws
         threads_.push_back(
@@ -62,6 +70,7 @@ private:
     };
     std::mutex mu_;
     std::vector<Entry> threads_;
+    bool shutting_down_ = false;
 };
 
 // The process-wide owner. Constructed on first use, so it is destroyed (and joins) before anything

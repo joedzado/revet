@@ -1,10 +1,12 @@
 // add, remove, lock, new, upgrade, clean, tidy, format, doctor.
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <ctre.hpp>
 #include <iterator>
 #include <ranges>
 #include <sys/utsname.h>
+#include <unistd.h>
 
 #include "cli.hpp"
 
@@ -109,17 +111,39 @@ auto missing_critical_tools() -> std::vector<std::string> {
 // ── Packages ────────────────────────────────────────────────────────────────
 
 auto cmd_add(std::string_view raw_spec) -> int {
-    std::string spec = strip(raw_spec);
+    const bool has_bad_char = std::ranges::any_of(raw_spec, [](char c) -> bool {
+        const auto u = static_cast<unsigned char>(c);
+        return u < 0x20 || u == 0x7f || c == '"' || c == '\'';
+    });
+    if (has_bad_char) {
+        err("invalid package spec: " + std::string(raw_spec));
+        return 1;
+    }
+    const std::string spec = strip(raw_spec);
     std::string name;
     std::optional<std::string> ref;
     if (const size_t at = spec.find('@'); at != std::string::npos) {
         name = strip(spec.substr(0, at));
-        ref = name + "/" + strip(spec.substr(at + 1));
-    } else if (spec.contains('/') && spec.at(0) != '/') {
-        name = strip(spec.substr(0, spec.find('/')));
-        ref = spec;
+        const std::string ver = strip(spec.substr(at + 1));
+        if (!is_valid_package_name(name) || !is_valid_package_version(ver)) {
+            err("invalid package spec: " + spec);
+            return 1;
+        }
+        ref = name + "/" + ver;
+    } else if (const size_t slash = spec.find('/'); slash != std::string::npos && slash != 0) {
+        name = strip(spec.substr(0, slash));
+        const std::string ver = strip(spec.substr(slash + 1));
+        if (!is_valid_package_name(name) || !is_valid_package_version(ver)) {
+            err("invalid package spec: " + spec);
+            return 1;
+        }
+        ref = name + "/" + ver;
     } else {
         name = spec;
+        if (!is_valid_package_name(name)) {
+            err("invalid package name: " + name);
+            return 1;
+        }
     }
 
     if (!ref) {
@@ -198,6 +222,9 @@ auto cmd_lock() -> int {
 // ── Projects ────────────────────────────────────────────────────────────────
 
 auto cmd_new(std::string_view name_view, bool empty) -> int {
+    if (!is_valid_project_name(name_view)) {
+        fail("invalid project name '" + std::string(name_view) + "' (allowed: letters, digits, '.', '_', '-')");
+    }
     const std::string name(name_view);
     const fs::path& fw = framework_dir();
     if (!fs::exists(fw / "template")) {
@@ -388,11 +415,32 @@ auto cmd_doctor() -> int {
     std::string cxx = cxx_compiler();
     std::optional<std::string> cxx_ok;
     if (!cxx.empty() && which(cxx)) {
-        const fs::path src = fs::temp_directory_path() / "revet-doctor-cxx23.cpp";
-        write_file(src, "#include <utility>\nauto f(auto x) { return x; }\nint main() { return f(0); }\n");
-        const Result r = run({cxx, "-std=c++23", "-c", src.string(), "-o", "/dev/null"}, {}, 20);
-        remove_quietly(src);
-        cxx_ok = r.rc == 0 ? std::optional<std::string>(cxx) : std::nullopt;
+        struct TempDir {
+            fs::path path;
+            TempDir() {
+                std::string tmpl = (fs::temp_directory_path() / "revet-doctor-XXXXXX").string();
+                if (char* created = mkdtemp(tmpl.data()); created != nullptr) {
+                    path = created;
+                }
+            }
+            ~TempDir() {
+                if (!path.empty()) {
+                    std::error_code ec;
+                    fs::remove_all(path, ec);
+                }
+            }
+            TempDir(const TempDir&) = delete;
+            TempDir(TempDir&&) = delete;
+            auto operator=(const TempDir&) -> TempDir& = delete;
+            auto operator=(TempDir&&) -> TempDir& = delete;
+        };
+        const TempDir tmp;
+        if (!tmp.path.empty()) {
+            const fs::path src = tmp.path / "cxx23.cpp";
+            write_file(src, "#include <utility>\nauto f(auto x) { return x; }\nint main() { return f(0); }\n");
+            const Result r = run({cxx, "-std=c++23", "-c", src.string(), "-o", "/dev/null"}, {}, 20);
+            cxx_ok = r.rc == 0 ? std::optional<std::string>(cxx) : std::nullopt;
+        }
     }
     checks.push_back({.name = "c++", .why = "C++23 compiler", .critical = true, .version = cxx_ok});
     checks.push_back({.name = "conan",
