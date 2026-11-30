@@ -62,6 +62,9 @@ done
 # The revet CLI, the codegen tool and the vendored static libs, built once here and reused by every app build.
 cmake --install "$BUILD_DIR" --prefix "$STAGE_DIR/prebuilt" >/dev/null
 ln -sf "prebuilt/bin/revet" "$STAGE_DIR/revet"
+if git -C "$SRC_DIR" rev-parse HEAD >/dev/null 2>&1; then
+    git -C "$SRC_DIR" rev-parse HEAD > "$STAGE_DIR/.commit"
+fi
 
 if [ -e "$PREFIX" ]; then
     OLD_DIR="$(mktemp -d "$(dirname "$PREFIX")/.current.old.XXXXXX")"
@@ -76,6 +79,13 @@ else
         mv "$OLD_DIR" "$PREFIX" || true
     fi
     err "Failed to move staged install into $PREFIX"
+fi
+
+if [ -f "$SRC_DIR/scripts/update.sh" ]; then
+    UPDATE_TMP="$(mktemp "$REVET_HOME/.update.sh.XXXXXX")"
+    cp "$SRC_DIR/scripts/update.sh" "$UPDATE_TMP"
+    chmod +x "$UPDATE_TMP"
+    mv "$UPDATE_TMP" "$REVET_HOME/update.sh"
 fi
 
 if [ -w "$(dirname "$BIN_LINK")" ]; then
