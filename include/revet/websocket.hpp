@@ -431,8 +431,11 @@ public:
         if (!d.enabled) {
             return;
         }
-        if (deflateInit2(&zout_, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -d.server_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK ||
-            inflateInit2(&zin_, -15) != Z_OK) {
+        if (deflateInit2(&zout_, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -d.server_bits, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+            throw Error("zlib initialization failed");
+        }
+        if (inflateInit2(&zin_, -15) != Z_OK) {
+            deflateEnd(&zout_);
             throw Error("zlib initialization failed");
         }
         deflate_ = true;
@@ -535,9 +538,13 @@ public:
                     return std::nullopt;
                 }
                 validate_close_payload(*payload);
-                write(Opcode::Close, *payload);
-                open_ = false;
-                ::shutdown(fd_, SHUT_RDWR);
+                {
+                    const std::scoped_lock lock(write_mu_);
+                    if (open_.exchange(false)) {
+                        send_all(encode_frame(Opcode::Close, *payload));
+                        ::shutdown(fd_, SHUT_RDWR);
+                    }
+                }
                 return std::nullopt;
             }
             if (op == Opcode::Continuation) {
@@ -821,7 +828,10 @@ private:
         for (bool more = true; more; more = zout_.avail_out == 0) {
             zout_.next_out = buf.data();
             zout_.avail_out = static_cast<uInt>(buf.size());
-            deflate(&zout_, Z_SYNC_FLUSH);
+            const int rc = deflate(&zout_, Z_SYNC_FLUSH);
+            if (rc != Z_OK && rc != Z_BUF_ERROR) {
+                throw Error("zlib deflate failed");
+            }
             out.append(c_api::chars(std::span<const unsigned char>(buf)).substr(0, buf.size() - zout_.avail_out));
         }
         constexpr std::string_view kTail("\0\0\xff\xff", 4);

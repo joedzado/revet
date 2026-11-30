@@ -358,33 +358,30 @@ auto finish_registration(H& h, std::string_view challenge_id, std::string_view c
         return detail::fail(Failure::Kind::bad_request);
     }
 
-    detail::Tx<H> tx(h);
+    // Consume outside the registration transaction so the single-use invariant holds even when
+    // the subsequent user/identity insert rolls back (e.g. credential_taken or no_such_user).
     const auto ch = detail::consume_challenge(h, challenge_id, now);
     if (!ch || (ch->purpose != detail::k_register_new && ch->purpose != detail::k_register_add)) {
-        tx.commit(); // the consume is kept: a challenge that was tried is spent
         return detail::fail(Failure::Kind::challenge_invalid);
     }
     const bool is_new = ch->purpose == detail::k_register_new;
     if (!expect.permits(is_new, ch->user_id)) {
-        tx.commit();
         return detail::fail(Failure::Kind::user_mismatch);
     }
 
     const auto verified = webauthn::verify_registration(config().rp, ch->challenge, *cdj, *att);
     if (!verified) {
-        tx.commit();
         return detail::fail(Failure::Kind::verification_failed, verified.error());
     }
 
     const auto credential_id = webauthn::base64url_encode(verified->credential_id);
+    detail::Tx<H> tx(h);
     if (web::auth::find_user(h, "passkey", credential_id)) {
-        tx.commit();
         return detail::fail(Failure::Kind::credential_taken);
     }
     if (is_new) {
         if (!web::auth::create_user_within(h, ch->user_id, "passkey", credential_id)) {
-            return detail::fail(
-                Failure::Kind::credential_taken); // rolls back, challenge included: retry with a new one
+            return detail::fail(Failure::Kind::credential_taken);
         }
     } else {
         const auto linked = web::auth::link_identity_within(h, ch->user_id, "passkey", credential_id);

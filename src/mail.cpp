@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <curl/curl.h>
+#include <mutex>
 #include <revet/mail.hpp>
 
 namespace web::mail {
@@ -53,7 +54,9 @@ auto send_smtp(const Config& cfg, const Message& m, std::string& error) -> bool 
         return false;
     }
 
-    static const bool curl_ready = [] -> bool { return curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK; }();
+    static std::once_flag curl_init_flag;
+    static bool curl_ready = false;
+    std::call_once(curl_init_flag, [] -> void { curl_ready = (curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK); });
     if (!curl_ready) {
         error = "curl failed to initialise";
         return false;

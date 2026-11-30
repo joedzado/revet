@@ -1,7 +1,10 @@
 #pragma once
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <revet/web.hpp>
+#include <unistd.h>
 
 namespace uploads {
 
@@ -22,8 +25,21 @@ inline auto atomic_move(const std::filesystem::path& from, const std::filesystem
     if (!ec) {
         return true;
     }
-    std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, ec);
+    auto tmpl = (to.parent_path() / ".revet_upload_tmp_XXXXXX").string();
+    const int fd = ::mkstemp(tmpl.data());
+    if (fd < 0) {
+        return false;
+    }
+    ::close(fd);
+    const std::filesystem::path tmp(tmpl);
+    std::filesystem::copy_file(from, tmp, std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, to, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
         return false;
     }
     std::filesystem::remove(from, ec);
@@ -98,7 +114,7 @@ struct AllowConfig {
 // On fail: removes all files from tmp, returns 422.
 // Returns 500 if validated_dir fails directory validation.
 inline auto allow(AllowConfig cfg) -> web::Middleware {
-    return [cfg = std::move(cfg)](const web::Request&, const web::Next& next) -> web::Response {
+    return [cfg = std::move(cfg)](const web::Request& req, const web::Next& next) -> web::Response {
         auto& files = web::Context::current().files;
         if (files.empty()) {
             return next();
@@ -107,6 +123,9 @@ inline auto allow(AllowConfig cfg) -> web::Middleware {
         const auto root = cfg.project_root.empty() ? std::filesystem::current_path() : cfg.project_root;
 
         if (!detail::validate_dir(cfg.validated_dir, root)) {
+            detail::remove_all_files(files);
+            files.clear();
+            req.files.clear();
             return {.status = web::status::internal_error};
         }
 
@@ -119,23 +138,42 @@ inline auto allow(AllowConfig cfg) -> web::Middleware {
                 file.detected_type = web::detail::detect_type(file.path);
                 if (!cfg.types.empty() && !std::ranges::contains(cfg.types, file.detected_type)) {
                     detail::remove_all_files(files);
+                    files.clear();
+                    req.files.clear();
                     return {.status = web::status::unprocessable_entity};
                 }
             }
 
             if (!std::ranges::all_of(cfg.validators, [&](const auto& v) -> bool { return v(file); })) {
                 detail::remove_all_files(files);
+                files.clear();
+                req.files.clear();
                 return {.status = web::status::unprocessable_entity};
             }
 
             auto dest = file.validated_dir / file.path.filename();
+            if (std::filesystem::exists(dest)) {
+                const auto stem = dest.stem().string();
+                const auto ext = dest.extension().string();
+                for (int i = 1;; ++i) {
+                    auto candidate = file.validated_dir / std::format("{}_{}{}", stem, i, ext);
+                    if (!std::filesystem::exists(candidate)) {
+                        dest = std::move(candidate);
+                        break;
+                    }
+                }
+            }
             if (!detail::atomic_move(file.path, dest)) {
                 detail::remove_all_files(files);
+                files.clear();
+                req.files.clear();
                 return {.status = web::status::internal_error};
             }
+            file.filename = dest.filename().string();
             file.path = std::move(dest);
         }
 
+        req.files = files;
         return next();
     };
 }

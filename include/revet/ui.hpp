@@ -24,6 +24,31 @@ namespace detail {
 inline auto cls(std::string_view name) -> html::Node {
     return html::Node{html::raw_tag{}, std::format(" .{}", name)};
 }
+
+// Restricts an ID used inside CSS selectors (#id) to safe identifier characters.
+inline auto sanitize_css_ident(std::string_view s) -> std::string {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out += c;
+        }
+    }
+    return out;
+}
+
+// Restricts a simple CSS scope selector (e.g. "body", "#wrap", ".box") to safe selector characters.
+inline auto sanitize_css_selector(std::string_view s) -> std::string {
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '#' || c == '.') {
+            out += c;
+        }
+    }
+    return out.empty() ? std::string("body") : out;
+}
 } // namespace detail
 
 // ── CSS helpers ───────────────────────────────────────────────────────────────
@@ -158,18 +183,23 @@ struct tab_item {
 };
 
 inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items) -> html::Node {
+    const auto safe_base = detail::sanitize_css_ident(base_id);
     std::string inst_css;
     html::Node nav_nodes;
     html::Node panel_nodes;
     bool first = true;
     for (const auto& item : items) {
-        const auto fid = std::format("{}-{}", base_id, item.id);
+        const auto safe_item = detail::sanitize_css_ident(item.id);
+        const auto fid = std::format("{}-{}", safe_base, safe_item);
         const auto panel_id = std::format("uitabp-{}", fid);
         inst_css += std::format("body:has(#{}:checked) #{}{{display:block}}", fid, panel_id);
         nav_nodes = std::move(nav_nodes) +
                     html::input{
-                        html::attr.type("radio"),    html::attr.name(std::string(base_id)),         html::attr.id(fid),
-                        detail::cls("ui-tab-radio"), (first ? html::attr.checked() : html::Node{}),
+                        html::attr.type("radio"),
+                        html::attr.name(safe_base),
+                        html::attr.id(fid),
+                        detail::cls("ui-tab-radio"),
+                        (first ? html::attr.checked() : html::Node{}),
                     } +
                     html::label{html::attr.for_(fid), detail::cls("ui-tab-label"), item.label};
         panel_nodes =
@@ -274,27 +304,30 @@ inline auto sidebar(std::string_view id, html::Node sidebar_content, html::Node 
 
 inline auto theme_toggle(std::string_view id, bool init_dark = false, std::string_view toggle_path = "",
                          std::string_view scope = "body") -> html::Node {
-    const auto fid = std::format("uitm-{}", id);
+    const auto safe_id = detail::sanitize_css_ident(id);
+    const auto safe_scope = detail::sanitize_css_selector(scope);
+    const auto fid = std::format("uitm-{}", safe_id);
     // Scoped toggles pin light as the base so the toggle is bidirectional
     // regardless of page theme. Page-level (body) inherits system default.
     std::string inst_css;
-    if (scope != "body") {
-        inst_css += std::format("{}{{", scope) + "--bg:#f4f1eb;--surface:#eae7e0;--surface2:#dedad2;--border:#cdc9bf;"
-                                                 "--text:#1b1916;--muted:#6c6860;--accent:#2563eb;--accent-dim:#1d4ed8;"
-                                                 "--accent-fg:#fff;--code-bg:#e4e0d8;--code-fg:#1e293b;"
-                                                 "--ok:#166534;--ok-bg:#dcfce7;--ok-bd:#86efac;"
-                                                 "--err:#991b1b;--err-bg:#fee2e2;--err-bd:#fca5a5}";
+    if (safe_scope != "body") {
+        inst_css += std::format("{}{{", safe_scope) +
+                    "--bg:#f4f1eb;--surface:#eae7e0;--surface2:#dedad2;--border:#cdc9bf;"
+                    "--text:#1b1916;--muted:#6c6860;--accent:#2563eb;--accent-dim:#1d4ed8;"
+                    "--accent-fg:#fff;--code-bg:#e4e0d8;--code-fg:#1e293b;"
+                    "--ok:#166534;--ok-bg:#dcfce7;--ok-bd:#86efac;"
+                    "--err:#991b1b;--err-bg:#fee2e2;--err-bd:#fca5a5}";
     }
-    inst_css += std::format("{}:has(#{}:checked){{", scope, fid) +
+    inst_css += std::format("{}:has(#{}:checked){{", safe_scope, fid) +
                 "--bg:#060b14;--surface:#0c1220;--surface2:#111927;--border:#1c2a3a;"
                 "--text:#e0e8f4;--muted:#7086a0;--accent:#38bdf8;--accent-dim:#0ea5e9;"
                 "--accent-fg:#001220;--code-bg:#040810;--code-fg:#7dd3fc;"
                 "--ok:#4ade80;--ok-bg:#042011;--ok-bd:#166534;"
                 "--err:#fca5a5;--err-bg:#3b0808;--err-bd:#991b1b}";
-    const auto htmx_attrs = toggle_path.empty() ? html::Node{}
-                                                : html::raw(std::format(" hx-post=\"{}\""
-                                                                        " hx-trigger=\"change\" hx-swap=\"none\"",
-                                                                        toggle_path));
+    const auto htmx_attrs = toggle_path.empty()
+                                ? html::Node{}
+                                : html::fragment(html::attr("hx-post", sanitize::safe_url(toggle_path)),
+                                                 html::attr("hx-trigger", "change"), html::attr("hx-swap", "none"));
     return html::style{html::raw(inst_css)} +
            html::input{html::attr.type("checkbox"), html::attr.id(fid), detail::cls("ui-tm-cb"),
                        init_dark ? html::attr.checked() : html::Node{}, htmx_attrs} +
@@ -447,8 +480,10 @@ inline auto fullscreen(std::string_view target = "") -> html::Node {
     html::detail::ui_js_registry().emplace(
         "fullscreen", "document.addEventListener('click',e=>{"
                       "const t=e.target.closest('[data-fullscreen]');if(!t)return;"
-                      "const el=t.dataset.fullscreenTarget"
-                      "?document.querySelector(t.dataset.fullscreenTarget):document.documentElement;"
+                      "let el=document.documentElement;"
+                      "if(t.dataset.fullscreenTarget){try{el=document.querySelector(t.dataset.fullscreenTarget)}"
+                      "catch{return}}"
+                      "if(!el)return;"
                       "document.fullscreenElement?document.exitFullscreen():el.requestFullscreen()});");
     return html::fragment(html::Node{html::raw_tag{}, " data-fullscreen=\"\""},
                           target.empty() ? html::Node{} : html::attr.data("fullscreen-target", target));
@@ -489,10 +524,10 @@ inline auto text(std::string_view value) -> html::Node {
                                            "function _cwCopy(el){"
                                            "const txt=el.dataset.copyText;"
                                            "const ok=()=>{"
-                                           "const prev=el.innerHTML;"
+                                           "if(el._cwPrev===undefined)el._cwPrev=el.innerHTML;"
                                            "el.textContent='Copied!';"
                                            "clearTimeout(el._cwt);"
-                                           "el._cwt=setTimeout(()=>el.innerHTML=prev,1400)"
+                                           "el._cwt=setTimeout(()=>{el.innerHTML=el._cwPrev;el._cwPrev=undefined},1400)"
                                            "};"
                                            "if(navigator.clipboard?.writeText){"
                                            "navigator.clipboard.writeText(txt).then(ok).catch(()=>_cwFb(txt,ok))"

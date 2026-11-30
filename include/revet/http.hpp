@@ -1,5 +1,8 @@
 #pragma once
 
+#include <coroutine>
+#include <exception>
+#include <memory>
 #include <revet/http_client.hpp>
 #include <revet/thread_pool.hpp>
 #include <string>
@@ -13,28 +16,43 @@ class Awaitable {
 public:
     explicit Awaitable(std::string method, std::string url, Client* client = nullptr)
         : method_(std::move(method)), url_(std::move(url)),
-          client_(client != nullptr ? client : &global::default_client()) {}
+          owned_client_(client == nullptr ? global::default_client_ptr() : nullptr),
+          client_(client != nullptr ? client : owned_client_.get()) {}
 
     [[nodiscard]] auto await_ready() const -> bool {
         return false;
     }
 
     void await_suspend(std::coroutine_handle<> h) {
-        web::detail::io_submit([this, h] mutable -> auto {
-            response_ = client_->execute(method_, url_, {}, "");
+        auto work = [this, h] mutable -> void {
+            try {
+                response_ = client_->execute(method_, url_, {}, "");
+            } catch (...) {
+                exception_ = std::current_exception();
+            }
             h.resume();
-        });
+        };
+        if (auto* pool = web::detail::io_pool().get()) {
+            pool->submit(std::move(work));
+        } else {
+            work();
+        }
     }
 
     auto await_resume() -> ResultType {
+        if (exception_) {
+            std::rethrow_exception(exception_);
+        }
         return response_;
     }
 
 private:
     std::string method_;
     std::string url_;
+    std::shared_ptr<Client> owned_client_;
     Client* client_;
     Response response_;
+    std::exception_ptr exception_;
 };
 
 // Helper functions

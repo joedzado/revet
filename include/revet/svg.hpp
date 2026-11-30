@@ -20,6 +20,9 @@ struct leaf : html::Node {
 // ── Attribute helpers ─────────────────────────────────────────────────────────
 struct attr_t {
     constexpr auto operator()(std::string_view name, const html::attr_value& value) const -> html::Node {
+        if (!html::detail::is_valid_attr_name(name)) {
+            return {};
+        }
         return html::Node{html::raw_tag{}, std::format(" {}=\"{}\"", name, sanitize::html_escape(value.s))};
     }
 
@@ -130,8 +133,8 @@ struct attr_t {
     [[nodiscard]] constexpr auto style(const html::attr_value& v) const {
         return (*this)("style", v);
     }
-    [[nodiscard]] constexpr auto href(const html::attr_value& v) const {
-        return (*this)("href", v);
+    [[nodiscard]] auto href(const html::attr_value& v) const {
+        return (*this)("href", sanitize::safe_url(v.s));
     }
     [[nodiscard]] constexpr auto aria_label(const html::attr_value& v) const {
         return (*this)("aria-label", v);

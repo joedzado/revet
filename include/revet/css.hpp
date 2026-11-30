@@ -263,22 +263,35 @@ struct html_doc : Node {
     }
 
     [[nodiscard]] auto render() const -> std::string {
-        std::string css;
-        css.reserve(50 + detail::all_css_block().size() + (detail::ui_css_registry().size() * 100) +
-                    (detail::style_registry().size() * 150));
-        css += "<style>";
-        css += detail::all_css_block();
+        struct RegistryGuard {
+            RegistryGuard() = default;
+            RegistryGuard(const RegistryGuard&) = delete;
+            auto operator=(const RegistryGuard&) -> RegistryGuard& = delete;
+            RegistryGuard(RegistryGuard&&) = delete;
+            auto operator=(RegistryGuard&&) -> RegistryGuard& = delete;
+            ~RegistryGuard() {
+                detail::style_registry().clear();
+                detail::ui_css_registry().clear();
+                detail::ui_js_registry().clear();
+            }
+        };
+        const RegistryGuard guard;
+
+        std::string raw_css;
+        raw_css.reserve(detail::all_css_block().size() + (detail::ui_css_registry().size() * 100) +
+                        (detail::style_registry().size() * 150));
+        raw_css += detail::all_css_block();
         for (const auto& [k, rules] : detail::ui_css_registry()) {
-            css += rules;
+            raw_css += rules;
         }
         for (const auto& [name, rules] : detail::style_registry()) {
-            css += '.';
-            css += name;
-            css += '{';
-            css += rules;
-            css += '}';
+            raw_css += '.';
+            raw_css += name;
+            raw_css += '{';
+            raw_css += rules;
+            raw_css += '}';
         }
-        css += "</style>";
+        const std::string css = "<style>" + detail::escape_closing_tag(raw_css, "style") + "</style>";
 
         std::string out = lang.empty() ? "<!DOCTYPE html><html>"
                                        : std::format("<!DOCTYPE html><html lang=\"{}\">", sanitize::html_escape(lang));
@@ -287,10 +300,25 @@ struct html_doc : Node {
         const auto pos = out.find(STYLES_SENTINEL);
         if (pos != std::string::npos) {
             out.replace(pos, STYLES_SENTINEL.size(), css);
-        } else if (const size_t head = out.find("<head>"); head != std::string::npos) {
-            out.insert(head + 6, css);
         } else {
-            out.insert(0, css);
+            size_t head_insert = std::string::npos;
+            for (size_t search = 0; (search = out.find("<head", search)) != std::string::npos; search += 5) {
+                if (search + 5 < out.size()) {
+                    const char next = out.at(search + 5);
+                    if (next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r') {
+                        const size_t gt = out.find('>', search + 5);
+                        if (gt != std::string::npos) {
+                            head_insert = gt + 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (head_insert != std::string::npos) {
+                out.insert(head_insert, css);
+            } else {
+                out.insert(0, css);
+            }
         }
 
         std::string js;
@@ -298,7 +326,7 @@ struct html_doc : Node {
             js += snippet;
         }
         if (!js.empty()) {
-            const auto script = "<script>" + js + "</script>";
+            const auto script = "<script>" + detail::escape_closing_tag(js, "script") + "</script>";
             const auto body = out.rfind("</body>");
             if (body != std::string::npos) {
                 out.insert(body, script);
@@ -306,9 +334,6 @@ struct html_doc : Node {
                 out += script;
             }
         }
-        detail::style_registry().clear();
-        detail::ui_css_registry().clear();
-        detail::ui_js_registry().clear();
         return out;
     }
 };

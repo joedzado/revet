@@ -40,6 +40,9 @@ inline void append_quoted(std::string& out, std::string_view s) {
             case '\f':
                 out += "\\f";
                 break;
+            case '<':
+                out += "\\u003c";
+                break;
             default:
                 if (static_cast<unsigned char>(c) < 0x20) {
                     out += std::format("\\u{:04x}", static_cast<unsigned char>(c));
@@ -106,16 +109,19 @@ public:
         return *this;
     }
     auto value(const char* s) -> Writer& {
-        return value(std::string_view(s));
+        return s == nullptr ? raw("null") : value(std::string_view(s));
     }
     auto value(const std::string& s) -> Writer& {
         return value(std::string_view(s));
+    }
+    auto value(char c) -> Writer& {
+        return value(std::string_view(&c, 1));
     }
     auto value(bool b) -> Writer& {
         return raw(b ? "true" : "false");
     }
     template<std::integral T>
-        requires(!std::is_same_v<T, bool>)
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>)
     auto value(T v) -> Writer& {
         return raw(std::format("{}", v));
     }

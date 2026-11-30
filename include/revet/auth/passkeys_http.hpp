@@ -150,6 +150,17 @@ inline auto optional_user(const web::Request& req) -> std::expected<std::optiona
     return p;
 }
 
+inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return;
+    }
+    std::size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s.at(n)) & 0xC0U) == 0x80U) {
+        --n;
+    }
+    s.resize(n);
+}
+
 } // namespace detail
 
 template<typename Open>
@@ -186,20 +197,18 @@ auto register_options(const web::Request& req, Open open) -> web::Response {
 
 template<typename Open>
 auto register_finish(const web::Request& req, Open open) -> web::Response {
+    const auto who = detail::optional_user(req);
+    if (!who) {
+        return who.error();
+    }
     auto body = detail::Body::parse(req);
     if (!body) {
         return body.error();
     }
     auto label = body->str("label");
-    if (label.size() > 128) {
-        label.resize(128);
-    }
+    detail::truncate_utf8(label, 128);
     // The caller that finishes a ceremony is the one that started it: a signed-in caller adds a passkey
     // to their own account (and only while their session is live), an anonymous one creates an account.
-    const auto who = detail::optional_user(req);
-    if (!who) {
-        return who.error();
-    }
     auto h = open();
     if (*who && !tokens::session_active(h, (*who)->session_id)) {
         return web::api::error(web::status::unauthorized, "unauthorized");
@@ -224,9 +233,7 @@ auto register_finish(const web::Request& req, Open open) -> web::Response {
         if (device.empty()) {
             device = label;
         }
-        if (device.size() > 128) {
-            device.resize(128);
-        }
+        detail::truncate_utf8(device, 128);
         detail::tokens_json(w, tokens::issue(h, done->user_id, device));
     }
     w.end();
@@ -257,9 +264,7 @@ auto login_finish(const web::Request& req, Open open) -> web::Response {
     }
 
     auto device = body->str("device");
-    if (device.size() > 128) {
-        device.resize(128);
-    }
+    detail::truncate_utf8(device, 128);
     revet::json::Writer w;
     w.object().key("user_id").value(in->user_id);
     detail::tokens_json(w, tokens::issue(h, in->user_id, device));
@@ -303,6 +308,9 @@ auto remove(const web::Request& req, Open open) -> web::Response {
         return body.error();
     }
     auto h = open();
+    if (!tokens::session_active(h, who.session_id)) {
+        return web::api::error(web::status::unauthorized, "unauthorized");
+    }
     switch (remove_passkey(h, who.user_id, body->str("credential_id"))) {
         case RemoveResult::removed:
             return detail::json_response(R"({"removed":true})");

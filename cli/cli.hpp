@@ -94,6 +94,13 @@ auto is_hidden(const fs::directory_entry& e) -> bool;
 // The nearest of `start` and its parents for which pred is true.
 auto find_up(const fs::path& start, const std::function<bool(const fs::path&)>& pred) -> std::optional<fs::path>;
 
+// ── Validation ──────────────────────────────────────────────────────────────
+auto is_valid_project_name(std::string_view name) -> bool;
+auto is_valid_package_name(std::string_view name) -> bool;
+auto is_valid_package_version(std::string_view version) -> bool;
+auto is_valid_package_ref(std::string_view ref) -> bool;
+auto is_valid_search_query(std::string_view query) -> bool;
+
 // ── Hashes (hex) ────────────────────────────────────────────────────────────
 auto md5_hex(std::string_view data) -> std::string;
 auto sha1_hex(std::string_view data) -> std::string;

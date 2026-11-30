@@ -1,7 +1,9 @@
 // `revet packages`: browse, add, upgrade and remove Conan dependencies (FTXUI).
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
@@ -9,6 +11,7 @@
 #include <ftxui/dom/elements.hpp>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <ranges>
 #include <revet/background.hpp>
 #include <thread>
@@ -51,10 +54,20 @@ struct State {
 
 // Background work posts results back to the UI thread. The screen and state are never
 // freed: threads still waiting on `conan list` may post after the loop has ended.
+struct SearchDebouncer {
+    std::mutex mu;
+    std::condition_variable_any cv;
+    unsigned pending_gen = 0;
+    std::chrono::steady_clock::time_point deadline;
+    bool armed = false;
+    bool started = false;
+};
+
 struct Ui {
     App* screen = nullptr;
     State* st = nullptr;
     std::atomic<bool> bg_failed{false};
+    SearchDebouncer debouncer;
 };
 auto tui() -> Ui& {
     static Ui state;
@@ -93,6 +106,11 @@ void bg_latest(std::vector<std::string> names) {
 }
 
 void bg_search(const std::string& q) {
+    if (!is_valid_search_query(q)) {
+        tui().st->searching = false;
+        tui().st->results.clear();
+        return;
+    }
     in_background([q](const std::stop_token& stop) -> void {
         const Result r = run({"conan", "list", q + "*", "-r", "conancenter"}, {}, 15, stop);
         std::map<std::string, std::vector<std::string>> by_pkg;
@@ -122,6 +140,10 @@ void bg_search(const std::string& q) {
 }
 
 void bg_versions(const std::string& pkg) {
+    if (!is_valid_package_name(pkg)) {
+        tui().st->ver_loading = false;
+        return;
+    }
     in_background([pkg](const std::stop_token& stop) -> void {
         const Result r = run({"conan", "list", pkg + "/*", "-r", "conancenter"}, {}, 15, stop);
         std::vector<std::string> refs = r.rc == 0 ? conan_refs(r.out, pkg) : std::vector<std::string>{};
@@ -149,11 +171,16 @@ void invalidate() {
     fs::remove("revet.lock", ec);
 }
 
-void set_dep(State& st, const std::string& name, const std::string& ref) {
+auto set_dep(State& st, const std::string& name, const std::string& ref) -> bool {
+    if (!is_valid_package_name(name) || !is_valid_package_ref(ref)) {
+        st.status = "Invalid package reference: " + ref;
+        return false;
+    }
     const std::string content = upsert_dep(read_toml(), name, ref);
     write_toml(content);
     st.installed = deps_from_toml(content);
     invalidate();
+    return true;
 }
 
 void drop_installed_from_results(State& st) {
@@ -305,24 +332,62 @@ auto render(const State& st) -> Element {
 
 // ── Keys ────────────────────────────────────────────────────────────────────
 
+// NOLINTBEGIN(bugprone-exception-escape)
 void schedule_search(State& st) {
     const unsigned gen = ++st.query_gen;
     st.status.clear();
-    in_background([gen](const std::stop_token&) -> void {
-        std::this_thread::sleep_for(std::chrono::milliseconds(450));
-        post([gen] -> void {
-            State& s = *tui().st;
-            if (gen != s.query_gen || s.view != View::Search) {
-                return;
-            }
-            s.results.clear();
-            s.searching = !s.query.empty();
-            if (s.searching) {
-                bg_search(s.query);
+    SearchDebouncer& d = tui().debouncer;
+    bool need_spawn = false;
+    {
+        const std::scoped_lock lock(d.mu);
+        d.pending_gen = gen;
+        d.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(450);
+        d.armed = true;
+        if (!d.started) {
+            d.started = true;
+            need_spawn = true;
+        }
+    }
+    if (need_spawn) {
+        in_background([](const std::stop_token& stop) -> void {
+            SearchDebouncer& deb = tui().debouncer;
+            std::unique_lock lock(deb.mu);
+            while (!stop.stop_requested()) {
+                if (!deb.armed) {
+                    deb.cv.wait(lock, stop, [&] -> bool { return deb.armed; });
+                    if (stop.stop_requested()) {
+                        break;
+                    }
+                }
+                const auto target = deb.deadline;
+                const unsigned cur_gen = deb.pending_gen;
+                (void)deb.cv.wait_until(lock, stop, target, [&] -> bool { return deb.pending_gen != cur_gen; });
+                if (stop.stop_requested()) {
+                    break;
+                }
+                if (deb.pending_gen != cur_gen) {
+                    continue;
+                }
+                deb.armed = false;
+                lock.unlock();
+                post([cur_gen] -> void {
+                    State& s = *tui().st;
+                    if (cur_gen != s.query_gen || s.view != View::Search) {
+                        return;
+                    }
+                    s.results.clear();
+                    s.searching = !s.query.empty() && is_valid_search_query(s.query);
+                    if (s.searching) {
+                        bg_search(s.query);
+                    }
+                });
+                lock.lock();
             }
         });
-    });
+    }
+    d.cv.notify_one();
 }
+// NOLINTEND(bugprone-exception-escape)
 
 auto on_installed(State& st, const Event& e) -> bool {
     const auto n = static_cast<int>(st.installed.size());
@@ -344,8 +409,9 @@ auto on_installed(State& st, const Event& e) -> bool {
             st.status = "Still checking latest version for " + name + "…";
         } else if (lat->second != *find_dep(st.installed, name)) {
             const std::string ref = lat->second;
-            set_dep(st, name, ref);
-            st.status = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)";
+            if (set_dep(st, name, ref)) {
+                st.status = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)";
+            }
         } else {
             st.status = name + " is already at latest (" + ref_version(lat->second) + ")";
         }
@@ -382,16 +448,21 @@ auto on_search(State& st, const Event& e) -> bool {
         st.srch_cur = (n != 0) ? std::min(n - 1, st.srch_cur + 1) : 0;
     } else if (e == Event::Return && n != 0) {
         auto [name, ref] = st.results.at(static_cast<size_t>(st.srch_cur));
-        set_dep(st, name, ref);
-        drop_installed_from_results(st);
-        st.status = "✔ added " + ref + "  (run revet build to install)";
-        bg_latest({name});
+        if (set_dep(st, name, ref)) {
+            drop_installed_from_results(st);
+            st.status = "✔ added " + ref + "  (run revet build to install)";
+            bg_latest({name});
+        }
     } else if (e == Event::Character('v') && n != 0) {
         open_versions(st, st.results.at(static_cast<size_t>(st.srch_cur)).first, View::Search);
-    } else if (e.is_character() && e.character().size() == 1 && e.character().at(0) >= 32 &&
-               e.character().at(0) <= 126) {
-        st.query += e.character();
-        schedule_search(st);
+    } else if (e.is_character() && e.character().size() == 1) {
+        const char ch = e.character().at(0);
+        const auto u = static_cast<unsigned char>(ch);
+        const bool ok_char = std::isalnum(u) != 0 || ch == '_' || ch == '-' || ch == '.' || ch == '+';
+        if (ok_char && (!st.query.empty() || ch != '-')) {
+            st.query += ch;
+            schedule_search(st);
+        }
     } else {
         return false;
     }
@@ -409,12 +480,13 @@ auto on_versions(State& st, const Event& e) -> bool {
         st.ver_cur = (n != 0) ? std::min(n - 1, st.ver_cur + 1) : 0;
     } else if (e == Event::Return && n != 0) {
         const std::string ref = st.versions.at(static_cast<size_t>(st.ver_cur));
-        set_dep(st, st.ver_pkg, ref);
-        if (st.ver_origin == View::Search) {
-            drop_installed_from_results(st);
+        if (set_dep(st, st.ver_pkg, ref)) {
+            if (st.ver_origin == View::Search) {
+                drop_installed_from_results(st);
+            }
+            st.view = st.ver_origin;
+            st.status = "✔ set " + st.ver_pkg + " → " + ref_version(ref) + "  (run revet build)";
         }
-        st.view = st.ver_origin;
-        st.status = "✔ set " + st.ver_pkg + " → " + ref_version(ref) + "  (run revet build)";
     } else {
         return false;
     }

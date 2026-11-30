@@ -45,6 +45,7 @@ using Key = std::array<unsigned char, crypto_secretbox_KEYBYTES>;
 
 // Fills key from REVET_COOKIE_KEY env var, or derives from hostname as a fallback.
 inline void get_key(Key& key) {
+    init();
     const char* key_env = std::getenv("REVET_COOKIE_KEY");
     if (key_env != nullptr) {
         if (std::strlen(key_env) != 64) {
@@ -67,7 +68,9 @@ inline void get_key(Key& key) {
             log::warn("REVET_COOKIE_KEY is not set — deriving key from hostname. "
                       "Set REVET_COOKIE_KEY to a 64-char hex string for production use.");
             std::array<char, 256> hostname{};
-            gethostname(hostname.data(), hostname.size() - 1);
+            if (gethostname(hostname.data(), hostname.size() - 1) != 0 || hostname.at(0) == '\0') {
+                throw std::runtime_error("Failed to determine hostname for fallback key");
+            }
             std::array<unsigned char, crypto_pwhash_SALTBYTES> salt{};
             const size_t hlen = std::strlen(hostname.data());
             crypto_generichash(salt.data(), salt.size(), c_api::uchars(hostname), hlen, nullptr, 0);
@@ -81,7 +84,21 @@ inline void get_key(Key& key) {
     }
 }
 
-// Encrypt plaintext with XChaCha20-Poly1305
+namespace detail {
+struct KeyWiper {
+    Key& key;
+    explicit KeyWiper(Key& k) noexcept : key(k) {}
+    ~KeyWiper() {
+        sodium_memzero(key.data(), key.size());
+    }
+    KeyWiper(const KeyWiper&) = delete;
+    auto operator=(const KeyWiper&) -> KeyWiper& = delete;
+    KeyWiper(KeyWiper&&) = delete;
+    auto operator=(KeyWiper&&) -> KeyWiper& = delete;
+};
+} // namespace detail
+
+// Encrypt plaintext with XSalsa20-Poly1305
 // Returns: base64(nonce || ciphertext)
 inline auto encrypt(std::string_view plaintext) -> std::string {
     static thread_local bool initialized = false;
@@ -91,6 +108,7 @@ inline auto encrypt(std::string_view plaintext) -> std::string {
     }
 
     Key key{};
+    const detail::KeyWiper wipe{key};
     get_key(key);
 
     // Generate random nonce
@@ -106,7 +124,7 @@ inline auto encrypt(std::string_view plaintext) -> std::string {
     std::string combined(nonce.begin(), nonce.end());
     combined.append(ciphertext);
 
-    std::vector<char> b64((combined.size() * 2) + 1);
+    std::vector<char> b64(sodium_base64_ENCODED_LEN(combined.size(), sodium_base64_VARIANT_ORIGINAL));
     sodium_bin2base64(b64.data(), b64.size(), c_api::uchars(combined), combined.size(), sodium_base64_VARIANT_ORIGINAL);
 
     return {b64.data()};
@@ -121,6 +139,7 @@ inline auto decrypt(std::string_view encrypted) -> std::string {
     }
 
     Key key{};
+    const detail::KeyWiper wipe{key};
     get_key(key);
 
     // Base64 decode
@@ -148,7 +167,7 @@ inline auto decrypt(std::string_view encrypted) -> std::string {
     ret = crypto_secretbox_open_easy(c_api::uchars(plaintext), ciphertext, ciphertext_len, nonce.data(), key.data());
 
     if (ret != 0) {
-        log::warn("crypto::decrypt: authentication failed (bad key or corrupted ciphertext)");
+        log::debug("crypto::decrypt: authentication failed (bad key or corrupted ciphertext)");
         return "";
     }
 
