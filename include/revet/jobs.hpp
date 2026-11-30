@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -48,7 +49,15 @@ public:
         if (!begin()) {
             return false;
         }
-        revet::background::spawn([this, job = std::move(job)](const std::stop_token&) -> void { finish(invoke(job)); });
+        try {
+            revet::background::spawn([state = state_, job = std::move(job)](const std::stop_token&) -> void {
+                finish(*state, invoke(job));
+            });
+        } catch (...) {
+            const std::scoped_lock lock(state_->mu);
+            state_->status.running = false;
+            throw;
+        }
         return true;
     }
 
@@ -57,28 +66,32 @@ public:
         if (!begin()) {
             return false;
         }
-        finish(invoke(job));
+        finish(*state_, invoke(job));
         return true;
     }
 
     auto status() -> Status {
-        const std::scoped_lock lock(mu_);
-        return status_;
+        const std::scoped_lock lock(state_->mu);
+        return state_->status;
     }
 
 private:
+    struct State {
+        std::mutex mu;
+        Status status;
+    };
     struct Outcome {
         std::string text;
         bool ok;
     };
 
     auto begin() -> bool {
-        const std::scoped_lock lock(mu_);
-        if (status_.running) {
+        const std::scoped_lock lock(state_->mu);
+        if (state_->status.running) {
             return false;
         }
-        status_.running = true;
-        status_.started_ms = now_ms();
+        state_->status.running = true;
+        state_->status.started_ms = now_ms();
         return true;
     }
     static auto invoke(const Job& job) -> Outcome {
@@ -90,16 +103,15 @@ private:
             return {.text = "failed", .ok = false};
         }
     }
-    void finish(Outcome o) {
-        const std::scoped_lock lock(mu_);
-        status_.running = false;
-        status_.last_result = std::move(o.text);
-        status_.last_ok = o.ok;
-        status_.finished_ms = now_ms();
+    static void finish(State& st, Outcome o) {
+        const std::scoped_lock lock(st.mu);
+        st.status.running = false;
+        st.status.last_result = std::move(o.text);
+        st.status.last_ok = o.ok;
+        st.status.finished_ms = now_ms();
     }
 
-    std::mutex mu_;
-    Status status_;
+    std::shared_ptr<State> state_ = std::make_shared<State>();
 };
 
 // Calls `fn` every `interval` on a background thread, first after `first_delay`.

@@ -63,11 +63,14 @@ struct Config {
         return false;
     }
     u.remove_prefix(7);
-    if (u.starts_with('[')) { // [::1]:25
-        const auto close = u.find(']');
-        return close != std::string_view::npos && u.substr(0, close + 1) == "[::1]";
+    const auto authority = u.substr(0, u.find('/'));
+    const auto at = authority.rfind('@');
+    const auto hostport = at == std::string_view::npos ? authority : authority.substr(at + 1);
+    if (hostport.starts_with('[')) { // [::1]:25
+        const auto close = hostport.find(']');
+        return close != std::string_view::npos && hostport.substr(0, close + 1) == "[::1]";
     }
-    const auto host = u.substr(0, u.find_first_of(":/"));
+    const auto host = hostport.substr(0, hostport.find(':'));
     return host == "localhost" || host == "127.0.0.1";
 }
 
@@ -311,9 +314,15 @@ public:
     Outbox(Outbox&&) = delete;
     auto operator=(Outbox&&) -> Outbox& = delete;
 
+    static constexpr std::size_t k_max_queue = 1000;
+
     void enqueue(Message m) {
         {
             const std::scoped_lock lock(mu_);
+            if (queue_.size() >= k_max_queue) {
+                log::error("mail outbox full ({} queued), dropping message", queue_.size());
+                return;
+            }
             if (!worker_.joinable()) {
                 worker_ = std::thread([this] -> void { run(); });
             }
@@ -362,8 +371,13 @@ private:
             if (!ok) {
                 if (item.attempts < attempts_) {
                     log::warn("mail to @{} failed ({}), will retry", domain, error);
-                    auto wait = pause_;
+                    static constexpr std::chrono::milliseconds k_max_backoff = std::chrono::minutes(10);
+                    auto wait = std::max(pause_, std::chrono::milliseconds{0});
                     for (int i = 1; i < item.attempts; ++i) {
+                        if (wait >= k_max_backoff / 4) {
+                            wait = k_max_backoff;
+                            break;
+                        }
                         wait *= 4;
                     }
                     lock.lock();

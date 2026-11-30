@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <revet/c_api.hpp>
 #include <revet/rails_encryption.hpp>
@@ -39,6 +40,9 @@ auto base64_decode(std::string_view in) -> std::string {
 }
 
 auto deflate_text(std::string_view in) -> std::string {
+    if (in.size() > static_cast<std::size_t>(std::numeric_limits<uLong>::max())) {
+        throw EncryptionError("rails encryption: plaintext too large");
+    }
     uLongf len = compressBound(static_cast<uLong>(in.size()));
     std::string out(len, '\0');
     if (compress(web::c_api::uchars(out), &len, bytes(in), static_cast<uLong>(in.size())) != Z_OK) {
@@ -49,6 +53,9 @@ auto deflate_text(std::string_view in) -> std::string {
 }
 
 auto inflate_text(std::string_view in) -> std::string {
+    if (in.size() > static_cast<std::size_t>(std::numeric_limits<uInt>::max())) {
+        throw EncryptionError("rails encryption: compressed payload too large");
+    }
     z_stream zs{};
     if (inflateInit(&zs) != Z_OK) {
         throw EncryptionError("rails encryption: inflate init failed");
@@ -137,6 +144,25 @@ auto parse_message(std::string_view value) -> std::optional<Message> {
     return m;
 }
 
+auto has_encrypted_shape(std::string_view value) -> bool {
+    simdjson::dom::parser parser;
+    const simdjson::padded_string padded(value);
+    simdjson::dom::object root;
+    if (parser.parse(padded).get(root) != simdjson::SUCCESS) {
+        return false;
+    }
+    const auto payload = string_field(root, "p");
+    simdjson::dom::object headers;
+    if (!payload || root["h"].get(headers) != simdjson::SUCCESS) {
+        return false;
+    }
+    if (!string_field(headers, "iv") || !string_field(headers, "at")) {
+        return false;
+    }
+    simdjson::dom::element ignored;
+    return headers["k"].get(ignored) != simdjson::SUCCESS;
+}
+
 auto parse_any(std::string_view value) -> std::optional<Message> {
     if (auto m = parse_message(value)) {
         return m;
@@ -178,11 +204,11 @@ auto Encryption::derive_key(std::string_view password,
     first.append({'\0', '\0', '\0', '\1'});
 
     std::array<unsigned char, kKeyBytes> u{};
+    std::array<unsigned char, kKeyBytes> next{};
     hmac(first, u.data());
     std::array<unsigned char, kKeyBytes> key = u;
     for (int round = 1; round < kPbkdf2Rounds; ++round) {
         const std::string_view previous = web::c_api::chars(std::span<const unsigned char>(u));
-        std::array<unsigned char, kKeyBytes> next{};
         hmac(previous, next.data());
         u = next;
         std::ranges::transform(key, u, key.begin(), [](unsigned char a, unsigned char b) -> unsigned char {
@@ -190,6 +216,7 @@ auto Encryption::derive_key(std::string_view password,
         });
     }
     sodium_memzero(u.data(), u.size());
+    sodium_memzero(next.data(), next.size());
     return key;
 }
 
@@ -199,7 +226,12 @@ Encryption::Encryption(const EncryptionConfig& config) {
         throw EncryptionError("rails encryption: missing key or salt");
     }
     primary_ = derive_key(config.primary_key, config.key_derivation_salt);
-    deterministic_ = derive_key(config.deterministic_key, config.key_derivation_salt);
+    try {
+        deterministic_ = derive_key(config.deterministic_key, config.key_derivation_salt);
+    } catch (...) {
+        sodium_memzero(primary_.data(), primary_.size());
+        throw;
+    }
 }
 
 Encryption::~Encryption() {
@@ -212,11 +244,13 @@ auto Encryption::key_for(Scheme scheme) const -> const std::array<unsigned char,
 }
 
 auto Encryption::is_encrypted(std::string_view value) -> bool {
-    try {
-        return parse_any(value).has_value();
-    } catch (const EncryptionError&) {
-        return false;
+    if (has_encrypted_shape(value)) {
+        return true;
     }
+    if (const auto inner = unwrap_json_string(value)) {
+        return has_encrypted_shape(*inner);
+    }
+    return false;
 }
 
 auto Encryption::decrypt(std::string_view message, Scheme scheme) const -> std::string {
@@ -259,6 +293,7 @@ auto Encryption::encrypt(std::string_view plaintext, Scheme scheme) const -> std
         crypto_auth_hmacsha256_update(&state, bytes(text), text.size());
         crypto_auth_hmacsha256_final(&state, mac.data());
         std::copy_n(mac.begin(), iv.size(), iv.begin());
+        sodium_memzero(mac.data(), mac.size());
         sodium_memzero(&state, sizeof state);
     } else {
         randombytes_buf(iv.data(), iv.size());

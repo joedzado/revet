@@ -6,6 +6,7 @@
 #include <mutex>
 #include <print>
 #include <queue>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -14,21 +15,22 @@ public:
     WorkerPool(WorkerPool&&) = delete;
     auto operator=(WorkerPool&&) -> WorkerPool& = delete;
     explicit WorkerPool(int n) {
+        if (n <= 0) {
+            throw std::invalid_argument("WorkerPool: thread count must be positive");
+        }
         workers_.reserve(static_cast<size_t>(n));
-        for (int i = 0; i < n; ++i) {
-            workers_.emplace_back([this] -> void { run(); });
+        try {
+            for (int i = 0; i < n; ++i) {
+                workers_.emplace_back([this] -> void { run(); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
 
     ~WorkerPool() {
-        {
-            const std::scoped_lock lock(mu_);
-            stop_ = true;
-        }
-        cv_.notify_all();
-        for (auto& w : workers_) {
-            w.join();
-        }
+        shutdown();
     }
 
     WorkerPool(const WorkerPool&) = delete;
@@ -47,6 +49,19 @@ public:
     }
 
 private:
+    void shutdown() noexcept {
+        {
+            const std::scoped_lock lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& w : workers_) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    }
+
     void run() {
         while (true) {
             std::function<void()> task;
@@ -69,15 +84,20 @@ private:
         }
     }
 
-    std::vector<std::thread> workers_;
     std::queue<std::function<void()>> queue_;
     std::mutex mu_;
     std::condition_variable cv_;
     bool stop_ = false;
+    std::vector<std::thread> workers_;
 };
 
 // Global pool singletons — created by web::listen()
 namespace web::detail {
+
+inline auto pool_mutex() -> std::mutex& {
+    static std::mutex mu;
+    return mu;
+}
 
 inline auto request_pool() -> std::unique_ptr<WorkerPool>& {
     static std::unique_ptr<WorkerPool> p;
@@ -90,8 +110,16 @@ inline auto io_pool() -> std::unique_ptr<WorkerPool>& {
 }
 
 inline void io_submit(std::function<void()> f) {
-    if (auto* p = io_pool().get()) {
+    WorkerPool* p = nullptr;
+    {
+        const std::scoped_lock lock(pool_mutex());
+        p = io_pool().get();
+    }
+    if (p != nullptr) {
         p->submit(std::move(f));
+    } else {
+        // No I/O pool initialized: run inline rather than silently dropping the coroutine.
+        f();
     }
 }
 

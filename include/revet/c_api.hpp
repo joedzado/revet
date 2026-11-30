@@ -3,10 +3,13 @@
 // The only place revet reinterprets pointers. char and unsigned char may alias any object, and
 // sockaddr_in/sockaddr_in6 are the layouts the socket API expects behind a sockaddr*.
 
+#include <concepts>
+#include <netinet/in.h>
 #include <span>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/un.h>
 
 namespace web::c_api {
 
@@ -42,7 +45,11 @@ inline auto zlib_input(std::string_view s) -> unsigned char* {
     return const_cast<unsigned char*>(uchars(s));
 }
 
-template<typename SockAddr>
+template<typename T>
+concept SockAddrType = std::same_as<T, sockaddr> || std::same_as<T, sockaddr_in> || std::same_as<T, sockaddr_in6> ||
+                       std::same_as<T, sockaddr_storage> || std::same_as<T, sockaddr_un>;
+
+template<SockAddrType SockAddr>
 inline auto sockaddr_of(SockAddr& addr) -> sockaddr* {
     return reinterpret_cast<sockaddr*>(&addr);
 }

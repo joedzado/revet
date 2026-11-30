@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <format>
@@ -40,9 +41,12 @@ inline auto current_tag() -> std::string_view& {
     thread_local std::string_view tag = tags::FRAMEWORK;
     return tag;
 }
-inline auto current_level() -> Level& {
-    static Level level = Level::INFO;
+inline auto current_level() -> std::atomic<Level>& {
+    static std::atomic<Level> level{Level::INFO};
     return level;
+}
+inline auto enabled(Level lvl) -> bool {
+    return lvl >= current_level().load(std::memory_order_relaxed);
 }
 
 inline auto level_name(Level lvl) -> std::string_view {
@@ -64,12 +68,32 @@ inline auto timestamp() -> std::string {
     return std::format("{:%Y-%m-%d %H:%M:%S}", now);
 }
 
+inline auto sanitize(std::string_view text) -> std::string {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else if (uc < 0x20U || uc == 0x7fU) {
+            out += std::format("\\x{:02x}", uc);
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
 inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
-    if (lvl < current_level()) {
+    if (!enabled(lvl)) {
         return;
     }
 
-    std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), tag, msg);
+    std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), sanitize(tag), sanitize(msg));
     const std::scoped_lock lock(log_mutex());
     std::println(stderr, "{}", output);
 }
@@ -78,11 +102,11 @@ inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
 // ── Public Control API ─────────────────────────────────────────────────────────
 
 inline void set_level(Level lvl) {
-    detail::current_level() = lvl;
+    detail::current_level().store(lvl, std::memory_order_relaxed);
 }
 
 inline auto get_level() -> Level {
-    return detail::current_level();
+    return detail::current_level().load(std::memory_order_relaxed);
 }
 
 inline void init_from_env() {
@@ -106,21 +130,33 @@ inline void init_from_env() {
 
 template<typename... Args>
 inline void debug(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::DEBUG)) {
+        return;
+    }
     detail::write_impl(Level::DEBUG, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
 inline void info(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::INFO)) {
+        return;
+    }
     detail::write_impl(Level::INFO, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
 inline void warn(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::WARN)) {
+        return;
+    }
     detail::write_impl(Level::WARN, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
 inline void error(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::ERROR)) {
+        return;
+    }
     detail::write_impl(Level::ERROR, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
 }
 
@@ -168,6 +204,9 @@ inline void error(std::string_view msg) {
 template<const std::string_view& Tag, typename... Args>
     requires(sizeof...(Args) > 0) // Require at least one arg to avoid ambiguity with simple string_view version
 inline void debug(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::DEBUG)) {
+        return;
+    }
     // NOLINTNEXTLINE(readability-redundant-parentheses): false positive on the reference template argument
     detail::write_impl(Level::DEBUG, Tag, std::format(fmt, std::forward<Args>(args)...));
 }
@@ -175,6 +214,9 @@ inline void debug(std::format_string<Args...> fmt, Args&&... args) {
 template<const std::string_view& Tag, typename... Args>
     requires(sizeof...(Args) > 0)
 inline void info(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::INFO)) {
+        return;
+    }
     // NOLINTNEXTLINE(readability-redundant-parentheses): false positive on the reference template argument
     detail::write_impl(Level::INFO, Tag, std::format(fmt, std::forward<Args>(args)...));
 }
@@ -182,6 +224,9 @@ inline void info(std::format_string<Args...> fmt, Args&&... args) {
 template<const std::string_view& Tag, typename... Args>
     requires(sizeof...(Args) > 0)
 inline void warn(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::WARN)) {
+        return;
+    }
     // NOLINTNEXTLINE(readability-redundant-parentheses): false positive on the reference template argument
     detail::write_impl(Level::WARN, Tag, std::format(fmt, std::forward<Args>(args)...));
 }
@@ -189,6 +234,9 @@ inline void warn(std::format_string<Args...> fmt, Args&&... args) {
 template<const std::string_view& Tag, typename... Args>
     requires(sizeof...(Args) > 0)
 inline void error(std::format_string<Args...> fmt, Args&&... args) {
+    if (!detail::enabled(Level::ERROR)) {
+        return;
+    }
     // NOLINTNEXTLINE(readability-redundant-parentheses): false positive on the reference template argument
     detail::write_impl(Level::ERROR, Tag, std::format(fmt, std::forward<Args>(args)...));
 }

@@ -20,18 +20,32 @@ inline auto now_ms() -> int64_t {
         .count();
 }
 
+namespace detail {
+inline auto floor_div_1000(int64_t ms) -> int64_t {
+    int64_t sec = ms / 1000;
+    if (ms % 1000 < 0) {
+        --sec;
+    }
+    return sec;
+}
+} // namespace detail
+
 // Local broken-down time (honours TZ).
 inline auto local_tm(int64_t ms) -> std::tm {
-    const auto t = static_cast<std::time_t>(ms / 1000);
+    const auto t = static_cast<std::time_t>(detail::floor_div_1000(ms));
     std::tm out{};
-    localtime_r(&t, &out);
+    if (localtime_r(&t, &out) == nullptr) {
+        return std::tm{};
+    }
     return out;
 }
 
 inline auto utc_tm(int64_t ms) -> std::tm {
-    const auto t = static_cast<std::time_t>(ms / 1000);
+    const auto t = static_cast<std::time_t>(detail::floor_div_1000(ms));
     std::tm out{};
-    gmtime_r(&t, &out);
+    if (gmtime_r(&t, &out) == nullptr) {
+        return std::tm{};
+    }
     return out;
 }
 
@@ -104,17 +118,21 @@ inline auto days_between(std::chrono::year_month_day a, std::chrono::year_month_
 // How long ago, coarsely: "just now", "12 min ago", "5 h ago", "3 days ago", "4 months ago", "2 years ago".
 // A time in the future reads "just now".
 inline auto ago(int64_t ms, int64_t now = now_ms()) -> std::string {
-    const int64_t s = (now - ms) / 1000;
+    if (ms >= now) {
+        return "just now";
+    }
+    const auto diff_ms = static_cast<uint64_t>(now) - static_cast<uint64_t>(ms);
+    const uint64_t s = diff_ms / 1000;
     if (s < 90) {
         return "just now";
     }
-    if (s < static_cast<int64_t>(90 * 60)) {
+    if (s < static_cast<uint64_t>(90 * 60)) {
         return std::format("{} min ago", s / 60);
     }
-    if (s < static_cast<int64_t>(48 * 3600)) {
+    if (s < static_cast<uint64_t>(48 * 3600)) {
         return std::format("{} h ago", s / 3600);
     }
-    const int64_t days = s / 86400;
+    const uint64_t days = s / 86400;
     if (days < 60) {
         return std::format("{} days ago", days);
     }

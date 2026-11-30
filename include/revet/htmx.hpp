@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <string_view>
+#include <type_traits>
 
 namespace htmx {
 
@@ -129,6 +130,9 @@ inline auto encoding(std::string_view e) -> html::Node {
     return html::attr("hx-encoding", e);
 }
 inline auto on(std::string_view event, std::string_view code) -> html::Node {
+    if (!html::detail::is_valid_attr_name(event)) {
+        return {};
+    }
     return html::attr(std::format("hx-on:{}", event), code);
 }
 inline auto validate() -> html::Node {
@@ -188,6 +192,41 @@ concept JsRollbackable = JsMappable<Op> && requires(const Op& op, std::string_vi
     { op.rollback_js(id) } -> std::convertible_to<std::string>;
 };
 
+namespace detail {
+inline auto js_escape(std::string_view s) -> std::string {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        const auto c = static_cast<unsigned char>(s.at(i));
+        if (c == '\\') {
+            out += "\\\\";
+        } else if (c == '\'') {
+            out += "\\'";
+        } else if (c == '"') {
+            out += "\\\"";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '<') {
+            out += "\\u003c";
+        } else if (c == '>') {
+            out += "\\u003e";
+        } else if (c == '\0') {
+            out += "\\u0000";
+        } else if (c == 0xE2U && i + 2 < s.size() && static_cast<unsigned char>(s.at(i + 1)) == 0x80U &&
+                   (static_cast<unsigned char>(s.at(i + 2)) == 0xA8U ||
+                    static_cast<unsigned char>(s.at(i + 2)) == 0xA9U)) {
+            out += (static_cast<unsigned char>(s.at(i + 2)) == 0xA8U) ? "\\u2028" : "\\u2029";
+            i += 2;
+        } else {
+            out += static_cast<char>(c);
+        }
+    }
+    return out;
+}
+} // namespace detail
+
 // ── Built-in JsMappable operations (htmx::js::*) ─────────────────────────
 
 namespace js {
@@ -196,14 +235,15 @@ template<typename T = int>
 struct increment {
     T by = 1;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
+        const auto esc_id = detail::js_escape(id);
         if constexpr (std::floating_point<T>) {
-            return std::format("revet.opt.incrFloat('{}',{})", id, by);
+            return std::format("revet.opt.incrFloat('{}',{})", esc_id, by);
         } else {
-            return std::format("revet.opt.incrInt('{}',{})", id, by);
+            return std::format("revet.opt.incrInt('{}',{})", esc_id, by);
         }
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.restoreText('{}')", id);
+        return std::format("revet.opt.restoreText('{}')", detail::js_escape(id));
     }
 };
 
@@ -212,54 +252,55 @@ template<typename T = int>
 struct decrement {
     T by = 1;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
+        const auto esc_id = detail::js_escape(id);
         if constexpr (std::floating_point<T>) {
-            return std::format("revet.opt.decrFloat('{}',{})", id, by);
+            return std::format("revet.opt.decrFloat('{}',{})", esc_id, by);
         } else {
-            return std::format("revet.opt.decrInt('{}',{})", id, by);
+            return std::format("revet.opt.decrInt('{}',{})", esc_id, by);
         }
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.restoreText('{}')", id);
+        return std::format("revet.opt.restoreText('{}')", detail::js_escape(id));
     }
 };
 
 struct set_text {
     std::string_view value;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.setText('{}','{}')", id, value);
+        return std::format("revet.opt.setText('{}','{}')", detail::js_escape(id), detail::js_escape(value));
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.restoreText('{}')", id);
+        return std::format("revet.opt.restoreText('{}')", detail::js_escape(id));
     }
 };
 
 struct toggle_class {
     std::string_view cls;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.toggleClass('{}','{}')", id, cls);
+        return std::format("revet.opt.toggleClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.rollbackClass('{}','{}')", id, cls);
+        return std::format("revet.opt.rollbackClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
 };
 
 struct add_class {
     std::string_view cls;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.addClass('{}','{}')", id, cls);
+        return std::format("revet.opt.addClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.removeClass('{}','{}')", id, cls);
+        return std::format("revet.opt.removeClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
 };
 
 struct remove_class {
     std::string_view cls;
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.removeClass('{}','{}')", id, cls);
+        return std::format("revet.opt.removeClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
     [[nodiscard]] auto rollback_js(std::string_view id) const -> std::string {
-        return std::format("revet.opt.addClass('{}','{}')", id, cls);
+        return std::format("revet.opt.addClass('{}','{}')", detail::js_escape(id), detail::js_escape(cls));
     }
 };
 } // namespace js
@@ -286,7 +327,13 @@ inline auto optimistic(const html::typed_id<T>& id, T delta) -> html::Node {
     if (delta >= T{0}) {
         return optimistic(id, js::increment<T>{delta});
     }
-    return optimistic(id, js::decrement<T>{-delta});
+    if constexpr (std::signed_integral<T>) {
+        using U = std::make_unsigned_t<T>;
+        const auto mag = static_cast<U>(static_cast<U>(0) - static_cast<U>(delta));
+        return optimistic(id, js::decrement<U>{mag});
+    } else {
+        return optimistic(id, js::decrement<T>{-delta});
+    }
 }
 
 // Bool shorthand: toggles a CSS class; rolls back on network error.
@@ -299,7 +346,8 @@ inline auto optimistic(const html::typed_id<bool>& id) -> html::Node {
 // Untyped fallback: raw JS with `e` pre-bound to the element. No auto-rollback.
 //   optimistic(k_btn, "e.classList.toggle('active')")
 inline auto optimistic(const html::id& id, std::string_view js) -> html::Node {
-    return attr::on("htmx:before-request", std::format("let e=document.getElementById('{}');{}", id.name, js));
+    return attr::on("htmx:before-request",
+                    std::format("let e=document.getElementById('{}');{}", detail::js_escape(id.name), js));
 }
 
 // ── Container optimistic updates ──────────────────────────────────────────
@@ -312,39 +360,20 @@ inline auto optimistic(const html::id& id, std::string_view js) -> html::Node {
 //
 // Pending nodes carry data-optimistic-pending and are removed on send-error.
 
-namespace detail {
-inline auto js_escape(std::string_view s) -> std::string {
-    std::string out;
-    out.reserve(s.size());
-    for (const char c : s) {
-        if (c == '\\') {
-            out += "\\\\";
-        } else if (c == '\'') {
-            out += "\\'";
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else {
-            out += c;
-        }
-    }
-    return out;
-}
-} // namespace detail
-
 inline auto optimistic_append(const html::id& container, html::Node content) -> html::Node {
+    const auto esc_id = detail::js_escape(container.name);
     const auto html_str = detail::js_escape(std::string(std::move(content)));
     return html::fragment(
-        attr::on("htmx:before-request", std::format("revet.opt.appendPending('{}','{}')", container.name, html_str)),
-        attr::on("htmx:send-error", std::format("revet.opt.removePending('{}')", container.name)));
+        attr::on("htmx:before-request", std::format("revet.opt.appendPending('{}','{}')", esc_id, html_str)),
+        attr::on("htmx:send-error", std::format("revet.opt.removePending('{}')", esc_id)));
 }
 
 inline auto optimistic_prepend(const html::id& container, html::Node content) -> html::Node {
+    const auto esc_id = detail::js_escape(container.name);
     const auto html_str = detail::js_escape(std::string(std::move(content)));
     return html::fragment(
-        attr::on("htmx:before-request", std::format("revet.opt.prependPending('{}','{}')", container.name, html_str)),
-        attr::on("htmx:send-error", std::format("revet.opt.removePending('{}')", container.name)));
+        attr::on("htmx:before-request", std::format("revet.opt.prependPending('{}','{}')", esc_id, html_str)),
+        attr::on("htmx:send-error", std::format("revet.opt.removePending('{}')", esc_id)));
 }
 
 // ── Request Detection & Header Reading ────────────────────────────────────

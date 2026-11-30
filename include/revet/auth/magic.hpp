@@ -25,7 +25,9 @@
 //    button, and the button's POST is what calls complete(). The JSON API for apps is the same: the app
 //    receives the link, then POSTs the token.
 
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <expected>
@@ -60,10 +62,12 @@ inline auto config() -> Config& {
             cfg.app_name = v;
         }
         if (const char* v = std::getenv("REVET_MAGIC_TTL_SECONDS")) {
+            errno = 0;
             char* end = nullptr;
             const long n = std::strtol(v, &end, 10);
-            if (end != v && *end == '\0' && n > 0) {
-                cfg.ttl = std::chrono::seconds(n);
+            if (errno != ERANGE && end != v && *end == '\0' && n > 0) {
+                constexpr long k_max_ttl = 30L * 24 * 3600;
+                cfg.ttl = std::chrono::seconds(std::min(n, k_max_ttl));
             }
         }
         while (!cfg.base_url.empty() && cfg.base_url.back() == '/') {
@@ -145,11 +149,26 @@ inline auto html_escape(std::string_view s) -> std::string {
     return out;
 }
 
+inline auto is_local_host(std::string_view u, std::string_view prefix) -> bool {
+    if (!u.starts_with(prefix)) {
+        return false;
+    }
+    if (u.size() == prefix.size()) {
+        return true;
+    }
+    const char next = u.at(prefix.size());
+    return next == ':' || next == '/';
+}
+
 // https only, except for a server on this machine (development).
 inline auto checked_base_url() -> std::string {
-    const auto& u = config().base_url;
+    std::string u = config().base_url;
+    while (!u.empty() && u.back() == '/') {
+        u.pop_back();
+    }
     const bool https = u.starts_with("https://") && u.size() > 8;
-    const bool local = u.starts_with("http://localhost") || u.starts_with("http://127.0.0.1");
+    const bool local = is_local_host(u, "http://localhost") || is_local_host(u, "http://127.0.0.1") ||
+                       is_local_host(u, "http://[::1]");
     if (!https && !local) {
         throw std::runtime_error("auth: REVET_BASE_URL must be set to the site's https:// address for magic links");
     }
@@ -212,21 +231,26 @@ auto request(H& h, std::string_view email_raw, Purpose purpose = Purpose::sign_i
     const auto base =
         detail::checked_base_url(); // throws on a bad deployment: better a 500 than a mail with a wrong link
 
-    const auto recent =
-        h.template scalar<long long>("SELECT COUNT(*) FROM auth_magic_links WHERE email = ? AND created_at > ?", *email,
-                                     now - 3600)
-            .value_or(0);
-    if (recent >= config().max_per_address_per_hour) {
-        return RequestResult::throttled;
-    }
+    std::string token;
+    {
+        web::auth::detail::Tx<H> tx(h);
+        const auto recent =
+            h.template scalar<long long>("SELECT COUNT(*) FROM auth_magic_links WHERE email = ? AND created_at > ?",
+                                         *email, now - 3600)
+                .value_or(0);
+        if (recent >= config().max_per_address_per_hour) {
+            return RequestResult::throttled;
+        }
 
-    h.exec("DELETE FROM auth_magic_links WHERE expires_at < ?",
-           now - 86400); // keep used and expired rows a day for forensics
-    const auto token = detail::new_token();
-    h.exec("INSERT INTO auth_magic_links (token_hash, email, purpose, user_id, created_at, expires_at, used_at) VALUES "
-           "(?, ?, ?, ?, ?, ?, NULL)",
-           detail::sha256_hex(token), *email, std::string(purpose == Purpose::link ? "link" : "sign_in"),
-           std::string(user_id), now, now + config().ttl.count());
+        h.exec("DELETE FROM auth_magic_links WHERE expires_at < ?",
+               now - 86400); // keep used and expired rows a day for forensics
+        token = detail::new_token();
+        h.exec("INSERT INTO auth_magic_links (token_hash, email, purpose, user_id, created_at, expires_at, used_at) "
+               "VALUES (?, ?, ?, ?, ?, ?, NULL)",
+               detail::sha256_hex(token), *email, std::string(purpose == Purpose::link ? "link" : "sign_in"),
+               std::string(user_id), now, now + config().ttl.count());
+        tx.commit();
+    }
 
     const auto link = base + config().path + "?token=" + token;
     auto msg = detail::build_message(*email, link, purpose);

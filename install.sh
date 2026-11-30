@@ -7,7 +7,7 @@
 #       builds and installs that checkout: same as scripts/install_local.sh
 #
 # The build and install itself is scripts/install_local.sh.
-set -e
+set -euo pipefail
 
 REPO="https://github.com/joedzado/revet.git"
 SRC_DIR="$HOME/.revet/src"

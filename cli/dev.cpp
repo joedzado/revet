@@ -66,18 +66,46 @@ auto server() -> Server& {
     return state;
 }
 
-void stop_server(bool wait) {
+auto profile_tmp_dir() -> fs::path& {
+    static fs::path dir;
+    return dir;
+}
+
+void cleanup_profile_dir() {
+    if (!profile_tmp_dir().empty()) {
+        std::error_code ec;
+        fs::remove_all(profile_tmp_dir(), ec);
+        profile_tmp_dir().clear();
+    }
+}
+
+void stop_server(int timeout_ms = 5000) {
     const pid_t pid = server().pid.exchange(-1);
     if (pid <= 0) {
         return;
     }
-    if (server().own_group) {
-        killpg(pid, SIGTERM);
-    } else {
-        kill(pid, SIGTERM);
-    }
-    if (wait) {
-        wait_child(pid);
+    const bool group = server().own_group;
+    const auto send_sig = [&](int sig) -> void {
+        if (group) {
+            kill(-pid, sig);
+        } else {
+            kill(pid, sig);
+        }
+    };
+    send_sig(SIGTERM);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno != EINTR)) {
+            return;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            send_sig(SIGKILL);
+            wait_child(pid);
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 }
 
@@ -99,13 +127,13 @@ extern "C" void on_signal(int sig) {
     const pid_t pid = server().pid;
     if (pid > 0) {
         if (server().own_group) {
-            killpg(pid, SIGTERM);
+            kill(-pid, SIGTERM);
         } else {
             kill(pid, SIGTERM);
         }
     }
     if (tty().have) {
-        tcsetattr(STDIN_FILENO, TCSADRAIN, &tty().saved);
+        tcsetattr(STDIN_FILENO, TCSANOW, &tty().saved);
     }
     _exit(128 + sig);
 }
@@ -157,18 +185,30 @@ private:
     void scan(bool initial) {
         std::error_code ec;
         std::vector<std::string> changed;
+        std::set<std::string> seen;
         for (const auto& p : files_under(".", skipped)) {
             const auto t = fs::last_write_time(p, ec);
             if (ec) {
                 continue;
             }
             const std::string key = p.lexically_relative(".").string();
+            seen.insert(key);
             const auto found = mtimes_.find(key);
             if (initial) {
                 mtimes_[key] = t;
             } else if (found == mtimes_.end() || found->second != t) {
                 mtimes_[key] = t;
                 changed.push_back(key);
+            }
+        }
+        if (!initial) {
+            for (auto it = mtimes_.begin(); it != mtimes_.end();) {
+                if (!seen.contains(it->first)) {
+                    changed.push_back(it->first);
+                    it = mtimes_.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         if (!changed.empty()) {
@@ -239,7 +279,8 @@ auto chomp(std::string s) -> std::string {
 }
 
 void rebuild(const DevOptions& o, const std::string& reason) {
-    stop_server(true);
+    stop_server(o.profile ? 15000 : 5000);
+    cleanup_profile_dir();
     clear_screen();
     header();
     print_flags(o);
@@ -264,6 +305,10 @@ void rebuild(const DevOptions& o, const std::string& reason) {
     const std::string bin = binary_path().string();
     if (o.lldb) {
         const Child c = spawn({"lldb", "--", bin, "--port", port});
+        if (c.pid <= 0) {
+            err("cannot start lldb");
+            return;
+        }
         server().own_group = false;
         server().pid = c.pid;
         ok("● lldb attached  " + url);
@@ -271,24 +316,35 @@ void rebuild(const DevOptions& o, const std::string& reason) {
         std::error_code ec;
         fs::create_directories("profiles", ec);
         const std::string out = "profiles/profile-" + std::to_string(std::time(nullptr)) + ".json.gz";
-        // samply opens the profile with `open`; this one forces Chrome instead of the default browser.
-        std::string dir = (fs::temp_directory_path() / "revet-samply-XXXXXX").string();
-        if (mkdtemp(dir.data()) != nullptr) {
-            write_file(fs::path(dir) / "open", "#!/bin/sh\nexec /usr/bin/open -a \"Google Chrome\" \"$@\"\n");
-            fs::permissions(fs::path(dir) / "open",
-                            fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read, ec);
-        }
         SpawnOptions so;
         so.new_session = true;
-        const char* path = std::getenv("PATH");
-        so.env.push_back("PATH=" + dir + ":" + ((path != nullptr) ? path : ""));
+        // samply opens the profile with `open` (macOS) or `xdg-open` (Linux).
+        std::string dir = (fs::temp_directory_path() / "revet-samply-XXXXXX").string();
+        if (mkdtemp(dir.data()) != nullptr) {
+            profile_tmp_dir() = dir;
+#ifdef __APPLE__
+            const fs::path wrapper = fs::path(dir) / "open";
+            write_file(wrapper, "#!/bin/sh\nexec /usr/bin/open -a \"Google Chrome\" \"$@\"\n");
+#else
+            const fs::path wrapper = fs::path(dir) / "xdg-open";
+            write_file(wrapper, "#!/bin/sh\nexec /usr/bin/xdg-open \"$@\"\n");
+#endif
+            fs::permissions(wrapper, fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read, ec);
+            const char* path = std::getenv("PATH");
+            so.env.push_back("PATH=" + dir + ":" + ((path != nullptr) ? path : ""));
+        } else {
+            err("cannot create temporary directory for samply browser wrapper");
+        }
         const std::string samply = which("samply").value_or("samply").string();
         const Child c = spawn({samply, "record", "-o", out, bin, "--port", port}, so);
+        if (c.pid <= 0) {
+            err("cannot start " + samply);
+            cleanup_profile_dir();
+            return;
+        }
         server().own_group = true;
         server().pid = c.pid;
-        if (c.pid > 0) {
-            write_pid(c.pid);
-        }
+        write_pid(c.pid);
         ok("● profiling  " + url + "  → " + out);
     } else {
         SpawnOptions so;
@@ -331,7 +387,19 @@ auto cmd_dev(const DevOptions& o) -> int {
     auto missing = missing_critical_tools();
     if (!missing.empty()) {
         err("✗ Missing dependencies: " + join(missing, ", "));
-        info("Installing via: bash " + install_deps_script().string());
+        const std::string cmd = "bash " + install_deps_script().string();
+        if (isatty(STDIN_FILENO) == 0) {
+            fail("Install missing dependencies first: " + cmd);
+        }
+        const std::string prompt = "Run `" + cmd + "` to install them? (may require sudo) [y/N] ";
+        (void)std::fwrite(prompt.data(), 1, prompt.size(), stdout);
+        (void)std::fflush(stdout);
+        std::array<char, 32> buf{};
+        const char* got = std::fgets(buf.data(), static_cast<int>(buf.size()), stdin);
+        const std::string answer = got != nullptr ? strip(got) : "";
+        if (answer != "y" && answer != "Y" && answer != "yes" && answer != "YES") {
+            fail("Install missing dependencies manually (" + cmd + ") and retry.");
+        }
         if (run_inherit({"bash", install_deps_script().string()}) != 0) {
             fail("Installation failed. Install manually and retry.");
         }
@@ -414,7 +482,8 @@ auto cmd_dev(const DevOptions& o) -> int {
             if (o.profile && server().pid > 0) {
                 ok("● writing profile…");
             }
-            stop_server(o.profile);
+            stop_server(o.profile ? 15000 : 5000);
+            cleanup_profile_dir();
             return 0;
         }
         raw_tty();

@@ -55,12 +55,14 @@ struct tx_of;
 template<>
 struct tx_of<db::sqlite::Handle<db::Write>> {
     using type = db::sqlite::Transaction;
+    static constexpr bool is_postgres = false;
 };
 #endif
 #ifdef REVET_DB_POSTGRES
 template<>
 struct tx_of<db::postgres::Handle<db::Write>> {
     using type = db::postgres::Transaction;
+    static constexpr bool is_postgres = true;
 };
 #endif
 
@@ -179,6 +181,10 @@ auto link_identity_within(H& h, std::string_view user_id, std::string_view provi
 template<typename H>
 auto unlink_identity_within(H& h, std::string_view user_id, std::string_view provider,
                             std::string_view subject) -> UnlinkResult {
+    // Serialize concurrent unlinks for the same user on Postgres (SQLite write transactions already serialize).
+    if constexpr (detail::tx_of<std::remove_cvref_t<H>>::is_postgres) {
+        (void)h.query("SELECT id FROM auth_users WHERE id = ? FOR UPDATE", std::string(user_id));
+    }
     const auto owner = find_user(h, provider, subject);
     if (!owner || *owner != user_id) {
         return UnlinkResult::not_found;
