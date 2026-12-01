@@ -12,6 +12,7 @@
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <zlib.h>
 
 TEST_CASE("htmx script tags are deferred and support CSP nonces", "[modern-web]") {
     CHECK(htmx::script_tag().str == R"(<script src="/_revet/htmx.js" defer></script>)");
@@ -204,4 +205,79 @@ TEST_CASE("HEAD send_response emits Content-Length with empty wire body", "[mode
     CHECK(wire.contains("Content-Length: 11\r\n"));
     CHECK(wire.ends_with("\r\n\r\n"));
     CHECK(!wire.contains("hello world"));
+}
+
+namespace {
+auto run_raw_http(const std::vector<web::Route>& routes, std::string_view raw_req) -> std::string {
+    int fds[2]{-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const ssize_t wrote = write(fds[1], raw_req.data(), raw_req.size());
+    REQUIRE(wrote == static_cast<ssize_t>(raw_req.size()));
+    shutdown(fds[1], SHUT_WR);
+
+    web::on_client(fds[0], routes);
+
+    std::string wire;
+    char buf[1024];
+    for (ssize_t n = 0; (n = read(fds[1], buf, sizeof(buf))) > 0;) {
+        wire.append(buf, static_cast<std::size_t>(n));
+    }
+    close(fds[1]);
+    return wire;
+}
+
+auto gunzip(std::string_view compressed) -> std::string {
+    z_stream zs{};
+    REQUIRE(inflateInit2(&zs, 15 + 16) == Z_OK);
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(compressed.data()));
+    zs.avail_in = static_cast<uInt>(compressed.size());
+    std::string out;
+    char buf[1024];
+    int rc = Z_OK;
+    while (rc == Z_OK) {
+        zs.next_out = reinterpret_cast<Bytef*>(buf);
+        zs.avail_out = sizeof(buf);
+        rc = inflate(&zs, Z_NO_FLUSH);
+        out.append(buf, sizeof(buf) - zs.avail_out);
+    }
+    inflateEnd(&zs);
+    REQUIRE(rc == Z_STREAM_END);
+    return out;
+}
+} // namespace
+
+TEST_CASE("on_client end-to-end: gzip round-trip, HEAD routing, and unique CSP nonces", "[modern-web]") {
+    const std::string payload(3000, 'Z');
+    web::Route r;
+    r.path = "/big";
+    r.guards.push_back(web::security::middleware({.strict_csp = true}));
+    r.get = [&](const web::Request&) -> web::Response { return web::to_response(payload); };
+    const std::vector<web::Route> routes{r};
+
+    // 1. GET with Accept-Encoding: gzip -> valid gzip stream that decompresses to exact payload.
+    const std::string get_wire =
+        run_raw_http(routes, "GET /big HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n");
+    const auto split = get_wire.find("\r\n\r\n");
+    REQUIRE(split != std::string::npos);
+    const std::string headers = get_wire.substr(0, split);
+    const std::string body = get_wire.substr(split + 4);
+    CHECK(headers.contains("HTTP/1.1 200 OK"));
+    CHECK(headers.contains("Content-Encoding: gzip"));
+    CHECK(headers.contains("Vary: Accept-Encoding"));
+    CHECK(headers.contains("X-Content-Type-Options: nosniff"));
+    CHECK(gunzip(body) == payload);
+
+    // 2. Second request generates a fresh, distinct CSP nonce.
+    const std::string get_wire2 = run_raw_http(routes, "GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    const auto n1_pos = headers.find("'nonce-");
+    const auto n2_pos = get_wire2.find("'nonce-");
+    REQUIRE(n1_pos != std::string::npos);
+    REQUIRE(n2_pos != std::string::npos);
+    CHECK(headers.substr(n1_pos, 32) != get_wire2.substr(n2_pos, 32));
+
+    // 3. HEAD hits the GET handler and returns headers + Content-Length with empty body.
+    const std::string head_wire = run_raw_http(routes, "HEAD /big HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(head_wire.contains("HTTP/1.1 200 OK"));
+    CHECK(head_wire.contains("Content-Length: 3000\r\n"));
+    CHECK(head_wire.ends_with("\r\n\r\n"));
 }
