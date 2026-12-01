@@ -55,7 +55,8 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
         html::span{styles::topbar_title, title}};
 
     return web::to_response(html::html_doc{
-        html::lang("en"), html::standard_head({.title = title, .optimistic = true}),
+        html::lang("en"),
+        html::standard_head({.title = title, .optimistic = true}, {html::speculation_rules_prefetch()}),
         html::body{web::csrf::htmx_headers(req), html::checkbox{SB_ID, styles::sb_toggle_input}, sidebar,
                    html::div{styles::main_wrapper, header,
                              html::main_el{html::attr.id("main-content"), styles::main_content, std::move(inner)},
