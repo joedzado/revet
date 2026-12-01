@@ -128,11 +128,8 @@ inline auto modal(std::string_view id, html::Node trigger, html::Node body) -> h
     const auto sid = std::string(id);
     return html::raw("") +
            html::button{
-               html::attr.type("button"),
-               html::attr.commandfor(sid),
-               html::attr.command("show-modal"),
-               detail::cls("ui-modal-btn"),
-               std::move(trigger),
+               html::attr.type("button"),   html::attr.commandfor(sid), html::attr.command("show-modal"),
+               detail::cls("ui-modal-btn"), std::move(trigger),
            } +
            html::dialog{
                html::attr.id(sid),
@@ -206,9 +203,8 @@ inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items
                         (first ? html::attr.checked() : html::Node{}),
                     } +
                     html::label{html::attr.for_(fid), detail::cls("ui-tab-label"), item.label};
-        panel_nodes = std::move(panel_nodes) +
-                      html::div{html::attr.id(panel_id), html::attr.role("tabpanel"), detail::cls("ui-tab-panel"),
-                                item.content};
+        panel_nodes = std::move(panel_nodes) + html::div{html::attr.id(panel_id), html::attr.role("tabpanel"),
+                                                         detail::cls("ui-tab-panel"), item.content};
         first = false;
     }
     return html::style{html::raw(inst_css)} +
@@ -496,24 +492,22 @@ namespace clipboard {
 
 inline auto text(std::string_view value) -> html::Node {
     html::detail::ui_js_registry().emplace(
-        "clipboard",
-        "document.addEventListener('click',e=>{"
-        "const el=e.target.closest('[data-copy-text]');if(!el)return;"
-        "navigator.clipboard?.writeText(el.dataset.copyText).then(()=>{"
-        "if(el._cwPrev===undefined)el._cwPrev=el.textContent;"
-        "el.textContent='Copied!';clearTimeout(el._cwt);"
-        "el._cwt=setTimeout(()=>{el.textContent=el._cwPrev;el._cwPrev=undefined},1400);"
-        "}).catch(()=>{});});");
+        "clipboard", "document.addEventListener('click',e=>{"
+                     "const el=e.target.closest('[data-copy-text]');if(!el)return;"
+                     "navigator.clipboard?.writeText(el.dataset.copyText).then(()=>{"
+                     "if(el._cwPrev===undefined)el._cwPrev=el.textContent;"
+                     "el.textContent='Copied!';clearTimeout(el._cwt);"
+                     "el._cwt=setTimeout(()=>{el.textContent=el._cwPrev;el._cwPrev=undefined},1400);"
+                     "}).catch(()=>{});});");
     return html::attr.data("copy-text", value);
 }
 
 inline auto image(std::string_view url) -> html::Node {
     html::detail::ui_js_registry().emplace(
-        "clipboard_image",
-        "document.addEventListener('click',e=>{"
-        "const el=e.target.closest('[data-copy-url]');if(!el)return;"
-        "fetch(el.dataset.copyUrl).then(r=>r.blob())"
-        ".then(b=>navigator.clipboard?.write([new ClipboardItem({[b.type]:b})])).catch(()=>{});});");
+        "clipboard_image", "document.addEventListener('click',e=>{"
+                           "const el=e.target.closest('[data-copy-url]');if(!el)return;"
+                           "fetch(el.dataset.copyUrl).then(r=>r.blob())"
+                           ".then(b=>navigator.clipboard?.write([new ClipboardItem({[b.type]:b})])).catch(()=>{});});");
     return html::attr.data("copy-url", url);
 }
 

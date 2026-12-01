@@ -16,23 +16,22 @@ auto render_page(const web::Request& req, const UserNewForm& form) -> web::Respo
     const auto field_group = [](const auto& field, std::string_view placeholder) -> html::Node {
         const bool has_error = !field.error.empty();
         const std::string err_id = std::string(field.name) + "-error";
-        return html::div{
-            styles::field_group,
-            html::label{styles::field_label, html::attr.for_(field.name),
-                        std::remove_cvref_t<decltype(field)>::field_type::label},
-            html::input{
-                html::attr.id(field.name),
-                html::attr.type(std::remove_cvref_t<decltype(field)>::field_type::input_type),
-                html::attr.name(field.name),
-                html::attr.value(field.value),
-                html::attr.placeholder(placeholder),
-                has_error ? html::attr.aria("invalid", "true") : html::Node{},
-                has_error ? html::attr.aria("describedby", err_id) : html::Node{},
-                has_error ? html::attr.class_("field-invalid") : html::Node{},
-            },
-            has_error ? html::Node{html::span{html::attr.id(err_id), html::attr.role("alert"), styles::field_error,
-                                              field.error}}
-                      : html::Node{}};
+        return html::div{styles::field_group,
+                         html::label{styles::field_label, html::attr.for_(field.name),
+                                     std::remove_cvref_t<decltype(field)>::field_type::label},
+                         html::input{
+                             html::attr.id(field.name),
+                             html::attr.type(std::remove_cvref_t<decltype(field)>::field_type::input_type),
+                             html::attr.name(field.name),
+                             html::attr.value(field.value),
+                             html::attr.placeholder(placeholder),
+                             has_error ? html::attr.aria("invalid", "true") : html::Node{},
+                             has_error ? html::attr.aria("describedby", err_id) : html::Node{},
+                             has_error ? html::attr.class_("field-invalid") : html::Node{},
+                         },
+                         has_error ? html::Node{html::span{html::attr.id(err_id), html::attr.role("alert"),
+                                                           styles::field_error, field.error}}
+                                   : html::Node{}};
     };
 
     const auto content = html::div{

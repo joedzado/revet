@@ -1,10 +1,9 @@
-#include <revet/web.hpp>
-#include <zlib.h>
-
-#include <cstring>
 #include <optional>
+#include <revet/c_api.hpp>
+#include <revet/web.hpp>
 #include <string>
 #include <string_view>
+#include <zlib.h>
 
 namespace web::detail {
 
@@ -17,12 +16,12 @@ auto gzip_compress(std::string_view input) -> std::optional<std::string> {
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
         return std::nullopt;
     }
-    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+    zs.next_in = c_api::zlib_input(input);
     zs.avail_in = static_cast<uInt>(input.size());
 
     std::string out;
     out.resize(deflateBound(&zs, static_cast<uLong>(input.size())) + 18);
-    zs.next_out = reinterpret_cast<Bytef*>(out.data());
+    zs.next_out = c_api::uchars(out);
     zs.avail_out = static_cast<uInt>(out.size());
 
     const int rc = deflate(&zs, Z_FINISH);

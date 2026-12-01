@@ -8,6 +8,7 @@
 
 #include "web.hpp"
 
+#include <algorithm>
 #include <array>
 #include <format>
 #include <sodium.h>
@@ -38,22 +39,18 @@ inline auto generate_nonce() -> std::string {
     randombytes_buf(raw.data(), raw.size());
     std::array<char, 32> b64{};
     sodium_bin2base64(b64.data(), b64.size(), raw.data(), raw.size(), sodium_base64_VARIANT_ORIGINAL);
-    return std::string(b64.data());
+    return {b64.data()};
 }
 
 inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
     const std::string want = ws::detail::lower(key);
-    for (const auto& [k, _] : headers.data) {
-        if (ws::detail::lower(k) == want) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(headers.data,
+                               [&want](const auto& kv) -> bool { return ws::detail::lower(kv.first) == want; });
 }
 
 inline void set_if_missing(ParamMap& headers, std::string_view key, std::string_view value) {
     if (!value.empty() && !has_header_ci(headers, key)) {
-        headers[std::string(key)] = std::string(value);
+        headers[key] = value;
     }
 }
 } // namespace detail
@@ -85,8 +82,7 @@ inline auto middleware(Options opts = {}) -> Middleware {
         if (!detail::has_header_ci(resp.headers, "Content-Security-Policy")) {
             if (opts.strict_csp) {
                 std::string csp = std::format(
-                    "script-src 'nonce-{}' 'strict-dynamic' 'report-sample'; object-src 'none'; base-uri 'none'",
-                    slot);
+                    "script-src 'nonce-{}' 'strict-dynamic' 'report-sample'; object-src 'none'; base-uri 'none'", slot);
                 if (!opts.frame_ancestors.empty()) {
                     csp += std::format("; frame-ancestors {}", opts.frame_ancestors);
                 }

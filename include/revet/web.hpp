@@ -750,22 +750,11 @@ inline auto is_compressible_mime(std::string_view ct) -> bool {
 
 inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
     const auto lower_eq = [](std::string_view a, std::string_view b) -> bool {
-        if (a.size() != b.size()) {
-            return false;
-        }
-        for (std::size_t i = 0; i < a.size(); ++i) {
-            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
-                return false;
-            }
-        }
-        return true;
+        return std::ranges::equal(a, b, [](char x, char y) -> bool {
+            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+        });
     };
-    for (const auto& [k, _] : headers.data) {
-        if (lower_eq(k, key)) {
-            return true;
-        }
-    }
-    return false;
+    return std::ranges::any_of(headers.data, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); });
 }
 
 inline void maybe_compress(const Request& req, Response& resp) {
@@ -2046,7 +2035,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
     }
 
     if (async_h != nullptr) {
-        auto req_ptr = std::make_shared<const Request>(std::move(req));
+        const auto req_ptr = std::make_shared<const Request>(std::move(req));
         dispatch_async(req_ptr, *async_h, it->guards, [client_fd, req_ptr, is_head](Response resp) -> void {
             detail::maybe_compress(*req_ptr, resp);
             send_response(client_fd, resp, is_head);
