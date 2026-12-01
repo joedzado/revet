@@ -18,8 +18,8 @@ namespace html {
 
 struct HeadOptions {
     std::string_view title;
-    std::string_view description; // <meta name="description">
-    std::string_view theme_color; // <meta name="theme-color">
+    std::string_view description;                 // <meta name="description">
+    std::string_view theme_color;                 // <meta name="theme-color">
     std::string_view color_scheme = "light dark"; // <meta name="color-scheme">
     std::string_view viewport = "width=device-width,initial-scale=1";
     std::string_view icon; // <link rel="icon" href=...>

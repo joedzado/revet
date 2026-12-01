@@ -210,11 +210,11 @@ struct Field {
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, forms render where an html node is expected
     operator html::Node() const {
         // NOLINTEND(*-explicit-constructor)
-        html::detail::ui_css_registry().emplace(
-            "revet_form", ".revet-field{display:block;margin-bottom:1rem}"
-                          ".revet-field-label{display:block;margin-bottom:.25rem;font-weight:500}"
-                          ".revet-field-error{color:#e53e3e;font-size:.875rem;display:block}"
-                          ".revet-field-invalid{border-color:#e53e3e}");
+        html::detail::ui_css_registry().emplace("revet_form",
+                                                ".revet-field{display:block;margin-bottom:1rem}"
+                                                ".revet-field-label{display:block;margin-bottom:.25rem;font-weight:500}"
+                                                ".revet-field-error{color:#e53e3e;font-size:.875rem;display:block}"
+                                                ".revet-field-invalid{border-color:#e53e3e}");
 
         std::string classes;
         if (_style.has_value()) {
@@ -243,7 +243,7 @@ struct Field {
             extra += std::format(" autocomplete=\"{}\"", FieldType::autocomplete);
         }
         if (!error.empty()) {
-            extra += std::format(" aria-invalid=\"true\" aria-describedby=\"{}\"", err_id);
+            extra += std::format(R"( aria-invalid="true" aria-describedby="{}")", err_id);
         }
 
         html::Node input_node;

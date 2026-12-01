@@ -1,6 +1,8 @@
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <fstream>
+#include <revet/c_api.hpp>
 #include <revet/css.hpp>
 #include <revet/form.hpp>
 #include <revet/html.hpp>
@@ -30,17 +32,20 @@ TEST_CASE("standard_head defaults to zero inline JS and emits color-scheme", "[m
 }
 
 TEST_CASE("Baseline HTML attributes, elements, and CSS helpers", "[modern-web]") {
-    const auto btn = html::button{html::attr.type("button"), html::attr.commandfor("m1"), html::attr.command("show-modal"), "Open"};
+    const auto btn =
+        html::button{html::attr.type("button"), html::attr.commandfor("m1"), html::attr.command("show-modal"), "Open"};
     CHECK(btn.str == R"(<button type="button" commandfor="m1" command="show-modal">Open</button>)");
 
-    const auto img = html::img{html::attr.src("/hero.avif"), html::attr.fetchpriority("high"), html::attr.decoding("async")};
+    const auto img =
+        html::img{html::attr.src("/hero.avif"), html::attr.fetchpriority("high"), html::attr.decoding("async")};
     CHECK(img.str == R"(<img src="/hero.avif" fetchpriority="high" decoding="async">)");
 
     const auto prog = html::progress{html::attr.value("50"), html::attr.max("100")};
     CHECK(prog.str == R"(<progress value="50" max="100"></progress>)");
 
-    const auto cls = html::css_class{html::css_props{.aspect_ratio = "16/9", .content_visibility = "auto", .text_wrap = "balance"}}
-                         .focus_visible({.outline = "2px solid currentColor", .outline_offset = "2px"});
+    const auto cls =
+        html::css_class{html::css_props{.aspect_ratio = "16/9", .content_visibility = "auto", .text_wrap = "balance"}}
+            .focus_visible({.outline = "2px solid currentColor", .outline_offset = "2px"});
     CHECK(cls.rules.contains("aspect-ratio:16/9;"));
     CHECK(cls.rules.contains("content-visibility:auto;"));
     CHECK(cls.rules.contains("text-wrap:balance;"));
@@ -86,10 +91,10 @@ TEST_CASE("form::Field uses CSS classes and ARIA error linkage", "[modern-web]")
 }
 
 TEST_CASE("web::security middleware sets default headers and optional nonce CSP", "[modern-web]") {
-    web::Request req;
+    const web::Request req;
     const auto mw = web::security::middleware({.strict_csp = true, .hsts_max_age = 31536000});
     std::string seen_nonce;
-    const auto resp = mw(req, [&]() -> web::Response {
+    const auto resp = mw(req, [&] -> web::Response {
         seen_nonce = std::string(web::security::current_nonce());
         return web::to_response(std::string("ok"));
     });
@@ -147,7 +152,7 @@ TEST_CASE("HTTP delivery: MIME types, ETag/304, and gzip compression", "[modern-
     web::detail::maybe_compress(gz_req, png_resp);
     CHECK(png_resp.headers.get("Content-Encoding").empty());
 
-    web::Request plain_req;
+    const web::Request plain_req;
     web::Response plain_big = web::to_response(std::string(4096, 'A'));
     web::detail::maybe_compress(plain_req, plain_big);
     CHECK(plain_big.headers.get("Content-Encoding").empty());
@@ -160,10 +165,11 @@ TEST_CASE("speculation rules, exclusive accordion, and ui ARIA", "[modern-web]")
     CHECK(spec.str.contains("/logout"));
     CHECK(spec.str.contains("/api/*"));
 
-    const auto acc = ui::accordion({{"One", html::p{"A"}}, {"Two", html::p{"B"}}}, "faq");
+    const auto acc =
+        ui::accordion({{.title = "One", .body = html::p{"A"}}, {.title = "Two", .body = html::p{"B"}}}, "faq");
     CHECK(acc.str.contains(R"(<details name="faq">)"));
 
-    const auto tabs = ui::tabs("t", {{"a", "A", html::p{"1"}}});
+    const auto tabs = ui::tabs("t", {{.id = "a", .label = "A", .content = html::p{"1"}}});
     CHECK(tabs.str.contains(R"(role="tablist")"));
     CHECK(tabs.str.contains(R"(role="tabpanel")"));
 
@@ -176,9 +182,9 @@ TEST_CASE("speculation rules, exclusive accordion, and ui ARIA", "[modern-web]")
 }
 
 TEST_CASE("security middleware default mode preserves handler headers", "[modern-web]") {
-    web::Request req;
+    const web::Request req;
     const auto mw = web::security::middleware();
-    const auto resp = mw(req, []() -> web::Response {
+    const auto resp = mw(req, [] -> web::Response {
         auto r = web::to_response(std::string("ok"));
         r.headers["Referrer-Policy"] = "no-referrer";
         return r;
@@ -189,18 +195,18 @@ TEST_CASE("security middleware default mode preserves handler headers", "[modern
 }
 
 TEST_CASE("HEAD send_response emits Content-Length with empty wire body", "[modern-web]") {
-    int fds[2]{-1, -1};
-    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    std::array<int, 2> fds{-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
     const web::Response resp = web::to_response(std::string("hello world"));
-    web::send_response(fds[0], resp, /*head_only=*/true);
-    close(fds[0]);
+    web::send_response(fds.at(0), resp, /*head_only=*/true);
+    close(fds.at(0));
 
     std::string wire;
-    char buf[512];
-    for (ssize_t n = 0; (n = read(fds[1], buf, sizeof(buf))) > 0;) {
-        wire.append(buf, static_cast<std::size_t>(n));
+    std::array<char, 512> buf{};
+    for (ssize_t n = 0; (n = read(fds.at(1), buf.data(), buf.size())) > 0;) {
+        wire.append(buf.data(), static_cast<std::size_t>(n));
     }
-    close(fds[1]);
+    close(fds.at(1));
 
     CHECK(wire.contains("Content-Length: 11\r\n"));
     CHECK(wire.ends_with("\r\n\r\n"));
@@ -209,36 +215,36 @@ TEST_CASE("HEAD send_response emits Content-Length with empty wire body", "[mode
 
 namespace {
 auto run_raw_http(const std::vector<web::Route>& routes, std::string_view raw_req) -> std::string {
-    int fds[2]{-1, -1};
-    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
-    const ssize_t wrote = write(fds[1], raw_req.data(), raw_req.size());
+    std::array<int, 2> fds{-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    const ssize_t wrote = write(fds.at(1), raw_req.data(), raw_req.size());
     REQUIRE(wrote == static_cast<ssize_t>(raw_req.size()));
-    shutdown(fds[1], SHUT_WR);
+    shutdown(fds.at(1), SHUT_WR);
 
-    web::on_client(fds[0], routes);
+    web::on_client(fds.at(0), routes);
 
     std::string wire;
-    char buf[1024];
-    for (ssize_t n = 0; (n = read(fds[1], buf, sizeof(buf))) > 0;) {
-        wire.append(buf, static_cast<std::size_t>(n));
+    std::array<char, 1024> buf{};
+    for (ssize_t n = 0; (n = read(fds.at(1), buf.data(), buf.size())) > 0;) {
+        wire.append(buf.data(), static_cast<std::size_t>(n));
     }
-    close(fds[1]);
+    close(fds.at(1));
     return wire;
 }
 
 auto gunzip(std::string_view compressed) -> std::string {
     z_stream zs{};
     REQUIRE(inflateInit2(&zs, 15 + 16) == Z_OK);
-    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(compressed.data()));
+    zs.next_in = web::c_api::zlib_input(compressed);
     zs.avail_in = static_cast<uInt>(compressed.size());
     std::string out;
-    char buf[1024];
+    std::array<char, 1024> buf{};
     int rc = Z_OK;
     while (rc == Z_OK) {
-        zs.next_out = reinterpret_cast<Bytef*>(buf);
-        zs.avail_out = sizeof(buf);
+        zs.next_out = web::c_api::uchars(buf);
+        zs.avail_out = static_cast<uInt>(buf.size());
         rc = inflate(&zs, Z_NO_FLUSH);
-        out.append(buf, sizeof(buf) - zs.avail_out);
+        out.append(buf.data(), buf.size() - zs.avail_out);
     }
     inflateEnd(&zs);
     REQUIRE(rc == Z_STREAM_END);
