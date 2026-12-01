@@ -10,6 +10,8 @@
 #include <revet/ui.hpp>
 #include <revet/web.hpp>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 TEST_CASE("htmx script tags are deferred and support CSP nonces", "[modern-web]") {
     CHECK(htmx::script_tag().str == R"(<script src="/_revet/htmx.js" defer></script>)");
@@ -134,4 +136,72 @@ TEST_CASE("HTTP delivery: MIME types, ETag/304, and gzip compression", "[modern-
     CHECK(big.headers.get("Content-Encoding") == "gzip");
     CHECK(big.headers.get("Vary") == "Accept-Encoding");
     CHECK(big.body.size() < 200);
+
+    // Small responses, non-compressible MIME types, and clients without gzip are left untouched.
+    web::Response small_resp = web::to_response(std::string(64, 'A'));
+    web::detail::maybe_compress(gz_req, small_resp);
+    CHECK(small_resp.headers.get("Content-Encoding").empty());
+
+    web::Response png_resp{.body = std::string(4096, 'A'), .content_type = "image/png"};
+    web::detail::maybe_compress(gz_req, png_resp);
+    CHECK(png_resp.headers.get("Content-Encoding").empty());
+
+    web::Request plain_req;
+    web::Response plain_big = web::to_response(std::string(4096, 'A'));
+    web::detail::maybe_compress(plain_req, plain_big);
+    CHECK(plain_big.headers.get("Content-Encoding").empty());
+}
+
+TEST_CASE("speculation rules, exclusive accordion, and ui ARIA", "[modern-web]") {
+    const auto spec = html::speculation_rules_prefetch("moderate", "n1");
+    CHECK(spec.str.contains(R"(type="speculationrules")"));
+    CHECK(spec.str.contains(R"(nonce="n1")"));
+    CHECK(spec.str.contains("/logout"));
+    CHECK(spec.str.contains("/api/*"));
+
+    const auto acc = ui::accordion({{"One", html::p{"A"}}, {"Two", html::p{"B"}}}, "faq");
+    CHECK(acc.str.contains(R"(<details name="faq">)"));
+
+    const auto tabs = ui::tabs("t", {{"a", "A", html::p{"1"}}});
+    CHECK(tabs.str.contains(R"(role="tablist")"));
+    CHECK(tabs.str.contains(R"(role="tabpanel")"));
+
+    const auto tip = ui::tooltip(html::span{"?"}, "Help");
+    CHECK(tip.str.contains(R"(role="tooltip")"));
+
+    const auto tm = ui::theme_toggle("demo");
+    CHECK(tm.str.contains(R"(aria-label="Toggle dark mode")"));
+    CHECK(tm.str.contains(R"(aria-hidden="true")"));
+}
+
+TEST_CASE("security middleware default mode preserves handler headers", "[modern-web]") {
+    web::Request req;
+    const auto mw = web::security::middleware();
+    const auto resp = mw(req, []() -> web::Response {
+        auto r = web::to_response(std::string("ok"));
+        r.headers["Referrer-Policy"] = "no-referrer";
+        return r;
+    });
+    CHECK(resp.headers.get("Referrer-Policy") == "no-referrer");
+    CHECK(resp.headers.get("Content-Security-Policy") == "frame-ancestors 'none'");
+    CHECK(resp.headers.get("Strict-Transport-Security").empty());
+}
+
+TEST_CASE("HEAD send_response emits Content-Length with empty wire body", "[modern-web]") {
+    int fds[2]{-1, -1};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    const web::Response resp = web::to_response(std::string("hello world"));
+    web::send_response(fds[0], resp, /*head_only=*/true);
+    close(fds[0]);
+
+    std::string wire;
+    char buf[512];
+    for (ssize_t n = 0; (n = read(fds[1], buf, sizeof(buf))) > 0;) {
+        wire.append(buf, static_cast<std::size_t>(n));
+    }
+    close(fds[1]);
+
+    CHECK(wire.contains("Content-Length: 11\r\n"));
+    CHECK(wire.ends_with("\r\n\r\n"));
+    CHECK(!wire.contains("hello world"));
 }

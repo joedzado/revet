@@ -3,7 +3,6 @@
 #include "queries.hpp"
 
 #include <revet/csrf.hpp>
-#include <revet/htmx.hpp>
 #include <revet/log.hpp>
 #include <revet/web.hpp>
 
@@ -42,10 +41,21 @@ auto render_get(const web::Request& req) -> web::Task<web::Response> {
                             html::span{styles::detail_value, u.email}},
                   html::div{styles::detail_row, html::span{styles::detail_label, "ID"},
                             html::span{styles::detail_value, "#" + u.id}}},
-        html::div{styles::danger_zone,
-                  html::form{html::attr.post(), html::attr.action(urls::users__id__delete(u.id)), web::csrf::field(req),
-                             html::submit{styles::btn, styles::btn_danger, htmx::attr::confirm("Delete this user?"),
-                                          "Delete User"}}}};
+        html::div{
+            styles::danger_zone,
+            html::button{html::attr.type("button"), styles::btn, styles::btn_danger,
+                         html::attr.commandfor("delete-user-dialog"), html::attr.command("show-modal"), "Delete User"},
+            html::dialog{
+                html::attr.id("delete-user-dialog"), html::attr.closedby("any"),
+                html::attr.aria("labelledby", "delete-user-title"), styles::confirm_dialog,
+                html::h2{html::attr.id("delete-user-title"), "Delete this user?"},
+                html::p{"This removes ", u.name, " permanently."},
+                html::form{html::attr.post(), html::attr.action(urls::users__id__delete(u.id)), web::csrf::field(req),
+                           html::div{styles::form_actions,
+                                     html::button{html::attr.type("button"), styles::btn, styles::btn_secondary,
+                                                  html::attr.commandfor("delete-user-dialog"),
+                                                  html::attr.command("close"), "Cancel"},
+                                     html::submit{styles::btn, styles::btn_danger, "Delete User"}}}}}};
 
     co_return layout_main(req, u.name + " — {{name}}", content);
 }
