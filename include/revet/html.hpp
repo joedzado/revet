@@ -375,6 +375,65 @@ struct attr_t {
     [[nodiscard]] constexpr auto defer() const {
         return Node{raw_tag{}, " defer"};
     }
+    [[nodiscard]] constexpr auto async() const {
+        return Node{raw_tag{}, " async"};
+    }
+    [[nodiscard]] constexpr auto inert() const {
+        return Node{raw_tag{}, " inert"};
+    }
+    [[nodiscard]] constexpr auto open() const {
+        return Node{raw_tag{}, " open"};
+    }
+    // Popover API & Invoker Commands (Baseline Newly Available)
+    [[nodiscard]] constexpr auto popover(const attr_value& v = "auto") const {
+        return (*this)("popover", v);
+    }
+    [[nodiscard]] constexpr auto popovertarget(const attr_value& v) const {
+        return (*this)("popovertarget", v);
+    }
+    [[nodiscard]] constexpr auto popovertargetaction(const attr_value& v) const {
+        return (*this)("popovertargetaction", v);
+    }
+    [[nodiscard]] constexpr auto commandfor(const attr_value& v) const {
+        return (*this)("commandfor", v);
+    }
+    [[nodiscard]] constexpr auto command(const attr_value& v) const {
+        return (*this)("command", v);
+    }
+    [[nodiscard]] constexpr auto closedby(const attr_value& v) const {
+        return (*this)("closedby", v);
+    }
+    // Resource loading, images & CSP
+    [[nodiscard]] constexpr auto fetchpriority(const attr_value& v) const {
+        return (*this)("fetchpriority", v);
+    }
+    [[nodiscard]] constexpr auto decoding(const attr_value& v) const {
+        return (*this)("decoding", v);
+    }
+    [[nodiscard]] constexpr auto srcset(const attr_value& v) const {
+        return (*this)("srcset", v);
+    }
+    [[nodiscard]] constexpr auto sizes(const attr_value& v) const {
+        return (*this)("sizes", v);
+    }
+    [[nodiscard]] constexpr auto crossorigin(const attr_value& v = "anonymous") const {
+        return (*this)("crossorigin", v);
+    }
+    [[nodiscard]] constexpr auto integrity(const attr_value& v) const {
+        return (*this)("integrity", v);
+    }
+    [[nodiscard]] constexpr auto nonce(const attr_value& v) const {
+        return (*this)("nonce", v);
+    }
+    [[nodiscard]] constexpr auto enterkeyhint(const attr_value& v) const {
+        return (*this)("enterkeyhint", v);
+    }
+    [[nodiscard]] constexpr auto spellcheck(const attr_value& v) const {
+        return (*this)("spellcheck", v);
+    }
+    [[nodiscard]] constexpr auto list(const attr_value& v) const {
+        return (*this)("list", v);
+    }
 };
 
 inline constexpr attr_t attr;
@@ -506,6 +565,8 @@ using h1 = elem<"h1">;
 using h2 = elem<"h2">;
 using h3 = elem<"h3">;
 using h4 = elem<"h4">;
+using h5 = elem<"h5">;
+using h6 = elem<"h6">;
 using ul = elem<"ul">;
 using ol = elem<"ol">;
 using li = elem<"li">;
@@ -582,6 +643,20 @@ using del_ = elem<"del">;
 using ins = elem<"ins">;
 using blockquote = elem<"blockquote">;
 using address = elem<"address">;
+using picture = elem<"picture">;
+using source = void_elem<"source">;
+using time_el = elem<"time">;
+using fieldset = elem<"fieldset">;
+using legend = elem<"legend">;
+using progress = elem<"progress">;
+using meter = elem<"meter">;
+using output = elem<"output">;
+using datalist = elem<"datalist">;
+using caption = elem<"caption">;
+using b = elem<"b">;
+using dl = elem<"dl">;
+using dt = elem<"dt">;
+using dd = elem<"dd">;
 
 // ── inline style ─────────────────────────────────────────────────────────────
 // A style attribute built from numbers: html::div{html::inline_style{}.var("x", pct, "%").prop("top", y, "px")}

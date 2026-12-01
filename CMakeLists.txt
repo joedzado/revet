@@ -55,7 +55,7 @@ find_package(CURL REQUIRED)
 find_package(ZLIB REQUIRED)
 
 # ── Target: revet_core (Framework library) ──────────────────────────────────
-add_library(revet_core src/http_client.cpp src/json.cpp src/rails_encryption.cpp src/webauthn.cpp src/mail.cpp)
+add_library(revet_core src/http_client.cpp src/json.cpp src/rails_encryption.cpp src/webauthn.cpp src/mail.cpp src/compression.cpp)
 target_include_directories(revet_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(revet_core PUBLIC libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre ZLIB::ZLIB OpenSSL::Crypto)
 target_compile_options(revet_core PRIVATE -Wall -Wextra -Wpedantic -Werror)

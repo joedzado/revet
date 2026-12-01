@@ -83,35 +83,35 @@ inline auto scroll_animations() -> html::Node {
 inline const html::Node scroll_anim{html::raw_tag{}, " .ui-scroll-anim"};
 
 // ── toggle ────────────────────────────────────────────────────────────────────
-// ui::toggle("id", "Label", content)
+// ui::toggle("id", "Label", content) — native <details>/<summary>, zero JS.
 
 inline auto toggle(std::string_view id, std::string_view label, html::Node content) -> html::Node {
     const auto fid = std::format("uitgl-{}", id);
-    return html::div{
+    return html::details{
+        html::attr.id(fid),
         detail::cls("ui-tgl-wrap"),
-        html::input{html::attr.type("checkbox"), detail::cls("ui-tgl-cb"), html::attr.id(fid)},
-        html::label{
-            html::attr.for_(fid),
+        html::summary{
             detail::cls("ui-tgl-btn"),
             label,
-            html::span{detail::cls("ui-tgl-arrow"), html::raw("&#x203A;")},
+            html::span{detail::cls("ui-tgl-arrow"), html::attr.aria("hidden", "true"), html::raw("&#x203A;")},
         },
         html::div{detail::cls("ui-tgl-body"), std::move(content)},
     };
 }
 
 // ── accordion ─────────────────────────────────────────────────────────────────
-// ui::accordion({{"Title", html::p{"Body"}}, ...})
+// ui::accordion({{"Title", html::p{"Body"}}, ...}, /*optional exclusive group*/ "faq")
 
 struct accordion_item {
     std::string_view title;
     html::Node body;
 };
 
-inline auto accordion(std::initializer_list<accordion_item> items) -> html::Node {
+inline auto accordion(std::initializer_list<accordion_item> items, std::string_view group_name = "") -> html::Node {
     html::Node children;
     for (const auto& item : items) {
         children = std::move(children) + html::details{
+                                             group_name.empty() ? html::Node{} : html::attr.name(group_name),
                                              html::summary{item.title},
                                              html::div{detail::cls("ui-acc-body"), item.body},
                                          };
@@ -121,25 +121,27 @@ inline auto accordion(std::initializer_list<accordion_item> items) -> html::Node
 
 // ── modal ─────────────────────────────────────────────────────────────────────
 // ui::modal("id", trigger_node, body_node)
+// Native <dialog closedby="any"> + Invoker Commands (commandfor/command), zero JS:
+// showModal() handles top-layer, focus trap, inert background, Escape, and light-dismiss.
 
 inline auto modal(std::string_view id, html::Node trigger, html::Node body) -> html::Node {
     const auto sid = std::string(id);
     return html::raw("") +
            html::button{
-               html::attr("popovertarget", sid),
-               detail::cls("ui-modal-btn"),
-               std::move(trigger),
+               html::attr.type("button"),   html::attr.commandfor(sid), html::attr.command("show-modal"),
+               detail::cls("ui-modal-btn"), std::move(trigger),
            } +
-           html::div{
+           html::dialog{
                html::attr.id(sid),
-               html::raw(" popover"),
+               html::attr.closedby("any"),
                detail::cls("ui-modal"),
                std::move(body),
                html::div{
                    detail::cls("ui-modal-close"),
                    html::button{
-                       html::attr("popovertarget", sid),
-                       html::attr("popovertargetaction", "hide"),
+                       html::attr.type("button"),
+                       html::attr.commandfor(sid),
+                       html::attr.command("close"),
                        detail::cls("ui-modal-btn"),
                        "Close",
                    },
@@ -149,14 +151,14 @@ inline auto modal(std::string_view id, html::Node trigger, html::Node body) -> h
 
 // ── dropdown ──────────────────────────────────────────────────────────────────
 // ui::dropdown(trigger_node, items_node)
-// Open/close via container :has() — no instance CSS emitted.
-// Counter still generates unique id/for pairs for label-input click binding.
+// Native Popover API (popover="auto" + popovertarget): top-layer, implicit anchor,
+// light-dismiss, and Escape with zero JS and no checkbox/backdrop hacks.
 
 inline auto dropdown_item(std::string_view label, std::string_view href = "") -> html::Node {
     if (!href.empty()) {
         return html::a{html::attr.href(href), detail::cls("ui-dd-item"), label};
     }
-    return html::div{detail::cls("ui-dd-item"), html::attr("tabindex", "0"), label};
+    return html::button{html::attr.type("button"), detail::cls("ui-dd-item"), label};
 }
 
 inline auto dropdown(html::Node trigger, html::Node items, std::string_view id = "dd") -> html::Node {
@@ -164,10 +166,9 @@ inline auto dropdown(html::Node trigger, html::Node items, std::string_view id =
     const auto fid = std::format("{}-{}", id, counter++);
     return html::div{
         detail::cls("ui-dd-wrap"),
-        html::input{detail::cls("ui-dd-cb"), html::attr.type("checkbox"), html::attr.id(fid)},
-        html::label{detail::cls("ui-dd-trigger"), html::attr.for_(fid), std::move(trigger)},
-        html::label{detail::cls("ui-dd-backdrop"), html::attr.for_(fid)},
-        html::div{detail::cls("ui-dd-menu"), std::move(items)},
+        html::button{html::attr.type("button"), detail::cls("ui-dd-trigger"), html::attr.popovertarget(fid),
+                     std::move(trigger)},
+        html::div{html::attr.id(fid), html::attr.popover("auto"), detail::cls("ui-dd-menu"), std::move(items)},
     };
 }
 
@@ -202,15 +203,16 @@ inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items
                         (first ? html::attr.checked() : html::Node{}),
                     } +
                     html::label{html::attr.for_(fid), detail::cls("ui-tab-label"), item.label};
-        panel_nodes =
-            std::move(panel_nodes) + html::div{html::attr.id(panel_id), detail::cls("ui-tab-panel"), item.content};
+        panel_nodes = std::move(panel_nodes) + html::div{html::attr.id(panel_id), html::attr.role("tabpanel"),
+                                                         detail::cls("ui-tab-panel"), item.content};
         first = false;
     }
-    return html::style{html::raw(inst_css)} + html::div{
-                                                  detail::cls("ui-tab-wrap"),
-                                                  html::div{detail::cls("ui-tab-nav"), std::move(nav_nodes)},
-                                                  std::move(panel_nodes),
-                                              };
+    return html::style{html::raw(inst_css)} +
+           html::div{
+               detail::cls("ui-tab-wrap"),
+               html::div{html::attr.role("tablist"), detail::cls("ui-tab-nav"), std::move(nav_nodes)},
+               std::move(panel_nodes),
+           };
 }
 
 // ── tooltip ───────────────────────────────────────────────────────────────────
@@ -220,7 +222,7 @@ inline auto tooltip(html::Node trigger, std::string_view tip) -> html::Node {
     return html::span{
         detail::cls("ui-tip-wrap"),
         std::move(trigger),
-        html::span{detail::cls("ui-tip-text"), tip},
+        html::span{html::attr.role("tooltip"), detail::cls("ui-tip-text"), tip},
     };
 }
 
@@ -333,9 +335,10 @@ inline auto theme_toggle(std::string_view id, bool init_dark = false, std::strin
                        init_dark ? html::attr.checked() : html::Node{}, htmx_attrs} +
            html::label{
                html::attr.for_(fid),
+               html::attr.aria_label("Toggle dark mode"),
                detail::cls("ui-tm-label"),
-               html::span{detail::cls("ui-tm-sun"), html::raw("&#x2600;&#xFE0F;")},
-               html::span{detail::cls("ui-tm-moon"), html::raw("&#x1F319;")},
+               html::span{detail::cls("ui-tm-sun"), html::attr.aria("hidden", "true"), html::raw("&#x2600;&#xFE0F;")},
+               html::span{detail::cls("ui-tm-moon"), html::attr.aria("hidden", "true"), html::raw("&#x1F319;")},
            };
 }
 
@@ -374,40 +377,8 @@ inline auto char_counter(std::string_view counter_id) -> html::Node {
     return html::attr.data("char-counter", counter_id);
 }
 
-// Hides element when user clicks anywhere outside it.
-// Best for pure toggle (hidden attr), not HTMX-managed open state.
-inline auto click_outside() -> html::Node {
-    html::detail::ui_js_registry().emplace(
-        "click_outside", "document.addEventListener('click',e=>{"
-                         "document.querySelectorAll('[data-click-outside]:not([hidden])').forEach(el=>{"
-                         "if(!el.contains(e.target))el.hidden=true})});");
-    return html::Node{html::raw_tag{}, " data-click-outside=\"\""};
-}
-
-// Traps Tab focus within element (a11y for modals/dialogs).
-// Add focus_trap_escape as a sibling attribute to close on Escape.
-inline auto focus_trap() -> html::Node {
-    html::detail::ui_js_registry().emplace(
-        "focus_trap", "document.addEventListener('keydown',e=>{"
-                      "const trap=document.querySelector('[data-focus-trap]:not([hidden])');"
-                      "if(!trap)return;"
-                      "const f=[...trap.querySelectorAll("
-                      "'a[href],button:not([disabled]),input:not([disabled]),"
-                      "select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])')"
-                      "].filter(el=>!el.closest('[hidden]'));"
-                      "if(!f.length)return;"
-                      "const first=f[0],last=f[f.length-1];"
-                      "if(e.key==='Tab'){if(e.shiftKey&&document.activeElement===first)"
-                      "{e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last)"
-                      "{e.preventDefault();first.focus()}}"
-                      "if(e.key==='Escape'&&'focusTrapEscape'in trap.dataset)trap.hidden=true});");
-    return html::Node{html::raw_tag{}, " data-focus-trap=\"\""};
-}
-
-// Pair with focus_trap() to allow Escape key to close.
-// Only bad_alloc can throw here, and that is fatal at startup anyway.
-// NOLINTNEXTLINE(bugprone-throwing-static-initialization,cert-err58-cpp)
-inline const html::Node focus_trap_escape{html::raw_tag{}, " data-focus-trap-escape=\"\""};
+// Note: click_outside() and focus_trap() were removed — use native
+// popover="auto" and <dialog closedby="any"> (showModal()) instead.
 
 // Fires a 'debounced' event after user stops typing for `ms` milliseconds.
 // Use with hx-trigger="debounced" for HTMX live search without spamming requests.
@@ -520,45 +491,33 @@ inline auto paste_zone() -> html::Node {
 namespace clipboard {
 
 inline auto text(std::string_view value) -> html::Node {
-    html::detail::ui_js_registry().emplace("clipboard",
-                                           "function _cwCopy(el){"
-                                           "const txt=el.dataset.copyText;"
-                                           "const ok=()=>{"
-                                           "if(el._cwPrev===undefined)el._cwPrev=el.innerHTML;"
-                                           "el.textContent='Copied!';"
-                                           "clearTimeout(el._cwt);"
-                                           "el._cwt=setTimeout(()=>{el.innerHTML=el._cwPrev;el._cwPrev=undefined},1400)"
-                                           "};"
-                                           "if(navigator.clipboard?.writeText){"
-                                           "navigator.clipboard.writeText(txt).then(ok).catch(()=>_cwFb(txt,ok))"
-                                           "}else{"
-                                           "_cwFb(txt,ok)"
-                                           "}"
-                                           "}"
-                                           "function _cwFb(txt,ok){"
-                                           "const t=Object.assign(document.createElement('textarea'),"
-                                           "{value:txt,style:'position:fixed;opacity:0'});"
-                                           "document.body.appendChild(t);t.select();"
-                                           "try{document.execCommand('copy');ok()}catch(e){}"
-                                           "document.body.removeChild(t)"
-                                           "}");
-    return html::fragment(html::attr.data("copy-text", value), html::attr.onclick("_cwCopy(this)"));
+    html::detail::ui_js_registry().emplace(
+        "clipboard", "document.addEventListener('click',e=>{"
+                     "const el=e.target.closest('[data-copy-text]');if(!el)return;"
+                     "navigator.clipboard?.writeText(el.dataset.copyText).then(()=>{"
+                     "if(el._cwPrev===undefined)el._cwPrev=el.textContent;"
+                     "el.textContent='Copied!';clearTimeout(el._cwt);"
+                     "el._cwt=setTimeout(()=>{el.textContent=el._cwPrev;el._cwPrev=undefined},1400);"
+                     "}).catch(()=>{});});");
+    return html::attr.data("copy-text", value);
 }
 
 inline auto image(std::string_view url) -> html::Node {
-    return html::fragment(html::attr.data("copy-url", url),
-                          html::attr.onclick("fetch(this.dataset.copyUrl)"
-                                             ".then(r=>r.blob())"
-                                             ".then(b=>navigator.clipboard.write([new ClipboardItem({[b.type]:b})]))"));
+    html::detail::ui_js_registry().emplace(
+        "clipboard_image", "document.addEventListener('click',e=>{"
+                           "const el=e.target.closest('[data-copy-url]');if(!el)return;"
+                           "fetch(el.dataset.copyUrl).then(r=>r.blob())"
+                           ".then(b=>navigator.clipboard?.write([new ClipboardItem({[b.type]:b})])).catch(()=>{});});");
+    return html::attr.data("copy-url", url);
 }
 
 // Convenience: pre-built button. Use text()/image() directly for custom elements.
 inline auto btn(std::string_view value, std::string_view label = "Copy") -> html::Node {
-    return html::button{text(value), label};
+    return html::button{html::attr.type("button"), text(value), label};
 }
 
 inline auto image_btn(std::string_view url, std::string_view label = "Copy Image") -> html::Node {
-    return html::button{image(url), label};
+    return html::button{html::attr.type("button"), image(url), label};
 }
 
 } // namespace clipboard

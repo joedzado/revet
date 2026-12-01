@@ -50,6 +50,10 @@ inline auto swap_outer_html() -> html::Node {
 inline auto swap_inner_html() -> html::Node {
     return swap("innerHTML");
 }
+// Enables Same-Document View Transitions on htmx swaps (Baseline Newly Available).
+inline auto swap_transition(std::string_view strategy = "innerHTML") -> html::Node {
+    return swap(std::string(strategy) + " transition:true");
+}
 inline auto swap_before_begin() -> html::Node {
     return swap("beforebegin");
 }
@@ -465,14 +469,21 @@ inline auto swap(std::string_view target) -> html::Node {
 } // namespace sse
 
 // ── Script tags ───────────────────────────────────────────────────────────────
-// Drop into html::head{} instead of CDN <script> tags.
-inline auto script_tag() -> html::Node {
-    return html::script{html::attr.src("/_revet/htmx.js")};
+// Drop into html::head{} instead of CDN <script> tags. Deferred so they never
+// block HTML parsing or FCP/LCP.
+inline auto script_tag(std::string_view nonce = {}) -> html::Node {
+    if (!nonce.empty()) {
+        return html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer(), html::attr("nonce", nonce)};
+    }
+    return html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer()};
 }
 
 // Required when using htmx::optimistic_* or any htmx::js::* op.
-inline auto optimistic_script_tag() -> html::Node {
-    return html::script{html::attr.src("/_revet/optimistic.js")};
+inline auto optimistic_script_tag(std::string_view nonce = {}) -> html::Node {
+    if (!nonce.empty()) {
+        return html::script{html::attr.src("/_revet/optimistic.js"), html::attr.defer(), html::attr("nonce", nonce)};
+    }
+    return html::script{html::attr.src("/_revet/optimistic.js"), html::attr.defer()};
 }
 
 } // namespace htmx

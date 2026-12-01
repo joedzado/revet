@@ -20,7 +20,7 @@ auto render_get(const web::Request& req, web::Flash<Toast> flash) -> web::Task<w
     const auto toast =
         flash
             ? html::Node{html::div{styles::toast, flash->kind == "error" ? styles::toast_error : styles::toast_success,
-                                   flash->message}}
+                                   html::attr.role(flash->kind == "error" ? "alert" : "status"), flash->message}}
             : html::Node{};
 
     const auto items = html::list(rows, [](const auto& u) -> html::Node {
@@ -43,6 +43,8 @@ auto render_get(const web::Request& req, web::Flash<Toast> flash) -> web::Task<w
                   html::div{styles::search_bar,
                             html::search_input{
                                 html::attr.name("q"),
+                                html::attr.aria_label("Search users"),
+                                html::attr.enterkeyhint("search"),
                                 html::attr.placeholder("Search users…"),
                                 htmx::attr::get(urls::users_search),
                                 htmx::attr::target(USER_RESULTS),
