@@ -8,6 +8,7 @@
 #include <revet/auth/users.hpp>
 #include <revet/csrf.hpp>
 #include <revet/log.hpp>
+#include <revet/security.hpp>
 #include <revet/web.hpp>
 
 namespace {
@@ -23,6 +24,7 @@ void site_init() {
         return resp;
     });
 
+    web::use(web::security::middleware());
     web::use(web::csrf::middleware);
 
     log::info("Initializing database...");

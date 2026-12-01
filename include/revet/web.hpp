@@ -493,7 +493,7 @@ struct Response {
     std::string location;
     CookieJar cookies;
     ParamMap headers;
-    std::string content_type = "text/html";
+    std::string content_type = "text/html; charset=utf-8";
     Status status = status::ok;
 
     template<typename T>
@@ -619,16 +619,22 @@ inline auto mime_for(std::string_view path) -> std::string_view {
         return "text/html; charset=utf-8";
     }
     if (ext == ".css") {
-        return "text/css";
+        return "text/css; charset=utf-8";
     }
-    if (ext == ".js") {
-        return "application/javascript";
+    if (ext == ".js" || ext == ".mjs") {
+        return "application/javascript; charset=utf-8";
     }
     if (ext == ".json") {
-        return "application/json";
+        return "application/json; charset=utf-8";
     }
     if (ext == ".svg") {
         return "image/svg+xml";
+    }
+    if (ext == ".webp") {
+        return "image/webp";
+    }
+    if (ext == ".avif") {
+        return "image/avif";
     }
     if (ext == ".png") {
         return "image/png";
@@ -657,8 +663,14 @@ inline auto mime_for(std::string_view path) -> std::string_view {
     if (ext == ".pdf") {
         return "application/pdf";
     }
+    if (ext == ".xml") {
+        return "application/xml; charset=utf-8";
+    }
+    if (ext == ".wasm") {
+        return "application/wasm";
+    }
     if (ext == ".txt") {
-        return "text/plain";
+        return "text/plain; charset=utf-8";
     }
     return "application/octet-stream";
 }
@@ -695,17 +707,86 @@ inline auto resolve_path(std::string_view path) -> std::filesystem::path {
     return target;
 }
 
-inline auto read_file(const std::filesystem::path& full_path, std::string_view content_type) -> Response {
+inline auto read_file(const std::filesystem::path& full_path, std::string_view content_type,
+                      std::string_view if_none_match = {}) -> Response {
     std::error_code ec;
     if (full_path.empty() || !std::filesystem::is_regular_file(full_path, ec) || ec) {
         return {.body = "Not Found", .status = status::not_found};
+    }
+    const auto fsize = std::filesystem::file_size(full_path, ec);
+    const auto mtime = std::filesystem::last_write_time(full_path, ec);
+    std::string etag;
+    if (!ec) {
+        const auto ticks = mtime.time_since_epoch().count();
+        etag = std::format("W/\"{}-{}\"", fsize, ticks);
+        if (!if_none_match.empty() && (if_none_match == etag || if_none_match == "*")) {
+            Response r;
+            r.status = status::not_modified;
+            r.content_type = std::string(content_type);
+            r.headers["ETag"] = etag;
+            r.headers["Cache-Control"] = "public, max-age=3600";
+            return r;
+        }
     }
     std::ifstream f(full_path, std::ios::binary);
     if (!f) {
         return {.body = "Not Found", .status = status::not_found};
     }
     std::string body((std::istreambuf_iterator<char>(f)), {});
-    return {.body = std::move(body), .content_type = std::string(content_type)};
+    Response r{.body = std::move(body), .content_type = std::string(content_type)};
+    if (!etag.empty()) {
+        r.headers["ETag"] = std::move(etag);
+    }
+    r.headers["Cache-Control"] = "public, max-age=3600";
+    return r;
+}
+
+auto gzip_compress(std::string_view input) -> std::optional<std::string>;
+
+inline auto is_compressible_mime(std::string_view ct) -> bool {
+    return ct.starts_with("text/") || ct.starts_with("application/javascript") || ct.starts_with("application/json") ||
+           ct.starts_with("image/svg+xml") || ct.starts_with("application/xml");
+}
+
+inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
+    const auto lower_eq = [](std::string_view a, std::string_view b) -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+                return false;
+            }
+        }
+        return true;
+    };
+    for (const auto& [k, _] : headers.data) {
+        if (lower_eq(k, key)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline void maybe_compress(const Request& req, Response& resp) {
+    constexpr std::size_t kMinCompressBytes = 1024;
+    if (resp.body.size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
+        !is_compressible_mime(resp.content_type)) {
+        return;
+    }
+    const std::string ae = req.headers.get("accept-encoding");
+    if (!ae.contains("gzip")) {
+        return;
+    }
+    if (auto gz = gzip_compress(resp.body); gz && gz->size() < resp.body.size()) {
+        resp.body = std::move(*gz);
+        resp.headers["Content-Encoding"] = "gzip";
+        if (const std::string vary = resp.headers.get("Vary"); vary.empty() && !has_header_ci(resp.headers, "Vary")) {
+            resp.headers["Vary"] = "Accept-Encoding";
+        } else if (!vary.empty() && !vary.contains("Accept-Encoding")) {
+            resp.headers["Vary"] = vary + ", Accept-Encoding";
+        }
+    }
 }
 // ── Upload helpers ────────────────────────────────────────────────────────
 
@@ -923,6 +1004,14 @@ inline auto serve_file(std::string_view path) -> Response {
 
 inline auto serve_file(std::string_view path, std::string_view content_type) -> Response {
     return detail::read_file(detail::resolve_path(path), content_type);
+}
+
+inline auto serve_file(const Request& req, std::string_view path) -> Response {
+    return detail::read_file(detail::resolve_path(path), detail::mime_for(path), req.headers.get("if-none-match"));
+}
+
+inline auto serve_file(const Request& req, std::string_view path, std::string_view content_type) -> Response {
+    return detail::read_file(detail::resolve_path(path), content_type, req.headers.get("if-none-match"));
 }
 
 inline auto redirect(std::string_view loc, Status status = status::see_other) -> Response {
@@ -1319,7 +1408,7 @@ inline void send_all(int fd, std::string_view data) {
     }
 }
 
-inline void send_response(int fd, const Response& resp) {
+inline void send_response(int fd, const Response& resp, bool head_only = false) {
     std::string head;
     head.reserve(200 + (resp.headers.data.size() * 64) + (resp.cookies.data.size() * 100));
     head += std::format("HTTP/1.1 {} {}\r\n"
@@ -1367,7 +1456,9 @@ inline void send_response(int fd, const Response& resp) {
     }
     head += "\r\n";
     send_all(fd, head);
-    send_all(fd, resp.body);
+    if (!head_only) {
+        send_all(fd, resp.body);
+    }
 }
 
 struct SSEWriter {
@@ -1938,9 +2029,11 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
         return;
     }
 
+    const bool is_head = (req.method == Method::HEAD);
+
     // Async handlers — pool thread is freed immediately after start()
     const AsyncHandler* async_h = nullptr;
-    if (req.method == Method::GET && it->async_get) {
+    if ((req.method == Method::GET || is_head) && it->async_get) {
         async_h = &it->async_get;
     } else if (req.method == Method::POST && it->async_post) {
         async_h = &it->async_post;
@@ -1953,18 +2046,19 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
     }
 
     if (async_h != nullptr) {
-        dispatch_async(std::make_shared<const Request>(std::move(req)), *async_h, it->guards,
-                       [client_fd](const Response& resp) -> void {
-                           send_response(client_fd, resp);
-                           close(client_fd);
-                       });
+        auto req_ptr = std::make_shared<const Request>(std::move(req));
+        dispatch_async(req_ptr, *async_h, it->guards, [client_fd, req_ptr, is_head](Response resp) -> void {
+            detail::maybe_compress(*req_ptr, resp);
+            send_response(client_fd, resp, is_head);
+            close(client_fd);
+        });
         return;
     }
 
     // Sync handlers
     Response resp;
     try {
-        if (req.method == Method::GET && it->get) {
+        if ((req.method == Method::GET || is_head) && it->get) {
             resp = dispatch(req, it->get, it->guards);
         } else if (req.method == Method::POST && it->post) {
             resp = dispatch(req, it->post, it->guards);
@@ -1999,7 +2093,8 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             resp.status = status::internal_error;
         }
     }
-    send_response(client_fd, resp);
+    detail::maybe_compress(req, resp);
+    send_response(client_fd, resp, is_head);
     close(client_fd);
 }
 
