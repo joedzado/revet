@@ -210,14 +210,30 @@ struct Field {
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, forms render where an html node is expected
     operator html::Node() const {
         // NOLINTEND(*-explicit-constructor)
-        std::string class_attr;
+        html::detail::ui_css_registry().emplace("revet_form",
+                                                ".revet-field{display:block;margin-bottom:1rem}"
+                                                ".revet-field-label{display:block;margin-bottom:.25rem;font-weight:500}"
+                                                ".revet-field-error{color:#e53e3e;font-size:.875rem;display:block}"
+                                                ".revet-field-invalid{border-color:#e53e3e}");
+
+        std::string classes;
         if (_style.has_value()) {
             html::detail::style_registry()[_style->name] = _style->rules;
             for (const auto& [sel, r] : _style->pseudo) {
                 html::detail::style_registry()[_style->name + sel] = r;
             }
-            class_attr = std::format(" class=\"{}\"", _style->name);
+            classes = _style->name;
         }
+        if (!error.empty()) {
+            if (!classes.empty()) {
+                classes += ' ';
+            }
+            classes += "revet-field-invalid";
+        }
+        const std::string class_attr = classes.empty() ? std::string{} : std::format(" class=\"{}\"", classes);
+
+        const std::string escaped_name = sanitize::html_escape(name);
+        const std::string err_id = escaped_name + "-error";
 
         std::string extra;
         if (!std::string_view(FieldType::inputmode).empty()) {
@@ -227,10 +243,9 @@ struct Field {
             extra += std::format(" autocomplete=\"{}\"", FieldType::autocomplete);
         }
         if (!error.empty()) {
-            extra += std::format(" style=\"border-color:{}\"", k_error_color);
+            extra += std::format(R"( aria-invalid="true" aria-describedby="{}")", err_id);
         }
 
-        const std::string escaped_name = sanitize::html_escape(name);
         html::Node input_node;
         if constexpr (FieldType::is_textarea) {
             input_node = html::Node{html::raw_tag{}, "<textarea name=\"" + escaped_name + R"(" rows="5")" + class_attr +
@@ -245,14 +260,13 @@ struct Field {
 
         html::Node error_node;
         if (!error.empty()) {
-            error_node =
-                html::span{html::attr.style(std::format("color:{};font-size:.875rem;display:block", k_error_color)),
-                           html::Node{html::raw_tag{}, sanitize::html_escape(error)}};
+            error_node = html::span{html::attr.id(err_id), html::attr.role("alert"),
+                                    html::Node{html::raw_tag{}, " .revet-field-error"},
+                                    html::Node{html::raw_tag{}, sanitize::html_escape(error)}};
         }
 
-        return html::label{html::attr.style("display:block;margin-bottom:1rem"),
-                           html::span{html::attr.style("display:block;margin-bottom:.25rem;font-weight:500"),
-                                      html::raw(FieldType::label)},
+        return html::label{html::Node{html::raw_tag{}, " .revet-field"},
+                           html::span{html::Node{html::raw_tag{}, " .revet-field-label"}, html::raw(FieldType::label)},
                            error_node, input_node};
     }
 };

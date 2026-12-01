@@ -34,6 +34,12 @@ struct css_props {
     std::string_view table_layout, border_collapse, border_spacing;
     std::string_view content, counter_increment, counter_reset;
     std::string_view will_change, contain;
+    std::string_view aspect_ratio, content_visibility, container_type, container_name;
+    std::string_view text_wrap, color_scheme, accent_color;
+    std::string_view outline, outline_offset, scroll_margin_top, overscroll_behavior;
+    std::string_view inset, place_items;
+    std::string_view anchor_name, position_anchor, position_area, position_try_fallbacks;
+    std::string_view interpolate_size, transition_behavior;
 
     [[nodiscard]] auto to_string() const -> std::string {
         std::string s;
@@ -130,6 +136,25 @@ struct css_props {
         emit("counter-reset", counter_reset);
         emit("will-change", will_change);
         emit("contain", contain);
+        emit("aspect-ratio", aspect_ratio);
+        emit("content-visibility", content_visibility);
+        emit("container-type", container_type);
+        emit("container-name", container_name);
+        emit("text-wrap", text_wrap);
+        emit("color-scheme", color_scheme);
+        emit("accent-color", accent_color);
+        emit("outline", outline);
+        emit("outline-offset", outline_offset);
+        emit("scroll-margin-top", scroll_margin_top);
+        emit("overscroll-behavior", overscroll_behavior);
+        emit("inset", inset);
+        emit("place-items", place_items);
+        emit("anchor-name", anchor_name);
+        emit("position-anchor", position_anchor);
+        emit("position-area", position_area);
+        emit("position-try-fallbacks", position_try_fallbacks);
+        emit("interpolate-size", interpolate_size);
+        emit("transition-behavior", transition_behavior);
         return s;
     }
 };
@@ -183,6 +208,9 @@ struct css_class {
     }
     [[nodiscard]] auto focus(const css_props& p) const -> css_class {
         return _pseudo(":focus", p.to_string());
+    }
+    [[nodiscard]] auto focus_visible(const css_props& p) const -> css_class {
+        return _pseudo(":focus-visible", p.to_string());
     }
     [[nodiscard]] auto active(const css_props& p) const -> css_class {
         return _pseudo(":active", p.to_string());
