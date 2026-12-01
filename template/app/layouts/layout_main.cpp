@@ -28,7 +28,8 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
 
     const auto nav_link = [](bool is_active, std::string_view href, std::string_view label) -> html::a {
         if (is_active) {
-            return html::a{styles::sidebar_link, styles::active, html::attr.href(href), label};
+            return html::a{styles::sidebar_link, styles::active, html::attr.href(href),
+                           html::attr.aria("current", "page"), label};
         }
         return html::a{styles::sidebar_link, html::attr.href(href), label};
     };
@@ -36,7 +37,8 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
     const auto sidebar = html::aside{
         styles::sidebar,
         html::div{styles::sidebar_brand, html::a{styles::brand_link, html::attr.href(urls::index), "{{name}}"}},
-        html::nav{styles::sidebar_nav, html::span{styles::sidebar_label, "Navigate"},
+        html::nav{styles::sidebar_nav, html::attr.aria_label("Primary"),
+                  html::span{styles::sidebar_label, "Navigate"},
                   nav_link(is_home, urls::index, "Dashboard"), nav_link(is_users, urls::users, "Users"),
                   nav_link(is_about, urls::about, "About")},
         html::div{styles::sidebar_stats, html::span{styles::sidebar_label, "Live Data"},
@@ -47,17 +49,16 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
                   html::span{styles::tech_badge, "CSS"}}};
 
     const auto header = html::header{
-        styles::topbar, html::label{SB_ID.for_(), styles::btn_icon, "☰"}, html::span{styles::topbar_title, title},
-        html::button{styles::btn_icon, styles::theme_toggle, html::attr.type("button"),
-                     html::attr.onclick("(function(){var "
-                                        "d=document.documentElement,t=d.dataset.theme==='dark'?'light':'dark';d."
-                                        "dataset.theme=t;localStorage.setItem('theme',t)})()"),
-                     "◑"}};
+        styles::topbar,
+        html::a{styles::skip_link, html::attr.href("#main-content"), "Skip to content"},
+        html::label{SB_ID.for_(), styles::btn_icon, html::attr.aria_label("Toggle navigation"), "☰"},
+        html::span{styles::topbar_title, title}};
 
     return web::to_response(html::html_doc{
         html::lang("en"), html::standard_head({.title = title, .optimistic = true}),
         html::body{web::csrf::htmx_headers(req), html::checkbox{SB_ID, styles::sb_toggle_input}, sidebar,
-                   html::div{styles::main_wrapper, header, html::main_el{styles::main_content, std::move(inner)},
+                   html::div{styles::main_wrapper, header,
+                             html::main_el{html::attr.id("main-content"), styles::main_content, std::move(inner)},
                              html::footer{html::span{"Built with revet — C++23 server-rendered framework"},
                                           html::span{"© 2026 {{name}}"}}}}});
 }

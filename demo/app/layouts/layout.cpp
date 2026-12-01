@@ -7,7 +7,6 @@
 #include <revet/htmx.hpp>
 #include <revet/ui.hpp>
 
-static constexpr std::string_view HTMX_JS           = "https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js";
 static constexpr std::string_view HTMX_SSE_JS       = "https://unpkg.com/htmx-ext-sse@2.2.2/sse.js";
 
 // Not in CSS — internal scope key for ui::theme_toggle
@@ -28,8 +27,8 @@ static auto make_head(std::string_view title) -> html::Node {
         html::collect_styles(),
         ui::smooth_scroll(),
         ui::reduced_motion(),
-        html::script{html::attr.src(HTMX_JS)},
-        html::script{html::attr.src(HTMX_SSE_JS)},
+        htmx::script_tag(),
+        html::script{html::attr.src(HTMX_SSE_JS), html::attr.defer()},
         htmx::optimistic_script_tag(),
     };
 }
@@ -42,6 +41,7 @@ static auto nav_link(std::string_view href, html::Node icon,
         html::attr.href(href),
         styles::nav_link,
         on ? html::Node(styles::on) : html::Node{},
+        on ? html::attr.aria("current", "page") : html::Node{},
         std::move(icon),
         label,
         badge.empty() ? html::Node{} : html::span{styles::nav_badge, badge},
@@ -79,7 +79,7 @@ static auto make_sidebar(std::string_view active) -> html::Node {
 static auto make_hdr(std::string_view title, bool dark_mode) -> html::Node {
     return html::header{
         ids::hdr,
-        html::label{ids::sb_cb.for_(), styles::btn_icon, "☰"},
+        html::label{ids::sb_cb.for_(), styles::btn_icon, html::attr.aria_label("Toggle navigation"), "☰"},
         html::span{styles::hdr_title, title},
         html::div{styles::hdr_right,
             i18n::locale_picker(),
@@ -103,6 +103,7 @@ web::Response layout_page(const web::Request& req, std::string_view title,
 
     return web::to_response(
         html::html_doc{
+            html::lang("en"),
             make_head(title),
             html::body{
                 web::csrf::htmx_headers(req),

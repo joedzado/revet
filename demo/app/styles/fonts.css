@@ -2,7 +2,7 @@
   font-family: 'JetBrains Mono';
   font-style: normal;
   font-weight: 400;
-  font-display: block;
+  font-display: swap;
   src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
 }
 
@@ -10,7 +10,7 @@
   font-family: 'JetBrains Mono';
   font-style: italic;
   font-weight: 400;
-  font-display: block;
+  font-display: swap;
   src: url('/fonts/JetBrainsMono-Italic.woff2') format('woff2');
 }
 
@@ -18,7 +18,7 @@
   font-family: 'JetBrains Mono';
   font-style: normal;
   font-weight: 500;
-  font-display: block;
+  font-display: swap;
   src: url('/fonts/JetBrainsMono-Medium.woff2') format('woff2');
 }
 
@@ -26,7 +26,7 @@
   font-family: 'JetBrains Mono';
   font-style: italic;
   font-weight: 500;
-  font-display: block;
+  font-display: swap;
   src: url('/fonts/JetBrainsMono-MediumItalic.woff2') format('woff2');
 }
 
@@ -34,6 +34,6 @@
   font-family: 'IBM Plex Sans';
   font-style: normal;
   font-weight: 300 500;
-  font-display: block;
+  font-display: swap;
   src: url('/fonts/ibm-plex-sans.woff2') format('woff2');
 }
