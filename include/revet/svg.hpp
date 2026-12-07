@@ -8,7 +8,7 @@ namespace svg {
 template<html::fixed_string Tag>
 struct leaf : html::Node {
     leaf(std::initializer_list<html::Node> c = {})
-        : html::Node{html::raw_tag{}, std::format("<{}{}/>", Tag.value.data(), html::detail::split(c).first)} {}
+        : html::Node{html::raw_tag{}, html::detail::self_closing_tag(Tag.value.data(), c)} {}
 
     template<typename... Args>
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, the svg DSL builds nodes and attributes from plain
@@ -20,10 +20,7 @@ struct leaf : html::Node {
 // ── Attribute helpers ─────────────────────────────────────────────────────────
 struct attr_t {
     constexpr auto operator()(std::string_view name, const html::attr_value& value) const -> html::Node {
-        if (!html::detail::is_valid_attr_name(name)) {
-            return {};
-        }
-        return html::Node{html::raw_tag{}, std::format(" {}=\"{}\"", name, sanitize::html_escape(value.s))};
+        return html::attr(name, value);
     }
 
     // Presentation

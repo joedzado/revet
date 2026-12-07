@@ -83,14 +83,16 @@ inline void bind_arg(sqlite3_stmt* stmt, int idx, T&& arg) {
         if (s.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::length_error("db::sqlite: text parameter too large");
         }
-        check_bind(stmt, sqlite3_bind_text(stmt, idx, s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT));
+        check_bind(stmt, sqlite3_bind_text(stmt, idx, web::c_api::non_null_cstr(s), static_cast<int>(s.size()),
+                                           SQLITE_TRANSIENT));
     } else {
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay,hicpp-no-array-decay)
         const std::string s{std::forward<T>(arg)};
         if (s.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::length_error("db::sqlite: text parameter too large");
         }
-        check_bind(stmt, sqlite3_bind_text(stmt, idx, s.data(), static_cast<int>(s.size()), SQLITE_TRANSIENT));
+        check_bind(stmt, sqlite3_bind_text(stmt, idx, web::c_api::non_null_cstr(s), static_cast<int>(s.size()),
+                                           SQLITE_TRANSIENT));
     }
 }
 
@@ -167,14 +169,36 @@ public:
     Pool(const Pool&) = delete;
     auto operator=(const Pool&) -> Pool& = delete;
 
+    // Thread-reentrant acquire: if the current thread already holds a connection from this
+    // pool, reuse it instead of blocking on a second slot (prevents pool self-deadlocks when
+    // helper functions acquire a handle while the caller still holds one).
     auto acquire() -> sqlite3* {
+        auto& leases = thread_leases();
+        for (auto& lease : leases) {
+            if (lease.pool == this) {
+                ++lease.depth;
+                return lease.conn;
+            }
+        }
         std::unique_lock lock(mu_);
         cv_.wait(lock, [&] -> bool { return !conns_.empty(); });
         auto* const c = conns_.back();
         conns_.pop_back();
+        leases.push_back({this, c, 1});
         return c;
     }
     void release(sqlite3* c) {
+        auto& leases = thread_leases();
+        for (size_t i = 0; i < leases.size(); ++i) {
+            if (leases[i].pool == this && leases[i].conn == c) {
+                if (--leases[i].depth > 0) {
+                    return;
+                }
+                leases[i] = leases.back();
+                leases.pop_back();
+                break;
+            }
+        }
         if (sqlite3_get_autocommit(c) == 0) {
             (void)sqlite3_exec(c, "ROLLBACK", nullptr, nullptr, nullptr);
         }
@@ -192,6 +216,16 @@ public:
     }
 
 private:
+    struct ThreadLease {
+        const Pool* pool = nullptr;
+        sqlite3* conn = nullptr;
+        int depth = 0;
+    };
+    static auto thread_leases() -> std::vector<ThreadLease>& {
+        thread_local std::vector<ThreadLease> leases;
+        return leases;
+    }
+
     std::vector<sqlite3*> conns_;
     std::mutex mu_;
     std::condition_variable cv_;

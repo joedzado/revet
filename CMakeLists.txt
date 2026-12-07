@@ -73,10 +73,33 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_compile_options(revet_core PUBLIC -fno-omit-frame-pointer)
 endif()
 
+option(REVET_HARDEN "Enable STL and compiler memory hardening" ON)
+if(REVET_HARDEN)
+    target_compile_options(revet_core PUBLIC
+        -fstack-protector-strong -ftrivial-auto-var-init=pattern
+        -Wshadow -Wnull-dereference -Wnon-virtual-dtor -Woverloaded-virtual -Wformat=2 -Werror=return-type)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_definitions(revet_core PUBLIC _LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_EXTENSIVE)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_definitions(revet_core PUBLIC _GLIBCXX_ASSERTIONS)
+    endif()
+    if(UNIX AND NOT APPLE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_definitions(revet_core PUBLIC _FORTIFY_SOURCE=2)
+    endif()
+endif()
+
 option(REVET_ASAN "Enable AddressSanitizer + UBSanitizer" OFF)
+option(REVET_TSAN "Enable ThreadSanitizer" OFF)
+if(REVET_ASAN AND REVET_TSAN)
+    message(FATAL_ERROR "REVET_ASAN and REVET_TSAN cannot be enabled simultaneously")
+endif()
 if(REVET_ASAN)
     target_compile_options(revet_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
     target_link_options(revet_core PUBLIC -fsanitize=address,undefined)
+endif()
+if(REVET_TSAN)
+    target_compile_options(revet_core PUBLIC -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(revet_core PUBLIC -fsanitize=thread)
 endif()
 
 # ── Tests ─────────────────────────────────────────────────────────────────────
