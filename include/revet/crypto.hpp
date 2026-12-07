@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <sodium.h>
 #include <string>
 #include <string_view>
@@ -172,6 +173,71 @@ inline auto decrypt(std::string_view encrypted) -> std::string {
     }
 
     return plaintext;
+}
+
+// Lowercase hex HMAC-SHA256 using libsodium (accepts arbitrary key lengths).
+[[nodiscard]] inline auto hmac_sha256_hex(std::string_view key, std::string_view data) -> std::string {
+    init();
+    crypto_auth_hmacsha256_state st{};
+    crypto_auth_hmacsha256_init(&st, c_api::uchars(key), key.size());
+    crypto_auth_hmacsha256_update(&st, c_api::uchars(data), data.size());
+    std::array<unsigned char, crypto_auth_hmacsha256_BYTES> mac{};
+    crypto_auth_hmacsha256_final(&st, mac.data());
+    sodium_memzero(&st, sizeof(st));
+    std::array<char, crypto_auth_hmacsha256_BYTES * 2 + 1> hex{};
+    sodium_bin2hex(hex.data(), hex.size(), mac.data(), mac.size());
+    sodium_memzero(mac.data(), mac.size());
+    return std::string(hex.data(), crypto_auth_hmacsha256_BYTES * 2);
+}
+
+// Lowercase hex SHA-256 using libsodium.
+[[nodiscard]] inline auto sha256_hex(std::string_view data) -> std::string {
+    init();
+    std::array<unsigned char, crypto_hash_sha256_BYTES> digest{};
+    crypto_hash_sha256(digest.data(), c_api::uchars(data), data.size());
+    std::array<char, crypto_hash_sha256_BYTES * 2 + 1> hex{};
+    sodium_bin2hex(hex.data(), hex.size(), digest.data(), digest.size());
+    return std::string(hex.data(), crypto_hash_sha256_BYTES * 2);
+}
+
+// Cryptographically random lowercase hex string (`num_bytes` random bytes -> `2 * num_bytes` hex chars).
+[[nodiscard]] inline auto random_hex(size_t num_bytes) -> std::string {
+    if (num_bytes == 0) {
+        return {};
+    }
+    init();
+    std::vector<unsigned char> raw(num_bytes);
+    randombytes_buf(raw.data(), raw.size());
+    std::string hex(num_bytes * 2 + 1, '\0');
+    sodium_bin2hex(hex.data(), hex.size(), raw.data(), raw.size());
+    sodium_memzero(raw.data(), raw.size());
+    hex.resize(num_bytes * 2);
+    return hex;
+}
+
+// Standard Base64 encoding (with or without '=' padding) via libsodium.
+[[nodiscard]] inline auto base64_encode(std::string_view data, bool pad = true) -> std::string {
+    init();
+    const int variant = pad ? sodium_base64_VARIANT_ORIGINAL : sodium_base64_VARIANT_ORIGINAL_NO_PADDING;
+    const size_t max_len = sodium_base64_encoded_len(data.size(), variant);
+    std::string out(max_len, '\0');
+    sodium_bin2base64(out.data(), out.size(), c_api::uchars(data), data.size(), variant);
+    out.resize(std::strlen(out.c_str()));
+    return out;
+}
+
+// Standard Base64 decoding via libsodium; returns nullopt on invalid input.
+[[nodiscard]] inline auto base64_decode(std::string_view b64, bool pad = true) -> std::optional<std::string> {
+    init();
+    const int variant = pad ? sodium_base64_VARIANT_ORIGINAL : sodium_base64_VARIANT_ORIGINAL_NO_PADDING;
+    std::string out(b64.size(), '\0');
+    size_t bin_len = 0;
+    if (sodium_base642bin(c_api::uchars(out), out.size(), b64.data(), b64.size(), " \t\r\n", &bin_len, nullptr,
+                          variant) != 0) {
+        return std::nullopt;
+    }
+    out.resize(bin_len);
+    return out;
 }
 
 } // namespace web::crypto

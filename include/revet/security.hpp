@@ -9,6 +9,9 @@
 #include "web.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
+#include <cctype>
+#include <cstdint>
 #include <array>
 #include <format>
 #include <sodium.h>
@@ -100,6 +103,120 @@ inline auto middleware(Options opts = {}) -> Middleware {
         slot.clear();
         return resp;
     };
+}
+
+namespace detail {
+
+[[nodiscard]] inline auto is_private_ipv4(uint32_t host_order) noexcept -> bool {
+    const auto a = static_cast<uint8_t>((host_order >> 24U) & 0xFFU);
+    const auto b = static_cast<uint8_t>((host_order >> 16U) & 0xFFU);
+    if (a == 0 || a == 10 || a == 127 || a >= 224) {
+        return true;
+    }
+    if (a == 100 && b >= 64 && b <= 127) {
+        return true;
+    }
+    if (a == 169 && b == 254) {
+        return true;
+    }
+    if (a == 172 && b >= 16 && b <= 31) {
+        return true;
+    }
+    return a == 192 && b == 168;
+}
+
+[[nodiscard]] inline auto is_private_ipv6(const in6_addr& addr) noexcept -> bool {
+    const auto* b = addr.s6_addr;
+    bool all_zero = true;
+    for (int i = 0; i < 15; ++i) {
+        if (b[i] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero && (b[15] == 0 || b[15] == 1)) {
+        return true;
+    }
+    if ((b[0] & 0xFEU) == 0xFCU || b[0] == 0xFFU) {
+        return true;
+    }
+    if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) {
+        return true;
+    }
+    bool mapped = true;
+    for (int i = 0; i < 10; ++i) {
+        if (b[i] != 0) {
+            mapped = false;
+            break;
+        }
+    }
+    if (mapped && b[10] == 0xFFU && b[11] == 0xFFU) {
+        const uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24U) | (static_cast<uint32_t>(b[13]) << 16U) |
+                            (static_cast<uint32_t>(b[14]) << 8U) | static_cast<uint32_t>(b[15]);
+        return is_private_ipv4(v4);
+    }
+    return false;
+}
+
+} // namespace detail
+
+// SSRF guard for user-supplied outbound HTTP/webhook URLs.
+[[nodiscard]] inline auto is_safe_outbound_url(std::string_view url, bool allow_private = false) -> bool {
+    if (url.size() < 10 || url.size() > 2048) {
+        return false;
+    }
+    for (const unsigned char c : url) {
+        if (c <= 0x20U || c == 0x7FU) {
+            return false;
+        }
+    }
+    std::string_view rest;
+    if (url.starts_with("https://")) {
+        rest = url.substr(8);
+    } else if (url.starts_with("http://")) {
+        rest = url.substr(7);
+    } else {
+        return false;
+    }
+    const auto end_auth = rest.find_first_of("/?#");
+    const std::string_view authority = end_auth == std::string_view::npos ? rest : rest.substr(0, end_auth);
+    if (authority.empty() || authority.contains('@')) {
+        return false;
+    }
+    std::string_view host;
+    if (authority.front() == '[') {
+        const auto close = authority.find(']');
+        if (close == std::string_view::npos || close <= 1) {
+            return false;
+        }
+        host = authority.substr(1, close - 1);
+    } else {
+        const auto colon = authority.rfind(':');
+        host = colon == std::string_view::npos ? authority : authority.substr(0, colon);
+    }
+    if (host.empty()) {
+        return false;
+    }
+    if (allow_private) {
+        return true;
+    }
+    std::string lower(host);
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") ||
+        lower.ends_with(".internal")) {
+        return false;
+    }
+    in_addr v4{};
+    if (::inet_pton(AF_INET, lower.c_str(), &v4) == 1) {
+        return !detail::is_private_ipv4(ntohl(v4.s_addr));
+    }
+    in6_addr v6{};
+    if (::inet_pton(AF_INET6, lower.c_str(), &v6) == 1) {
+        return !detail::is_private_ipv6(v6);
+    }
+    return true;
 }
 
 } // namespace web::security

@@ -42,6 +42,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -305,11 +306,12 @@ namespace web {
 
 struct ParamMap {
     std::flat_map<std::string, std::string, std::less<>> data;
+    [[nodiscard]] auto get_view(std::string_view key, std::string_view fallback = "") const -> std::string_view {
+        const auto it = data.find(key);
+        return it != data.end() ? std::string_view(it->second) : fallback;
+    }
     [[nodiscard]] auto get(std::string_view key, std::string_view fallback = "") const -> std::string {
-        if (data.contains(key)) {
-            return data.at(key);
-        }
-        return std::string(fallback);
+        return std::string(get_view(key, fallback));
     }
     // Typed read: the fallback's type picks the result, e.g. req.query.get("page", 1) -> int.
     // Missing, empty, or unparseable values (including trailing junk like "12abc") give the fallback;
@@ -361,10 +363,10 @@ struct ParamMap {
         return data.contains(key);
     }
     [[nodiscard]] auto is(std::string_view key, std::string_view val) const -> bool {
-        return get(key) == val;
+        return get_view(key) == val;
     }
     [[nodiscard]] auto is(std::string_view key) const -> bool {
-        return !get(key).empty();
+        return !get_view(key).empty();
     }
     // NOTE: inserts a default-constructed string if key is absent
     auto operator[](std::string_view key) -> std::string& {
@@ -1443,10 +1445,42 @@ inline void send_response(int fd, const Response& resp, bool head_only = false) 
             }
         }
     }
-    head += "\r\n";
-    send_all(fd, head);
-    if (!head_only) {
-        send_all(fd, resp.body);
+    head.append("\r\n");
+    if (head_only || resp.body.empty()) {
+        send_all(fd, head);
+        return;
+    }
+    // Single-syscall scatter-gather write for headers + body (avoids Nagle/delayed-ACK stalls).
+    std::string_view h(head);
+    std::string_view b(resp.body);
+    while (!h.empty() || !b.empty()) {
+        std::array<iovec, 2> iov{};
+        int iovcnt = 0;
+        if (!h.empty()) {
+            iov.at(static_cast<size_t>(iovcnt++)) = c_api::iov_of(h);
+        }
+        if (!b.empty()) {
+            iov.at(static_cast<size_t>(iovcnt++)) = c_api::iov_of(b);
+        }
+        const ssize_t sent = ::writev(fd, iov.data(), iovcnt);
+        if (sent < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        if (sent == 0) {
+            return;
+        }
+        auto n = static_cast<size_t>(sent);
+        if (!h.empty()) {
+            const size_t take = std::min(n, h.size());
+            h.remove_prefix(take);
+            n -= take;
+        }
+        if (n > 0 && !b.empty()) {
+            b.remove_prefix(std::min(n, b.size()));
+        }
     }
 }
 

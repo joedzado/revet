@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <concepts>
 #include <format>
@@ -36,9 +37,17 @@ struct Node {
     // A child starting with a space is read as an attribute by detail::split, so text
     // must never start with one, or " onclick=x" in user data would become a live attribute.
     static constexpr auto escape_text(std::string_view s) -> std::string {
-        std::string out = sanitize::html_escape(s);
-        if (out.starts_with(' ')) {
-            out.replace(0, 1, "&#32;");
+        const bool lead_sp = s.starts_with(' ');
+        if (!lead_sp && s.find_first_of("&<>\"'") == std::string_view::npos) {
+            return std::string(s);
+        }
+        std::string out;
+        out.reserve(s.size() + (lead_sp ? 5 : 16));
+        if (lead_sp) {
+            out.append("&#32;");
+            sanitize::append_html_escaped(out, s.substr(1));
+        } else {
+            sanitize::append_html_escaped(out, s);
         }
         return out;
     }
@@ -66,7 +75,13 @@ struct Node {
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
                 (!std::is_same_v<T, unsigned char>)
-    Node(T v) : str(std::format("{}", v)) {}
+    Node(T v) {
+        std::array<char, 32> buf{};
+        const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+        if (ec == std::errc{}) {
+            str.assign(buf.data(), static_cast<size_t>(ptr - buf.data()));
+        }
+    }
 
     template<std::floating_point T>
     Node(T v) : str(std::format("{}", v)) {}
@@ -79,8 +94,13 @@ struct Node {
     }
 };
 
+constexpr auto operator+=(Node& lhs, const Node& rhs) -> Node& {
+    lhs.str.append(rhs.str);
+    return lhs;
+}
+
 constexpr auto operator+(Node lhs, const Node& rhs) -> Node {
-    lhs.str += rhs.str;
+    lhs.str.append(rhs.str);
     return lhs;
 }
 
@@ -105,11 +125,14 @@ inline auto num(double v, int decimals = 3) -> std::string {
 }
 
 // An attribute value: text, or a number (integers as-is, floats via num()).
+// Borrows string_view when constructed from literals or strings (zero heap allocation).
 struct attr_value {
-    std::string s;
+    std::string owned;
+    std::string_view s;
     constexpr attr_value(std::string_view v) : s(v) {}
-    constexpr attr_value(const char* v) : s(v == nullptr ? std::string{} : std::string(v)) {}
-    constexpr attr_value(std::string v) : s(std::move(v)) {}
+    constexpr attr_value(const char* v) : s(v == nullptr ? std::string_view{} : std::string_view(v)) {}
+    constexpr attr_value(const std::string& v) : s(v) {}
+    constexpr attr_value(std::string&& v) : owned(std::move(v)), s(owned) {}
     // Anything else that converts to text, such as an i18n::Str.
     template<typename T>
         requires std::convertible_to<const T&, std::string_view> && (!std::convertible_to<const T&, const char*>) &&
@@ -117,9 +140,16 @@ struct attr_value {
     constexpr attr_value(const T& v) : s(std::string_view(v)) {}
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>)
-    attr_value(T v) : s(std::format("{}", v)) {}
+    attr_value(T v) {
+        std::array<char, 32> buf{};
+        const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v);
+        if (ec == std::errc{}) {
+            owned.assign(buf.data(), static_cast<size_t>(ptr - buf.data()));
+        }
+        s = owned;
+    }
     template<std::floating_point T>
-    attr_value(T v) : s(num(static_cast<double>(v))) {}
+    attr_value(T v) : owned(num(static_cast<double>(v))), s(owned) {}
     // NOLINTEND(*-explicit-constructor)
 };
 
@@ -183,7 +213,14 @@ struct attr_t {
         if (!detail::is_valid_attr_name(name)) {
             return {};
         }
-        return Node{raw_tag{}, std::format(" {}=\"{}\"", name, sanitize::html_escape(value.s))};
+        std::string out;
+        out.reserve(name.size() + value.s.size() + 4);
+        out.push_back(' ');
+        out.append(name);
+        out.append("=\"");
+        sanitize::append_html_escaped(out, value.s);
+        out.push_back('"');
+        return Node{raw_tag{}, std::move(out)};
     }
 
     // Common Attributes
@@ -502,41 +539,252 @@ struct typed_id<bool> {
 // ── tag generation ────────────────────────────────────────────────────────────
 namespace detail {
 constexpr auto split(std::initializer_list<Node> children) -> std::pair<std::string, std::string> {
-    std::string attrs;
-    std::string classes;
-    std::string content;
-    std::string id;
+    size_t attrs_len = 0;
+    size_t classes_len = 0;
+    size_t class_count = 0;
+    size_t content_len = 0;
+    std::string_view id_sv;
     for (const auto& c : children) {
-        if (c.str.size() > 1 && c.str.at(0) == ' ' && c.str.at(1) == '.') {
-            classes += (classes.empty() ? "" : " ") + c.str.substr(2);
-        } else if (c.str.size() > 1 && c.str.at(0) == ' ' && c.str.at(1) == '#') {
-            id = c.str.substr(2);
-        } else if (c.str.starts_with(' ')) {
-            attrs += c.str;
+        const std::string_view sv(c.str);
+        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+            classes_len += sv.size() - 2;
+            ++class_count;
+        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
+            id_sv = sv.substr(2);
+        } else if (sv.starts_with(' ')) {
+            attrs_len += sv.size();
         } else {
-            content += c.str;
+            content_len += sv.size();
         }
     }
-    if (!classes.empty()) {
-        attrs = " class=\"" + classes + "\"" + attrs;
+    std::string attrs;
+    attrs.reserve((id_sv.empty() ? 0 : 6 + id_sv.size()) +
+                  (class_count == 0 ? 0 : 9 + classes_len + (class_count - 1)) + attrs_len);
+    std::string content;
+    content.reserve(content_len);
+    if (!id_sv.empty()) {
+        attrs.append(" id=\"");
+        attrs.append(id_sv);
+        attrs.push_back('"');
     }
-    if (!id.empty()) {
-        attrs = " id=\"" + id + "\"" + attrs;
+    if (class_count > 0) {
+        attrs.append(" class=\"");
+        bool first = true;
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                if (!first) {
+                    attrs.push_back(' ');
+                }
+                attrs.append(sv.substr(2));
+                first = false;
+            }
+        }
+        attrs.push_back('"');
     }
-    return {attrs, content};
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.starts_with(' ')) {
+            if (!(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+                attrs.append(sv);
+            }
+        } else {
+            content.append(sv);
+        }
+    }
+    return {std::move(attrs), std::move(content)};
 }
 
 constexpr auto tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
-    auto [attrs, content] = split(children);
-    if (name == "script" || name == "style") {
-        content = escape_closing_tag(content, name);
+    size_t attrs_len = 0;
+    size_t classes_len = 0;
+    size_t class_count = 0;
+    size_t content_len = 0;
+    std::string_view id_sv;
+
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+            classes_len += sv.size() - 2;
+            ++class_count;
+        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
+            id_sv = sv.substr(2);
+        } else if (sv.starts_with(' ')) {
+            attrs_len += sv.size();
+        } else {
+            content_len += sv.size();
+        }
     }
-    return std::format("<{}{}>{}</{}>", name, attrs, content, name);
+
+    const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
+    const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
+    const bool is_raw_text = (name == "script" || name == "style");
+
+    std::string out;
+    out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 1 + content_len + 3 + name.size());
+    out.push_back('<');
+    out.append(name);
+    if (!id_sv.empty()) {
+        out.append(" id=\"");
+        out.append(id_sv);
+        out.push_back('"');
+    }
+    if (class_count > 0) {
+        out.append(" class=\"");
+        bool first = true;
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                if (!first) {
+                    out.push_back(' ');
+                }
+                out.append(sv.substr(2));
+                first = false;
+            }
+        }
+        out.push_back('"');
+    }
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+            out.append(sv);
+        }
+    }
+    out.push_back('>');
+
+    if (is_raw_text) {
+        std::string raw_content;
+        raw_content.reserve(content_len);
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (!sv.starts_with(' ')) {
+                raw_content.append(sv);
+            }
+        }
+        out.append(escape_closing_tag(raw_content, name));
+    } else {
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (!sv.starts_with(' ')) {
+                out.append(sv);
+            }
+        }
+    }
+
+    out.append("</");
+    out.append(name);
+    out.push_back('>');
+    return out;
 }
 
 constexpr auto void_tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
-    auto [attrs, _] = split(children);
-    return std::format("<{}{}>", name, attrs);
+    size_t attrs_len = 0;
+    size_t classes_len = 0;
+    size_t class_count = 0;
+    std::string_view id_sv;
+
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+            classes_len += sv.size() - 2;
+            ++class_count;
+        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
+            id_sv = sv.substr(2);
+        } else if (sv.starts_with(' ')) {
+            attrs_len += sv.size();
+        }
+    }
+
+    const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
+    const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
+
+    std::string out;
+    out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 1);
+    out.push_back('<');
+    out.append(name);
+    if (!id_sv.empty()) {
+        out.append(" id=\"");
+        out.append(id_sv);
+        out.push_back('"');
+    }
+    if (class_count > 0) {
+        out.append(" class=\"");
+        bool first = true;
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                if (!first) {
+                    out.push_back(' ');
+                }
+                out.append(sv.substr(2));
+                first = false;
+            }
+        }
+        out.push_back('"');
+    }
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+            out.append(sv);
+        }
+    }
+    out.push_back('>');
+    return out;
+}
+
+constexpr auto self_closing_tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
+    size_t attrs_len = 0;
+    size_t classes_len = 0;
+    size_t class_count = 0;
+    std::string_view id_sv;
+
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+            classes_len += sv.size() - 2;
+            ++class_count;
+        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
+            id_sv = sv.substr(2);
+        } else if (sv.starts_with(' ')) {
+            attrs_len += sv.size();
+        }
+    }
+
+    const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
+    const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
+
+    std::string out;
+    out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 2);
+    out.push_back('<');
+    out.append(name);
+    if (!id_sv.empty()) {
+        out.append(" id=\"");
+        out.append(id_sv);
+        out.push_back('"');
+    }
+    if (class_count > 0) {
+        out.append(" class=\"");
+        bool first = true;
+        for (const auto& c : children) {
+            const std::string_view sv(c.str);
+            if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                if (!first) {
+                    out.push_back(' ');
+                }
+                out.append(sv.substr(2));
+                first = false;
+            }
+        }
+        out.push_back('"');
+    }
+    for (const auto& c : children) {
+        const std::string_view sv(c.str);
+        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+            out.append(sv);
+        }
+    }
+    out.append("/>");
+    return out;
 }
 } // namespace detail
 
@@ -698,12 +946,37 @@ private:
     std::string css_;
 };
 
+// ── join (exact-size concatenation of a range of Nodes, zero extra copies) ───
+template<std::ranges::forward_range Range>
+    requires std::same_as<std::remove_cvref_t<std::ranges::range_value_t<Range>>, Node>
+[[nodiscard]] auto join(const Range& items) -> Node {
+    size_t total = 0;
+    for (const auto& n : items) {
+        total += n.str.size();
+    }
+    std::string out;
+    out.reserve(total);
+    for (const auto& n : items) {
+        out.append(n.str);
+    }
+    return raw(std::move(out));
+}
+
 // ── list ──────────────────────────────────────────────────────────────────────
 template<std::ranges::range Range, typename Fn>
 auto list(Range&& range, Fn fn) -> Node {
     std::string result;
+    if constexpr (std::ranges::sized_range<Range>) {
+        result.reserve(std::ranges::size(range) * 64);
+    }
     for (auto&& item : std::forward<Range>(range)) {
-        result += static_cast<std::string>(std::invoke(fn, item)); // called once per item, so never forwarded
+        decltype(auto) rendered = std::invoke(fn, item); // called once per item, so never forwarded
+        if constexpr (std::same_as<std::remove_cvref_t<decltype(rendered)>, Node>) {
+            result.append(rendered.str);
+        } else {
+            const Node n(std::forward<decltype(rendered)>(rendered));
+            result.append(n.str);
+        }
     }
     return raw(std::move(result));
 }

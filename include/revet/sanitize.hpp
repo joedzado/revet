@@ -9,32 +9,49 @@
 
 namespace sanitize {
 
-// Escapes HTML special characters to prevent XSS.
-constexpr auto html_escape(std::string_view s) -> std::string {
-    std::string out;
-    out.reserve(s.size());
-    for (const char c : s) {
-        switch (c) {
+// Appends HTML-escaped text directly into `out`, copying clean runs in bulk.
+constexpr void append_html_escaped(std::string& out, std::string_view s) {
+    size_t pos = 0;
+    while (pos < s.size()) {
+        const size_t hit = s.find_first_of("&<>\"'", pos);
+        if (hit == std::string_view::npos) {
+            out.append(s.substr(pos));
+            return;
+        }
+        if (hit > pos) {
+            out.append(s.substr(pos, hit - pos));
+        }
+        switch (s[hit]) {
             case '&':
-                out += "&amp;";
+                out.append("&amp;");
                 break;
             case '<':
-                out += "&lt;";
+                out.append("&lt;");
                 break;
             case '>':
-                out += "&gt;";
+                out.append("&gt;");
                 break;
             case '"':
-                out += "&quot;";
+                out.append("&quot;");
                 break;
             case '\'':
-                out += "&#39;";
+                out.append("&#39;");
                 break;
             default:
-                out += c;
                 break;
         }
+        pos = hit + 1;
     }
+}
+
+// Escapes HTML special characters to prevent XSS.
+constexpr auto html_escape(std::string_view s) -> std::string {
+    if (s.find_first_of("&<>\"'") == std::string_view::npos) {
+        return std::string(s);
+    }
+    std::string out;
+    out.reserve(s.size() + 16);
+    append_html_escaped(out, s);
     return out;
 }
 

@@ -9,7 +9,9 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 namespace web::c_api {
 
@@ -54,6 +56,54 @@ inline auto sockaddr_of(SockAddr& addr) -> sockaddr* {
     return reinterpret_cast<sockaddr*>(&addr);
 }
 
+// POSIX writev() takes non-const iov_base even though it never mutates the buffer.
+inline auto iov_of(std::string_view s) -> iovec {
+    return {.iov_base = const_cast<char*>(s.data()), .iov_len = s.size()};
+}
+
 // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-type-const-cast)
+
+// Safe non-null pointer for C APIs (e.g. sqlite3_bind_text) where nullptr means SQL NULL.
+inline auto non_null_cstr(std::string_view s) -> const char* {
+    return s.empty() ? "" : s.data();
+}
+
+// Move-only RAII wrapper for POSIX file descriptors (sockets, pipes, files).
+class UniqueFd {
+public:
+    explicit UniqueFd(int fd = -1) noexcept : fd_(fd) {}
+    ~UniqueFd() {
+        reset();
+    }
+    UniqueFd(const UniqueFd&) = delete;
+    auto operator=(const UniqueFd&) -> UniqueFd& = delete;
+    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
+    auto operator=(UniqueFd&& other) noexcept -> UniqueFd& {
+        if (this != &other) {
+            reset(other.release());
+        }
+        return *this;
+    }
+
+    [[nodiscard]] auto get() const noexcept -> int { return fd_; }
+    [[nodiscard]] auto valid() const noexcept -> bool { return fd_ >= 0; }
+    explicit operator bool() const noexcept { return valid(); }
+
+    [[nodiscard]] auto release() noexcept -> int {
+        const int prev = fd_;
+        fd_ = -1;
+        return prev;
+    }
+
+    void reset(int fd = -1) noexcept {
+        if (fd_ >= 0) {
+            ::close(fd_);
+        }
+        fd_ = fd;
+    }
+
+private:
+    int fd_ = -1;
+};
 
 } // namespace web::c_api
