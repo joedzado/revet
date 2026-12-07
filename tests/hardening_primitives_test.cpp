@@ -4,6 +4,7 @@
 #include <revet/crypto.hpp>
 #include <revet/ctre.hpp>
 #include <revet/env.hpp>
+#include <revet/form.hpp>
 #include <revet/html.hpp>
 #include <revet/proc.hpp>
 #include <revet/security.hpp>
@@ -127,4 +128,9 @@ TEST_CASE("proc::run captures stdout, enforces timeout and max_output_bytes") {
     const auto timed = web::proc::run({"/bin/sleep", "2"}, {.timeout = std::chrono::milliseconds(50)});
     REQUIRE(!timed.ok());
     REQUIRE(timed.timed_out);
+}
+
+TEST_CASE("revet::Email CTRE regex compiles and validates addresses") {
+    REQUIRE(static_cast<bool>(ctre::match<revet::Email::regex_pattern>("alice+tag@sub-domain.example.com")));
+    REQUIRE(!static_cast<bool>(ctre::match<revet::Email::regex_pattern>("not-an-email")));
 }
