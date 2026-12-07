@@ -21,7 +21,7 @@ struct Email {
     static constexpr const char* autocomplete = "email";
     static constexpr const char* label = "Email";
     static constexpr ctll::fixed_string regex_pattern =
-        "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\\.[a-zA-Z0-9-]+)*\\.[a-zA-Z]{2,}";
+        "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~\\-]+@[a-zA-Z0-9\\-]+(?:\\.[a-zA-Z0-9\\-]+)*\\.[a-zA-Z]{2,}";
     static constexpr bool has_regex = true;
     static constexpr bool is_textarea = false;
 };
