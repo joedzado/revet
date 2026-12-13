@@ -3,6 +3,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <simdjson.h>
+#include <string_view>
 #include <unistd.h>
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
@@ -122,3 +124,11 @@ auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int time
 }
 
 } // namespace web::detail
+
+namespace web::ws::detail {
+
+auto utf8_valid(std::string_view s) noexcept -> bool {
+    return simdjson::validate_utf8(s);
+}
+
+} // namespace web::ws::detail
