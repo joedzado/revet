@@ -1,4 +1,6 @@
 #pragma once
+#include "sanitize.hpp"
+
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -16,9 +18,12 @@
 namespace web::crypto {
 
 inline void init() {
-    if (sodium_init() == -1) {
-        throw std::runtime_error("Failed to initialize libsodium");
-    }
+    static std::once_flag once;
+    std::call_once(once, [] -> void {
+        if (sodium_init() == -1) {
+            throw std::runtime_error("Failed to initialize libsodium");
+        }
+    });
 }
 
 // Constant-time equality. Use for any comparison of secrets, tokens, MACs, or
@@ -49,15 +54,29 @@ inline void get_key(Key& key) {
     init();
     const char* key_env = std::getenv("REVET_COOKIE_KEY");
     if (key_env != nullptr) {
-        if (std::strlen(key_env) != 64) {
+        const std::string_view hex_sv(key_env);
+        if (hex_sv.size() != 64) {
             throw std::runtime_error("REVET_COOKIE_KEY must be 64 hex characters");
+        }
+        struct EnvKeyCache {
+            std::array<char, 64> hex{};
+            Key parsed{};
+            bool valid = false;
+        };
+        thread_local EnvKeyCache cache;
+        if (cache.valid && std::memcmp(cache.hex.data(), hex_sv.data(), 64) == 0) {
+            key = cache.parsed;
+            return;
         }
         size_t bin_len = 0;
         // Without this check, non-hex text silently gives a mostly empty key.
-        if (sodium_hex2bin(key.data(), key.size(), key_env, 64, nullptr, &bin_len, nullptr) != 0 ||
+        if (sodium_hex2bin(key.data(), key.size(), hex_sv.data(), 64, nullptr, &bin_len, nullptr) != 0 ||
             bin_len != crypto_secretbox_KEYBYTES) {
             throw std::runtime_error("REVET_COOKIE_KEY must be 64 hex characters");
         }
+        std::memcpy(cache.hex.data(), hex_sv.data(), 64);
+        cache.parsed = key;
+        cache.valid = true;
     } else if (key_required()) {
         throw std::runtime_error(
             "REVET_COOKIE_KEY is not set, and REVET_REQUIRE_COOKIE_KEY=1 forbids the hostname fallback");
@@ -101,79 +120,82 @@ struct KeyWiper {
 
 // Encrypt plaintext with XSalsa20-Poly1305
 // Returns: base64(nonce || ciphertext)
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 inline auto encrypt(std::string_view plaintext) -> std::string {
-    static thread_local bool initialized = false;
-    if (!initialized) {
-        init();
-        initialized = true;
-    }
-
     Key key{};
     const detail::KeyWiper wipe{key};
     get_key(key);
 
-    // Generate random nonce
-    std::array<unsigned char, crypto_secretbox_NONCEBYTES> nonce{};
-    randombytes_buf(nonce.data(), nonce.size());
-
-    // Encrypt
-    std::string ciphertext(plaintext.size() + crypto_secretbox_MACBYTES, '\0');
-    crypto_secretbox_easy(c_api::uchars(ciphertext), c_api::uchars(plaintext), plaintext.size(), nonce.data(),
-                          key.data());
-
-    // Combine nonce + ciphertext + base64 encode
-    std::string combined(nonce.begin(), nonce.end());
-    combined.append(ciphertext);
-
-    std::vector<char> b64(sodium_base64_ENCODED_LEN(combined.size(), sodium_base64_VARIANT_ORIGINAL));
-    sodium_bin2base64(b64.data(), b64.size(), c_api::uchars(combined), combined.size(), sodium_base64_VARIANT_ORIGINAL);
-
-    return {b64.data()};
+    // Single combined buffer: [nonce (24B) | ciphertext + MAC]
+    const std::size_t combined_len = crypto_secretbox_NONCEBYTES + plaintext.size() + crypto_secretbox_MACBYTES;
+    if (combined_len <= 2048) {
+        std::array<unsigned char, 2048> stack_buf{};
+        randombytes_buf(stack_buf.data(), crypto_secretbox_NONCEBYTES);
+        crypto_secretbox_easy(stack_buf.data() + crypto_secretbox_NONCEBYTES, c_api::uchars(plaintext),
+                              plaintext.size(), stack_buf.data(), key.data());
+        return sanitize::base64_encode(std::string_view(reinterpret_cast<const char*>(stack_buf.data()), combined_len));
+    }
+    std::string combined;
+    combined.resize_and_overwrite(combined_len, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+        auto* raw = reinterpret_cast<unsigned char*>(buf);
+        randombytes_buf(raw, crypto_secretbox_NONCEBYTES);
+        crypto_secretbox_easy(raw + crypto_secretbox_NONCEBYTES, c_api::uchars(plaintext), plaintext.size(), raw,
+                              key.data());
+        return combined_len;
+    });
+    return sanitize::base64_encode(combined);
 }
 
 // Decrypt base64(nonce || ciphertext) -> plaintext
 inline auto decrypt(std::string_view encrypted) -> std::string {
-    static thread_local bool initialized = false;
-    if (!initialized) {
-        init();
-        initialized = true;
-    }
-
     Key key{};
     const detail::KeyWiper wipe{key};
     get_key(key);
 
-    // Base64 decode
-    std::string combined(encrypted.size(), '\0');
-    size_t combined_len = 0;
-    int ret = sodium_base642bin(c_api::uchars(combined), combined.size(), encrypted.data(), encrypted.size(), nullptr,
-                                &combined_len, nullptr, sodium_base64_VARIANT_ORIGINAL);
-    if (ret != 0 || combined_len < crypto_secretbox_NONCEBYTES) {
-        return ""; // Decryption failed
+    if (encrypted.empty() || (encrypted.size() & 3U) != 0) {
+        return "";
     }
-
-    // Extract nonce and ciphertext
-    std::array<unsigned char, crypto_secretbox_NONCEBYTES> nonce{};
-    std::memcpy(nonce.data(), combined.data(), nonce.size());
-
-    const unsigned char* ciphertext = c_api::uchars(std::string_view(combined).substr(nonce.size()));
-    const size_t ciphertext_len = combined_len - nonce.size();
-
-    if (ciphertext_len < crypto_secretbox_MACBYTES) {
-        return ""; // Too short
-    }
-
-    // Decrypt
-    std::string plaintext(ciphertext_len - crypto_secretbox_MACBYTES, '\0');
-    ret = crypto_secretbox_open_easy(c_api::uchars(plaintext), ciphertext, ciphertext_len, nonce.data(), key.data());
-
-    if (ret != 0) {
-        log::debug("crypto::decrypt: authentication failed (bad key or corrupted ciphertext)");
+    const size_t pad = (encrypted.back() == '=' ? 1U : 0U) +
+                       (encrypted.size() >= 2 && encrypted[encrypted.size() - 2] == '=' ? 1U : 0U);
+    const size_t expected_len = ((encrypted.size() / 4U) * 3U) - pad;
+    if (expected_len < crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) {
         return "";
     }
 
-    return plaintext;
+    const auto open_box = [&](const unsigned char* combined, size_t combined_len) -> std::string {
+        const size_t ciphertext_len = combined_len - crypto_secretbox_NONCEBYTES;
+        const size_t plaintext_len = ciphertext_len - crypto_secretbox_MACBYTES;
+        std::string plaintext;
+        int ret = -1;
+        plaintext.resize_and_overwrite(plaintext_len, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+            ret = crypto_secretbox_open_easy(reinterpret_cast<unsigned char*>(buf),
+                                             combined + crypto_secretbox_NONCEBYTES, ciphertext_len, combined,
+                                             key.data());
+            return ret == 0 ? plaintext_len : 0;
+        });
+        if (ret != 0) {
+            log::debug("crypto::decrypt: authentication failed (bad key or corrupted ciphertext)");
+            return "";
+        }
+        return plaintext;
+    };
+
+    if (((encrypted.size() / 4U) * 3U) <= 2048) {
+        std::array<uint8_t, 2048> stack_buf{};
+        const size_t got = sanitize::base64_decode_into(encrypted, stack_buf.data());
+        if (got != expected_len) {
+            return "";
+        }
+        return open_box(stack_buf.data(), got);
+    }
+
+    const std::string combined = sanitize::base64_decode(encrypted);
+    if (combined.size() != expected_len) {
+        return "";
+    }
+    return open_box(c_api::uchars(combined), combined.size());
 }
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 
 // Lowercase hex HMAC-SHA256 using libsodium (accepts arbitrary key lengths).
 [[nodiscard]] inline auto hmac_sha256_hex(std::string_view key, std::string_view data) -> std::string {

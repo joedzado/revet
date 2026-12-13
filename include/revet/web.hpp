@@ -5,6 +5,12 @@
 #include <algorithm>
 #include <any>
 #include <array>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#ifdef __ARM_FEATURE_CRC32
+#include <arm_acle.h>
+#endif
 #include <cerrno>
 #include <charconv>
 #include <cmath>
@@ -22,12 +28,14 @@
 #include <optional>
 #include <print>
 #include <ranges>
+#include <shared_mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <typeindex>
+#include <unordered_map>
 #include <vector>
 
 #include "background.hpp"
@@ -39,11 +47,20 @@
 // Network headers
 #include <arpa/inet.h>
 #include <csignal>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/event.h>
+#define REVET_HAS_KQUEUE 1
+#elif defined(__linux__)
+#include <sys/epoll.h>
+#define REVET_HAS_EPOLL 1
+#endif
 #include <sys/socket.h>
-#include <sys/uio.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace web {
@@ -306,9 +323,27 @@ namespace web {
 
 struct ParamMap {
     std::flat_map<std::string, std::string, std::less<>> data;
+    // Zero-copy sorted (key, value) views backed by Request::raw_buf_; checked when not overridden in `data`.
+    std::vector<std::pair<std::string_view, std::string_view>> views;
+
+    [[nodiscard]] auto find_view(std::string_view key) const noexcept -> std::optional<std::string_view> {
+        if (!data.empty()) {
+            if (const auto it = data.find(key); it != data.end()) {
+                return std::string_view(it->second);
+            }
+        }
+        if (!views.empty()) {
+            const auto it = std::ranges::lower_bound(
+                views, key, std::less<>{}, [](const auto& kv) noexcept -> std::string_view { return kv.first; });
+            if (it != views.end() && it->first == key) {
+                return it->second;
+            }
+        }
+        return std::nullopt;
+    }
+
     [[nodiscard]] auto get_view(std::string_view key, std::string_view fallback = "") const -> std::string_view {
-        const auto it = data.find(key);
-        return it != data.end() ? std::string_view(it->second) : fallback;
+        return find_view(key).value_or(fallback);
     }
     [[nodiscard]] auto get(std::string_view key, std::string_view fallback = "") const -> std::string {
         return std::string(get_view(key, fallback));
@@ -325,12 +360,12 @@ struct ParamMap {
     template<typename T>
         requires std::is_arithmetic_v<T>
     [[nodiscard]] auto as(std::string_view key) const -> std::optional<T> {
-        const auto it = data.find(key);
-        if (it == data.end()) {
+        const auto found = find_view(key);
+        if (!found) {
             return std::nullopt;
         }
         // NOLINTNEXTLINE(misc-const-correctness): the numeric branch strips a leading '+'
-        std::string_view v = ws::detail::trim(it->second, " \t");
+        std::string_view v = ws::detail::trim(*found, " \t");
         if (v.empty()) {
             return std::nullopt;
         }
@@ -360,7 +395,7 @@ struct ParamMap {
         }
     }
     [[nodiscard]] auto has(std::string_view key) const -> bool {
-        return data.contains(key);
+        return find_view(key).has_value();
     }
     [[nodiscard]] auto is(std::string_view key, std::string_view val) const -> bool {
         return get_view(key) == val;
@@ -482,6 +517,7 @@ struct Request {
     ParamMap headers;
     ParamMap cookies;
     ParamMap params;
+    std::shared_ptr<std::string> raw_buf_;   // backs zero-copy string_views in headers/cookies/query
     mutable std::vector<UploadedFile> files; // populated at parse time; updated by upload guards
     bool body_too_large = false;
     std::string raw_body; // populated for Content-Type: application/json bodies (POST, PUT, PATCH, DELETE)
@@ -689,9 +725,23 @@ inline auto resolve_path(std::string_view path) -> std::filesystem::path {
     }
     std::error_code ec;
     const auto& root = public_root();
-    const auto base = root.empty() ? std::filesystem::canonical(std::filesystem::current_path(ec), ec)
-                                   : std::filesystem::canonical(root, ec);
-    if (ec) {
+    std::filesystem::path base;
+    if (root.empty()) {
+        base = std::filesystem::canonical(std::filesystem::current_path(ec), ec);
+    } else {
+        static std::mutex root_mu;
+        static std::filesystem::path cached_in;
+        static std::filesystem::path cached_canon;
+        const std::scoped_lock lk(root_mu);
+        if (cached_in != root || cached_canon.empty()) {
+            cached_canon = std::filesystem::canonical(root, ec);
+            if (!ec) {
+                cached_in = root;
+            }
+        }
+        base = cached_canon;
+    }
+    if (ec || base.empty()) {
         return {};
     }
     auto target = std::filesystem::weakly_canonical(base / rel, ec);
@@ -734,7 +784,14 @@ inline auto read_file(const std::filesystem::path& full_path, std::string_view c
     if (!f) {
         return {.body = "Not Found", .status = status::not_found};
     }
-    std::string body((std::istreambuf_iterator<char>(f)), {});
+    std::string body;
+    if (!ec && fsize > 0) {
+        body.resize(static_cast<std::size_t>(fsize));
+        f.read(body.data(), static_cast<std::streamsize>(fsize));
+        body.resize(static_cast<std::size_t>(f.gcount()));
+    } else {
+        body.assign(std::istreambuf_iterator<char>(f), {});
+    }
     Response r{.body = std::move(body), .content_type = std::string(content_type)};
     if (!etag.empty()) {
         r.headers["ETag"] = std::move(etag);
@@ -751,33 +808,167 @@ inline auto is_compressible_mime(std::string_view ct) -> bool {
 }
 
 inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
-    const auto lower_eq = [](std::string_view a, std::string_view b) -> bool {
-        return std::ranges::equal(a, b, [](char x, char y) -> bool {
-            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
-        });
+    const auto lower_eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto xa = static_cast<unsigned char>(a[i]);
+            const auto xb = static_cast<unsigned char>(b[i]);
+            const auto la = (xa >= 'A' && xa <= 'Z') ? static_cast<unsigned char>(xa | 0x20U) : xa;
+            const auto lb = (xb >= 'A' && xb <= 'Z') ? static_cast<unsigned char>(xb | 0x20U) : xb;
+            if (la != lb) {
+                return false;
+            }
+        }
+        return true;
     };
-    return std::ranges::any_of(headers.data, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); });
+    return std::ranges::any_of(headers.data, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); }) ||
+           std::ranges::any_of(headers.views, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); });
 }
 
-inline void maybe_compress(const Request& req, Response& resp) {
+inline void maybe_compress(const Request& req, Response& resp, bool is_head = false) {
     constexpr std::size_t kMinCompressBytes = 1024;
-    if (resp.body.size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
+    if (is_head || resp.body.size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
         !is_compressible_mime(resp.content_type)) {
         return;
     }
-    const std::string ae = req.headers.get("accept-encoding");
+    const std::string_view ae = req.headers.get_view("accept-encoding");
     if (!ae.contains("gzip")) {
         return;
     }
     if (auto gz = gzip_compress(resp.body); gz && gz->size() < resp.body.size()) {
         resp.body = std::move(*gz);
         resp.headers["Content-Encoding"] = "gzip";
-        if (const std::string vary = resp.headers.get("Vary"); vary.empty() && !has_header_ci(resp.headers, "Vary")) {
+        if (const std::string_view vary = resp.headers.get_view("Vary");
+            vary.empty() && !has_header_ci(resp.headers, "Vary")) {
             resp.headers["Vary"] = "Accept-Encoding";
         } else if (!vary.empty() && !vary.contains("Accept-Encoding")) {
-            resp.headers["Vary"] = vary + ", Accept-Encoding";
+            resp.headers["Vary"] = std::string(vary) + ", Accept-Encoding";
         }
     }
+}
+
+struct CachedEmbeddedAsset {
+    std::size_t raw_size = 0;
+    std::string etag;
+    std::string gzipped;
+};
+
+inline auto fnv1a64(std::string_view s) noexcept -> std::uint64_t {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (const char c : s) {
+        h ^= static_cast<unsigned char>(c);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Fast 64-bit non-cryptographic hash for embedded asset ETags (ARMv8 HW CRC32 or 64-bit mix).
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
+inline auto etag_hash(std::string_view s) noexcept -> std::uint64_t {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+    std::size_t n = s.size();
+#ifdef __ARM_FEATURE_CRC32
+    std::uint32_t c0 = 0xFFFFFFFFU;
+    std::uint32_t c1 = 0x9E3779B9U;
+    std::uint32_t c2 = 0x85EBCA6BU;
+    std::uint32_t c3 = 0xC2B2AE35U;
+    while (n >= 32) {
+        std::uint64_t w0 = 0;
+        std::uint64_t w1 = 0;
+        std::uint64_t w2 = 0;
+        std::uint64_t w3 = 0;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        c0 = __crc32cd(c0, w0);
+        c1 = __crc32cd(c1, w1);
+        c2 = __crc32cd(c2, w2);
+        c3 = __crc32cd(c3, w3);
+        p += 32;
+        n -= 32;
+    }
+    while (n >= 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        c0 = __crc32cd(c0, w);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c0 = __crc32cb(c0, *p++);
+        --n;
+    }
+    const std::uint64_t lo = static_cast<std::uint64_t>(c0 ^ c2);
+    const std::uint64_t hi = static_cast<std::uint64_t>(c1 ^ c3);
+    std::uint64_t h = (hi << 32U) | lo;
+    h ^= h >> 33U;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33U;
+    return h;
+#else
+    std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<std::uint64_t>(n);
+    while (n >= 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, p, 8);
+        h ^= w;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 31U;
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        h ^= *p++;
+        h *= 0x94D049BB133111EBULL;
+        --n;
+    }
+    return h ^ (h >> 31U);
+#endif
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
+
+inline auto get_cached_embedded_asset(std::string_view raw) -> const CachedEmbeddedAsset& {
+    // Thread-local 8-slot direct-mapped cache avoids shared_mutex atomic contention on hot static assets.
+    struct TlsSlot {
+        const char* ptr = nullptr;
+        std::size_t len = 0;
+        const CachedEmbeddedAsset* asset = nullptr;
+    };
+    thread_local std::array<TlsSlot, 8> tls_cache{};
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    const std::size_t slot_idx = (reinterpret_cast<std::uintptr_t>(raw.data()) >> 4U) & 7U;
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+    auto& tls = tls_cache[slot_idx];
+    if (tls.ptr == raw.data() && tls.len == raw.size() && tls.asset != nullptr) {
+        return *tls.asset;
+    }
+
+    static std::shared_mutex mu;
+    static std::unordered_map<const char*, std::unique_ptr<CachedEmbeddedAsset>> cache;
+    {
+        const std::shared_lock rlk(mu);
+        if (const auto it = cache.find(raw.data()); it != cache.end() && it->second->raw_size == raw.size()) {
+            tls = {.ptr = raw.data(), .len = raw.size(), .asset = it->second.get()};
+            return *it->second;
+        }
+    }
+    auto entry = std::make_unique<CachedEmbeddedAsset>();
+    entry->raw_size = raw.size();
+    entry->etag = std::format("\"{:016x}\"", etag_hash(raw));
+    if (raw.size() >= 256) {
+        if (auto gz = gzip_compress(raw); gz && gz->size() < raw.size()) {
+            entry->gzipped = std::move(*gz);
+        }
+    }
+    const std::unique_lock wlk(mu);
+    auto& slot = cache[raw.data()];
+    if (!slot || slot->raw_size != raw.size()) {
+        slot = std::move(entry);
+    }
+    tls = {.ptr = raw.data(), .len = raw.size(), .asset = slot.get()};
+    return *slot;
 }
 // ── Upload helpers ────────────────────────────────────────────────────────
 
@@ -888,27 +1079,39 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
                 continue;
             }
 
-            std::string hname(hdr.substr(0, colon));
-            std::string hval(hdr.substr(colon + 1));
-            std::ranges::transform(hname, hname.begin(),
-                                   [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
-            if (const auto f = hval.find_first_not_of(" \t"); f != std::string::npos) {
-                hval = hval.substr(f);
+            const auto iequals_lower = [](std::string_view raw, std::string_view lower) noexcept -> bool {
+                if (raw.size() != lower.size()) {
+                    return false;
+                }
+                for (std::size_t i = 0; i < raw.size(); ++i) {
+                    const unsigned char c = static_cast<unsigned char>(raw[i]);
+                    const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c | 0x20U) : static_cast<char>(c);
+                    if (lc != lower[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            const std::string_view hname = hdr.substr(0, colon);
+            std::string_view hval = hdr.substr(colon + 1);
+            while (!hval.empty() && (hval.front() == ' ' || hval.front() == '\t')) {
+                hval.remove_prefix(1);
             }
 
-            if (hname == "content-disposition") {
+            if (iequals_lower(hname, "content-disposition")) {
                 const auto extract_cd_param = [](std::string_view header,
-                                                 std::string_view key) -> std::optional<std::string_view> {
-                    const std::string needle = std::string(key) + "=\"";
+                                                 std::string_view key) noexcept -> std::optional<std::string_view> {
                     size_t search = 0;
-                    while (true) {
-                        const size_t pos_k = header.find(needle, search);
+                    while (search < header.size()) {
+                        const size_t pos_k = header.find(key, search);
                         if (pos_k == std::string_view::npos) {
                             return std::nullopt;
                         }
-                        if (pos_k == 0 || header.at(pos_k - 1) == ';' || header.at(pos_k - 1) == ' ' ||
-                            header.at(pos_k - 1) == '\t') {
-                            const size_t val_start = pos_k + needle.size();
+                        const size_t after = pos_k + key.size();
+                        if (after + 2 <= header.size() && header[after] == '=' && header[after + 1] == '"' &&
+                            (pos_k == 0 || header[pos_k - 1] == ';' || header[pos_k - 1] == ' ' ||
+                             header[pos_k - 1] == '\t')) {
+                            const size_t val_start = after + 2;
                             const size_t val_end = header.find('"', val_start);
                             if (val_end != std::string_view::npos) {
                                 return header.substr(val_start, val_end - val_start);
@@ -917,15 +1120,16 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
                         }
                         search = pos_k + 1;
                     }
+                    return std::nullopt;
                 };
                 if (const auto n = extract_cd_param(hval, "name")) {
-                    field_name = std::string(*n);
+                    field_name.assign(n->data(), n->size());
                 }
                 if (const auto f = extract_cd_param(hval, "filename")) {
                     filename = sanitize_filename(*f);
                 }
-            } else if (hname == "content-type") {
-                content_type = hval;
+            } else if (iequals_lower(hname, "content-type")) {
+                content_type.assign(hval.data(), hval.size());
             }
         }
 
@@ -998,11 +1202,38 @@ inline auto serve_file(std::string_view path, std::string_view content_type) -> 
 }
 
 inline auto serve_file(const Request& req, std::string_view path) -> Response {
-    return detail::read_file(detail::resolve_path(path), detail::mime_for(path), req.headers.get("if-none-match"));
+    return detail::read_file(detail::resolve_path(path), detail::mime_for(path), req.headers.get_view("if-none-match"));
 }
 
 inline auto serve_file(const Request& req, std::string_view path, std::string_view content_type) -> Response {
-    return detail::read_file(detail::resolve_path(path), content_type, req.headers.get("if-none-match"));
+    return detail::read_file(detail::resolve_path(path), content_type, req.headers.get_view("if-none-match"));
+}
+
+// Serves an embedded compile-time asset (htmx.js, optimistic.js, app scripts, app CSS) with
+// one-time pre-computed gzip compression and ETag/304 revalidation.
+inline auto serve_static_asset(const Request& req, std::string_view raw_body, std::string_view content_type,
+                               std::string_view cache_control) -> Response {
+    const auto& cached = detail::get_cached_embedded_asset(raw_body);
+    const std::string_view inm = req.headers.get_view("if-none-match");
+    Response resp;
+    resp.content_type = std::string(content_type);
+    if (!inm.empty() && (inm == cached.etag || inm == "*")) {
+        resp.status = status::not_modified;
+        resp.headers.data.replace(std::vector<std::string>{"Cache-Control", "ETag", "Vary"},
+                                  std::vector<std::string>{std::string(cache_control), cached.etag, "Accept-Encoding"});
+        return resp;
+    }
+    if (!cached.gzipped.empty() && req.headers.get_view("accept-encoding").contains("gzip")) {
+        resp.body = cached.gzipped;
+        resp.headers.data.replace(
+            std::vector<std::string>{"Cache-Control", "Content-Encoding", "ETag", "Vary"},
+            std::vector<std::string>{std::string(cache_control), "gzip", cached.etag, "Accept-Encoding"});
+    } else {
+        resp.body.assign(raw_body.data(), raw_body.size());
+        resp.headers.data.replace(std::vector<std::string>{"Cache-Control", "ETag", "Vary"},
+                                  std::vector<std::string>{std::string(cache_control), cached.etag, "Accept-Encoding"});
+    }
+    return resp;
 }
 
 inline auto redirect(std::string_view loc, Status status = status::see_other) -> Response {
@@ -1064,48 +1295,226 @@ inline auto to_response(T&& val) -> Response {
     }
 }
 
+// Zero-allocation single-pass route matcher (only allocates ParamMap entries when all segments match).
 inline auto match_route(std::string_view pattern, std::string_view path, ParamMap& out) -> bool {
-    const auto split = [](std::string_view s) -> std::vector<std::string_view> {
-        return s | std::views::split('/') |
-               std::views::transform([](auto part) -> std::string_view { return std::string_view(part); }) |
-               std::ranges::to<std::vector<std::string_view>>();
+    const std::size_t first_colon = pattern.find(':');
+    if (first_colon == std::string_view::npos) {
+        if (pattern != path) {
+            return false;
+        }
+        out.data.clear();
+        return true;
+    }
+    // Fast literal prefix reject before touching the stack capture buffer or segment loop.
+    if (first_colon > 0 && (path.size() < first_colon || path.compare(0, first_colon, pattern, 0, first_colon) != 0)) {
+        return false;
+    }
+
+    auto next_seg = [](std::string_view s, std::size_t& pos, bool& done) noexcept -> std::string_view {
+        const std::size_t slash = s.find('/', pos);
+        if (slash == std::string_view::npos) {
+            const auto seg = s.substr(pos);
+            done = true;
+            return seg;
+        }
+        const auto seg = s.substr(pos, slash - pos);
+        pos = slash + 1;
+        return seg;
     };
-    auto pat = split(pattern);
-    auto seg = split(path);
-    if (pat.size() != seg.size()) {
+
+    // Single pass: verify literal segments and capture up to 16 params on stack with zero heap allocations.
+    std::array<std::pair<std::string_view, std::string_view>, 16> captured{};
+    std::size_t p_pos = first_colon;
+    std::size_t s_pos = first_colon;
+    bool p_done = false;
+    bool s_done = false;
+    std::size_t param_count = 0;
+    while (!p_done && !s_done) {
+        const auto p_seg = next_seg(pattern, p_pos, p_done);
+        const auto s_seg = next_seg(path, s_pos, s_done);
+        if (p_seg.starts_with(':')) {
+            if (param_count < captured.size()) {
+                captured[param_count] = {p_seg.substr(1), s_seg};
+            }
+            ++param_count;
+        } else if (p_seg != s_seg) {
+            return false;
+        }
+    }
+    if (p_done != s_done) {
         return false;
     }
-    auto is_param = [](const auto& ps) -> bool { return std::get<0>(ps).starts_with(':'); };
-    const auto pairs = std::views::zip(pat, seg);
-    if (!std::ranges::all_of(
-            pairs, [&](const auto& ps) -> bool { return is_param(ps) || std::get<0>(ps) == std::get<1>(ps); })) {
-        return false;
+
+    out.data.clear();
+    if (param_count == 0) {
+        return true;
     }
-    ParamMap captured;
-    for (const auto& [p, s] : pairs | std::views::filter(is_param)) {
-        captured.data[std::string(p.substr(1))] = sanitize::url_decode_path(s);
+    if (param_count <= captured.size()) {
+        std::vector<std::string> keys;
+        std::vector<std::string> vals;
+        keys.reserve(param_count);
+        vals.reserve(param_count);
+        if (param_count == 1) {
+            const auto [k, v] = captured[0];
+            keys.emplace_back(k);
+            vals.push_back(v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
+            out.data.replace(std::move(keys), std::move(vals));
+            return true;
+        }
+        // Sort captured (key, val) on stack by key, keeping last on duplicate, then bulk-load flat_map.
+        auto span = std::span(captured.data(), param_count);
+        std::ranges::stable_sort(span, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+        for (std::size_t i = 0; i < param_count; ++i) {
+            if (i + 1 < param_count && span[i].first == span[i + 1].first) {
+                continue;
+            }
+            const auto [k, v] = span[i];
+            keys.emplace_back(k);
+            vals.push_back(v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
+        }
+        out.data.replace(std::move(keys), std::move(vals));
+        return true;
     }
-    out = std::move(captured);
+    p_pos = 0;
+    s_pos = 0;
+    p_done = false;
+    s_done = false;
+    while (!p_done && !s_done) {
+        const auto p_seg = next_seg(pattern, p_pos, p_done);
+        const auto s_seg = next_seg(path, s_pos, s_done);
+        if (p_seg.starts_with(':')) {
+            out.data[std::string(p_seg.substr(1))] = sanitize::url_decode_path(s_seg);
+        }
+    }
     return true;
+}
+
+inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string_view>>& v) {
+    if (v.size() <= 1) {
+        return;
+    }
+    std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+    std::size_t w = 0;
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        if (i + 1 < v.size() && v[i].first == v[i + 1].first) {
+            continue; // keep last value for duplicate key
+        }
+        if (w != i) {
+            v[w] = v[i];
+        }
+        ++w;
+    }
+    v.resize(w);
+}
+
+// Zero-copy param parser backed by a stable buffer (Request::raw_buf_): stores clean pairs as string_views,
+// only allocating in `out.data` when URL decoding is actually needed.
+inline void parse_params_views_into(std::string_view s, ParamMap& out, char pair_sep = '&', bool url_decode = true) {
+    std::size_t pos = 0;
+    while (pos <= s.size()) {
+        const std::size_t amp = s.find(pair_sep, pos);
+        const std::string_view pair = (amp == std::string_view::npos) ? s.substr(pos) : s.substr(pos, amp - pos);
+        if (const std::size_t sep = pair.find('='); sep != std::string_view::npos) {
+            const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
+            const auto val = ws::detail::trim(pair.substr(sep + 1), " \t\r\n");
+            if (!key.empty()) {
+                const bool k_enc = url_decode && key.find_first_of("%+") != std::string_view::npos;
+                const bool v_enc = url_decode && val.find_first_of("%+") != std::string_view::npos;
+                if (!k_enc && !v_enc) {
+                    if (!out.data.empty()) {
+                        if (const auto it = out.data.find(key); it != out.data.end()) {
+                            out.data.erase(it);
+                        }
+                    }
+                    out.views.emplace_back(key, val);
+                } else {
+                    out.data[k_enc ? sanitize::url_decode(key) : std::string(key)] =
+                        v_enc ? sanitize::url_decode(val) : std::string(val);
+                }
+            }
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+}
+
+inline void parse_params_into(std::string_view s, ParamMap& out, char pair_sep = '&', bool url_decode = true) {
+    const auto decode_maybe = [url_decode](std::string_view sv) -> std::string {
+        if (url_decode && sv.find_first_of("%+") != std::string_view::npos) {
+            return sanitize::url_decode(sv);
+        }
+        return std::string(sv);
+    };
+    const bool bulk = out.data.empty();
+    std::vector<std::pair<std::string, std::string>> pairs;
+    if (bulk) {
+        pairs.reserve(8);
+    }
+    std::size_t pos = 0;
+    while (pos <= s.size()) {
+        const std::size_t amp = s.find(pair_sep, pos);
+        const std::string_view pair = (amp == std::string_view::npos) ? s.substr(pos) : s.substr(pos, amp - pos);
+        if (const std::size_t sep = pair.find('='); sep != std::string_view::npos) {
+            const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
+            const auto val = ws::detail::trim(pair.substr(sep + 1), " \t\r\n");
+            if (!key.empty()) {
+                if (bulk) {
+                    pairs.emplace_back(decode_maybe(key), decode_maybe(val));
+                } else {
+                    out.data[decode_maybe(key)] = decode_maybe(val);
+                }
+            }
+        }
+        if (amp == std::string_view::npos) {
+            break;
+        }
+        pos = amp + 1;
+    }
+    if (bulk && !pairs.empty()) {
+        std::ranges::stable_sort(pairs,
+                                 [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+        std::vector<std::string> keys;
+        std::vector<std::string> vals;
+        keys.reserve(pairs.size());
+        vals.reserve(pairs.size());
+        for (std::size_t i = 0; i < pairs.size(); ++i) {
+            if (i + 1 < pairs.size() && pairs[i].first == pairs[i + 1].first) {
+                continue;
+            }
+            keys.push_back(std::move(pairs[i].first));
+            vals.push_back(std::move(pairs[i].second));
+        }
+        out.data.replace(std::move(keys), std::move(vals));
+    }
 }
 
 inline auto parse_params(std::string_view s, char pair_sep = '&', bool url_decode = true) -> ParamMap {
     ParamMap out;
-    // key=value pairs; a later duplicate key wins.
-    for (auto part : s | std::views::split(pair_sep)) {
-        const std::string_view pair(part);
-        if (const size_t sep = pair.find('='); sep != std::string_view::npos) {
-            const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
-            const std::string val(ws::detail::trim(pair.substr(sep + 1), " \t\r\n"));
-            if (!key.empty()) {
-                out.data[std::string(key)] = url_decode ? sanitize::url_decode(val) : val;
-            }
-        }
-    }
+    parse_params_into(s, out, pair_sep, url_decode);
     return out;
 }
 
 namespace detail {
+inline auto format_sockaddr(const sockaddr_storage& ss) -> std::string {
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    if (ss.ss_family == AF_INET) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr casts for inet_ntop
+        const auto* a = reinterpret_cast<const sockaddr_in*>(&ss);
+        if (inet_ntop(AF_INET, &a->sin_addr, buf.data(), buf.size()) != nullptr) {
+            return buf.data();
+        }
+    } else if (ss.ss_family == AF_INET6) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr casts for inet_ntop
+        const auto* a = reinterpret_cast<const sockaddr_in6*>(&ss);
+        if (inet_ntop(AF_INET6, &a->sin6_addr, buf.data(), buf.size()) != nullptr) {
+            return buf.data();
+        }
+    }
+    return {};
+}
+
 // Text form of the remote address of a connected socket; "" for non-IP sockets or on error.
 inline auto peer_ip(int fd) -> std::string {
     sockaddr_storage ss{};
@@ -1114,26 +1523,65 @@ inline auto peer_ip(int fd) -> std::string {
     if (getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) {
         return {};
     }
-    std::array<char, INET6_ADDRSTRLEN> buf{};
-    if (ss.ss_family == AF_INET) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr casts for getpeername/inet_ntop
-        const auto* a = reinterpret_cast<const sockaddr_in*>(&ss);
-        if (inet_ntop(AF_INET, &a->sin_addr, buf.data(), buf.size()) != nullptr) {
-            return buf.data();
-        }
-    } else if (ss.ss_family == AF_INET6) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): sockaddr casts for getpeername/inet_ntop
-        const auto* a = reinterpret_cast<const sockaddr_in6*>(&ss);
-        if (inet_ntop(AF_INET6, &a->sin6_addr, buf.data(), buf.size()) != nullptr) {
-            return buf.data();
-        }
-    }
-    return {};
+    return format_sockaddr(ss);
 }
 } // namespace detail
 
 namespace detail {
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+inline auto has_crlf_or_nul(std::string_view s) noexcept -> bool {
+    const char* p = s.data();
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t v_cr = vdupq_n_u8('\r');
+    const uint8x16_t v_lf = vdupq_n_u8('\n');
+    const uint8x16_t v_nul = vdupq_n_u8('\0');
+    while (i + 32 <= n) {
+        const uint8x16_t a = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+        const uint8x16_t b = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i + 16));
+        const uint8x16_t ma = vorrq_u8(vorrq_u8(vceqq_u8(a, v_cr), vceqq_u8(a, v_lf)), vceqq_u8(a, v_nul));
+        const uint8x16_t mb = vorrq_u8(vorrq_u8(vceqq_u8(b, v_cr), vceqq_u8(b, v_lf)), vceqq_u8(b, v_nul));
+        if (vmaxvq_u8(vorrq_u8(ma, mb)) != 0) {
+            return true;
+        }
+        i += 32;
+    }
+    if (i + 16 <= n) {
+        const uint8x16_t a = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+        const uint8x16_t ma = vorrq_u8(vorrq_u8(vceqq_u8(a, v_cr), vceqq_u8(a, v_lf)), vceqq_u8(a, v_nul));
+        if (vmaxvq_u8(ma) != 0) {
+            return true;
+        }
+        i += 16;
+    }
+#endif
+    for (; i < n; ++i) {
+        const char c = p[i];
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+
+inline void append_strip_crlf(std::string& out, std::string_view s) {
+    if (!has_crlf_or_nul(s)) {
+        out.append(s.data(), s.size());
+        return;
+    }
+    for (const char c : s) {
+        if (c != '\r' && c != '\n' && c != '\0') {
+            out.push_back(c);
+        }
+    }
+}
+
 inline auto strip_crlf(std::string_view s) -> std::string {
+    if (!has_crlf_or_nul(s)) {
+        return std::string(s);
+    }
     std::string out;
     out.reserve(s.size());
     for (const char c : s) {
@@ -1144,42 +1592,110 @@ inline auto strip_crlf(std::string_view s) -> std::string {
     return out;
 }
 
-inline auto is_header_tchar(char c) -> bool {
-    const auto u = static_cast<unsigned char>(c);
-    if ((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z') || (u >= '0' && u <= '9')) {
-        return true;
-    }
-    switch (c) {
-        case '!':
-        case '#':
-        case '$':
-        case '%':
-        case '&':
-        case '\'':
-        case '*':
-        case '+':
-        case '-':
-        case '.':
-        case '^':
-        case '_':
-        case '`':
-        case '|':
-        case '~':
-            return true;
-        default:
-            return false;
-    }
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+inline auto is_header_tchar(char c) noexcept -> bool {
+    static constexpr std::array<std::uint8_t, 256> kTchar = [] constexpr -> std::array<std::uint8_t, 256> {
+        std::array<std::uint8_t, 256> t{};
+        for (unsigned u = '0'; u <= '9'; ++u) {
+            t[u] = 1;
+        }
+        for (unsigned u = 'A'; u <= 'Z'; ++u) {
+            t[u] = 1;
+        }
+        for (unsigned u = 'a'; u <= 'z'; ++u) {
+            t[u] = 1;
+        }
+        for (const char ch : std::string_view("!#$%&'*+-.^_`|~")) {
+            t[static_cast<unsigned char>(ch)] = 1;
+        }
+        return t;
+    }();
+    return kTchar[static_cast<unsigned char>(c)] != 0;
 }
+
+inline auto is_header_tchar_all(std::string_view s) noexcept -> bool {
+    const char* p = s.data();
+    const std::size_t n = s.size();
+    std::size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t v_a = vdupq_n_u8('a');
+    const uint8x16_t v_A = vdupq_n_u8('A');
+    const uint8x16_t v_0 = vdupq_n_u8('0');
+    const uint8x16_t v_26 = vdupq_n_u8(26);
+    const uint8x16_t v_10 = vdupq_n_u8(10);
+    const uint8x16_t v_dash = vdupq_n_u8('-');
+    const uint8x16_t v_under = vdupq_n_u8('_');
+    while (i + 16 <= n) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+        const uint8x16_t common =
+            vorrq_u8(vorrq_u8(vcltq_u8(vsubq_u8(v, v_a), v_26), vcltq_u8(vsubq_u8(v, v_A), v_26)),
+                     vorrq_u8(vcltq_u8(vsubq_u8(v, v_0), v_10), vorrq_u8(vceqq_u8(v, v_dash), vceqq_u8(v, v_under))));
+        if (vminvq_u8(common) == 0) {
+            for (std::size_t k = 0; k < 16; ++k) {
+                if (!is_header_tchar(p[i + k])) {
+                    return false;
+                }
+            }
+        }
+        i += 16;
+    }
+#endif
+    for (; i < n; ++i) {
+        if (!is_header_tchar(p[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline auto ascii_lower_string(std::string_view s) -> std::string {
+    std::string out;
+    out.resize_and_overwrite(s.size(), [&](char* buf, std::size_t /*cap*/) noexcept -> std::size_t {
+        const char* p = s.data();
+        const std::size_t n = s.size();
+        std::size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint8x16_t v_A = vdupq_n_u8('A');
+        const uint8x16_t v_26 = vdupq_n_u8(26);
+        const uint8x16_t v_20 = vdupq_n_u8(0x20);
+        while (i + 16 <= n) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
+            const uint8x16_t is_up = vcltq_u8(vsubq_u8(v, v_A), v_26);
+            vst1q_u8(reinterpret_cast<uint8_t*>(buf + i), vorrq_u8(v, vandq_u8(is_up, v_20)));
+            i += 16;
+        }
+#endif
+        for (; i < n; ++i) {
+            const auto u = static_cast<unsigned char>(p[i]);
+            buf[i] = static_cast<char>((u >= 'A' && u <= 'Z') ? (u | 0x20U) : u);
+        }
+        return n;
+    });
+    return out;
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 } // namespace detail
 
-// `leftover`, when given, receives any bytes read past the header section (WebSocket upgrades need them).
-inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
-    // Read until full header section (\r\n\r\n) or 64 KB guard
+// `leftover`, when given, receives any bytes read past the current HTTP message (used by WebSocket upgrades
+// and HTTP/1.1 keep-alive pipelining). `prefetched`, when non-null, seeds initial bytes already read on a
+// keep-alive socket.
+inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* prefetched = nullptr) -> Request {
+    // Read until full header section (\r\n\r\n) or 64 KB guard (incremental O(N) scan).
     std::string raw;
-    raw.reserve(4096);
+    if (prefetched != nullptr && !prefetched->empty()) {
+        raw = std::move(*prefetched);
+        prefetched->clear();
+    } else {
+        raw.reserve(4096);
+    }
+
+    std::size_t header_end = raw.find("\r\n\r\n");
     {
         std::array<char, 4096> hbuf{};
-        while (!raw.contains("\r\n\r\n")) {
+        while (header_end == std::string::npos) {
+            if (raw.size() > 64UL * 1024UL) {
+                break;
+            }
             const ssize_t n = recv(fd, hbuf.data(), hbuf.size(), 0);
             if (n < 0 && errno == EINTR) {
                 continue;
@@ -1187,29 +1703,25 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
             if (n <= 0) {
                 break;
             }
+            const std::size_t scan_from = raw.size() >= 3 ? raw.size() - 3 : 0;
             raw.append(hbuf.data(), static_cast<size_t>(n));
-            if (raw.size() > 64UL * 1024UL) {
-                break;
-            }
+            header_end = raw.find("\r\n\r\n", scan_from);
         }
     }
-    if (raw.empty() || !raw.contains("\r\n\r\n")) {
+    if (raw.empty() || header_end == std::string::npos) {
         return {};
     }
-    if (leftover != nullptr) {
-        if (const auto header_end = raw.find("\r\n\r\n"); header_end != std::string::npos) {
-            leftover->assign(raw, header_end + 4);
-        }
-    }
 
-    const std::string_view req_str(raw);
+    Request req;
+    req.raw_buf_ = std::make_shared<std::string>(std::move(raw));
+    std::string& backing = *req.raw_buf_;
+    const std::string_view req_str(backing);
     const size_t first_line_end = req_str.find("\r\n");
-    if (first_line_end == std::string_view::npos) {
+    if (first_line_end == std::string_view::npos || first_line_end > header_end) {
         return {};
     }
     const std::string_view first_line = req_str.substr(0, first_line_end);
 
-    Request req;
     const size_t m_end = first_line.find(' ');
     if (m_end == std::string_view::npos) {
         return {};
@@ -1239,28 +1751,52 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         return {};
     }
     const std::string_view full_path = first_line.substr(m_end + 1, p_end - (m_end + 1));
-    req.http_version = std::string(first_line.substr(p_end + 1));
-    req.http_version.erase(req.http_version.find_last_not_of(" \t") + 1); // npos + 1 == 0: all blanks
+    std::string_view ver_sv = first_line.substr(p_end + 1);
+    while (!ver_sv.empty() && (ver_sv.back() == ' ' || ver_sv.back() == '\t')) {
+        ver_sv.remove_suffix(1);
+    }
+    req.http_version.assign(ver_sv.data(), ver_sv.size());
 
     if (const size_t q_idx = full_path.find('?'); q_idx != std::string_view::npos) {
         req.path = Url(std::string(full_path.substr(0, q_idx)));
-        req.query = parse_params(full_path.substr(q_idx + 1), '&');
+        req.query.views.reserve(8);
+        parse_params_views_into(full_path.substr(q_idx + 1), req.query, '&', true);
+        sort_dedup_views(req.query.views);
     } else {
         req.path = Url(std::string(full_path));
     }
 
-    // Parse Headers & Cookies
+    // Parse Headers & Cookies (zero-copy: lowercase header keys in-place in req.raw_buf_).
     size_t head_start = first_line_end + 2;
     size_t content_length = 0;
     int content_length_count = 0;
     bool content_length_bad = false;
     bool saw_transfer_encoding = false;
     bool duplicate_routing_header = false;
-    const auto routing_header = [](std::string_view key) -> bool {
-        return key == "host" || key == "origin" || key == "upgrade" || key == "connection" ||
-               key == "sec-websocket-key" || key == "sec-websocket-version";
+    std::uint8_t seen_routing = 0;
+    const auto routing_bit = [](std::string_view key) noexcept -> std::uint8_t {
+        if (key == "host") {
+            return 1U << 0U;
+        }
+        if (key == "origin") {
+            return 1U << 1U;
+        }
+        if (key == "upgrade") {
+            return 1U << 2U;
+        }
+        if (key == "connection") {
+            return 1U << 3U;
+        }
+        if (key == "sec-websocket-key") {
+            return 1U << 4U;
+        }
+        if (key == "sec-websocket-version") {
+            return 1U << 5U;
+        }
+        return 0;
     };
-    while (true) {
+    req.headers.views.reserve(16);
+    while (head_start < header_end) {
         const size_t line_end = req_str.find("\r\n", head_start);
         if (line_end == std::string_view::npos || line_end == head_start) {
             break;
@@ -1277,30 +1813,37 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         }
         // RFC 9110 §5.1 / RFC 9112 §5.1: no whitespace between field-name and ':', and field-name must be tchar.
         const std::string_view raw_key = line.substr(0, sep);
-        if (!std::ranges::all_of(raw_key, detail::is_header_tchar)) {
+        if (!detail::is_header_tchar_all(raw_key)) {
             return {};
         }
-        std::string val(ws::detail::trim(line.substr(sep + 1), " \t\r\n"));
+        const std::string_view val_sv = ws::detail::trim(line.substr(sep + 1), " \t\r\n");
 
-        std::string lkey(raw_key);
-        std::ranges::transform(lkey, lkey.begin(),
-                               [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
-
-        if (routing_header(lkey) && req.headers.data.contains(lkey)) {
-            duplicate_routing_header = true;
-        }
-        req.headers.data[lkey] = val;
-        if (lkey == "cookie") {
-            const auto parsed = parse_params(val, ';', false);
-            for (const auto& [ck, cv] : parsed.data) {
-                req.cookies.data[ck] = cv;
+        // Lowercase header key in-place inside backing buffer (zero heap allocation).
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        char* const kptr = backing.data() + head_start;
+        for (std::size_t ki = 0; ki < sep; ++ki) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            const unsigned char ch = static_cast<unsigned char>(kptr[ki]);
+            if (ch >= 'A' && ch <= 'Z') {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                kptr[ki] = static_cast<char>(ch | 0x20U);
             }
         }
-        if (lkey == "content-length") {
+        const std::string_view lkey(kptr, sep);
+
+        if (const std::uint8_t bit = routing_bit(lkey); bit != 0) {
+            if ((seen_routing & bit) != 0) {
+                duplicate_routing_header = true;
+            }
+            seen_routing |= bit;
+        }
+        if (lkey == "cookie") {
+            parse_params_views_into(val_sv, req.cookies, ';', false);
+        } else if (lkey == "content-length") {
             ++content_length_count;
             unsigned long long n = 0;
-            const char* const begin = val.data();
-            const char* const end = std::to_address(val.end());
+            const char* const begin = val_sv.data();
+            const char* const end = begin + val_sv.size();
             const auto [ptr, ec] = std::from_chars(begin, end, n);
             // Trailing junk ("5abc", "5 0") is a length two parsers can disagree on.
             const bool too_big = ec == std::errc::result_out_of_range;
@@ -1315,8 +1858,11 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         } else if (lkey == "transfer-encoding") {
             saw_transfer_encoding = true;
         }
+        req.headers.views.emplace_back(lkey, val_sv);
         head_start = line_end + 2;
     }
+    sort_dedup_views(req.headers.views);
+    sort_dedup_views(req.cookies.views);
 
     // Chunked bodies are not implemented. Parsing them as the raw body, or accepting two lengths, is smuggling.
     if (content_length_bad || content_length_count > 1 || saw_transfer_encoding || duplicate_routing_header) {
@@ -1326,60 +1872,74 @@ inline auto parse_request(int fd, std::string* leftover = nullptr) -> Request {
         return req;
     }
 
-    // Body for the methods that carry one
-    if (content_length_count > 0 && (req.method == Method::POST || req.method == Method::PUT ||
-                                     req.method == Method::PATCH || req.method == Method::DEL)) {
-        const size_t header_end = req_str.find("\r\n\r\n");
-        if (header_end != std::string_view::npos) {
-            std::string body(req_str.substr(header_end + 4));
-            {
-                std::array<char, 4096> bbuf{};
-                while (body.size() < content_length) {
-                    const ssize_t n = recv(fd, bbuf.data(), bbuf.size(), 0);
-                    if (n < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    if (n <= 0) {
-                        break;
-                    }
-                    body.append(bbuf.data(), static_cast<size_t>(n));
-                }
-            }
-            if (body.size() < content_length) {
-                return {};
-            }
-            if (body.size() > content_length) {
-                body.resize(content_length);
-            }
+    const std::size_t body_offset = header_end + 4;
+    const bool expects_body = content_length_count > 0 && (req.method == Method::POST || req.method == Method::PUT ||
+                                                           req.method == Method::PATCH || req.method == Method::DEL);
 
-            const auto ct = req.headers.get("content-type");
-            const std::string_view mp_prefix = "multipart/form-data";
-            if (ct.starts_with(mp_prefix)) {
-                const std::string_view ctv(ct);
-                const auto bp = ctv.find("boundary=");
-                if (bp != std::string_view::npos) {
-                    std::string_view boundary = ctv.substr(bp + 9);
-                    if (const auto semi = boundary.find(';'); semi != std::string_view::npos) {
-                        boundary = boundary.substr(0, semi);
-                    }
-                    boundary = ws::detail::trim(boundary, " \t");
-                    if (boundary.size() >= 2 && boundary.front() == '"' && boundary.back() == '"') {
-                        boundary = boundary.substr(1, boundary.size() - 2);
-                    }
-                    if (!boundary.empty()) {
-                        auto guard = std::make_shared<detail::TempDirGuard>(detail::make_upload_tmp());
-                        auto& ctx = Context::current();
-                        ctx.upload_tmp = guard->path;
-                        ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
-                        req.files = ctx.files;
-                        req.upload_tmp_guard = std::move(guard);
-                    }
+    if (!expects_body) {
+        if (leftover != nullptr && backing.size() > body_offset) {
+            leftover->assign(backing, body_offset);
+        }
+        return req;
+    }
+
+    // Body for the methods that carry one
+    {
+        const std::string_view initial_body = req_str.substr(body_offset);
+        std::string body;
+        body.reserve(std::max(content_length, initial_body.size()));
+        body.append(initial_body);
+        {
+            std::array<char, 8192> bbuf{};
+            while (body.size() < content_length) {
+                const ssize_t n = recv(fd, bbuf.data(), bbuf.size(), 0);
+                if (n < 0 && errno == EINTR) {
+                    continue;
                 }
-            } else if (ct.starts_with("application/json")) {
-                req.raw_body = std::move(body);
-            } else {
-                req.form = parse_params(body);
+                if (n <= 0) {
+                    break;
+                }
+                body.append(bbuf.data(), static_cast<size_t>(n));
             }
+        }
+        if (body.size() < content_length) {
+            return {};
+        }
+        if (body.size() > content_length) {
+            if (leftover != nullptr) {
+                leftover->assign(body, content_length);
+            }
+            body.resize(content_length);
+        } else if (leftover != nullptr) {
+            leftover->clear();
+        }
+
+        const std::string_view ctv = req.headers.get_view("content-type");
+        const std::string_view mp_prefix = "multipart/form-data";
+        if (ctv.starts_with(mp_prefix)) {
+            const auto bp = ctv.find("boundary=");
+            if (bp != std::string_view::npos) {
+                std::string_view boundary = ctv.substr(bp + 9);
+                if (const auto semi = boundary.find(';'); semi != std::string_view::npos) {
+                    boundary = boundary.substr(0, semi);
+                }
+                boundary = ws::detail::trim(boundary, " \t");
+                if (boundary.size() >= 2 && boundary.front() == '"' && boundary.back() == '"') {
+                    boundary = boundary.substr(1, boundary.size() - 2);
+                }
+                if (!boundary.empty()) {
+                    auto guard = std::make_shared<detail::TempDirGuard>(detail::make_upload_tmp());
+                    auto& ctx = Context::current();
+                    ctx.upload_tmp = guard->path;
+                    ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
+                    req.files = ctx.files;
+                    req.upload_tmp_guard = std::move(guard);
+                }
+            }
+        } else if (ctv.starts_with("application/json")) {
+            req.raw_body = std::move(body);
+        } else {
+            req.form = parse_params(body);
         }
     }
 
@@ -1399,26 +1959,57 @@ inline void send_all(int fd, std::string_view data) {
     }
 }
 
-inline void send_response(int fd, const Response& resp, bool head_only = false) {
+inline void send_response(int fd, const Response& resp, bool head_only = false, bool keep_alive = false) {
     std::string head;
-    head.reserve(200 + (resp.headers.data.size() * 64) + (resp.cookies.data.size() * 100));
-    head += std::format("HTTP/1.1 {} {}\r\n"
-                        "Content-Type: {}\r\n"
-                        "Content-Length: {}\r\n"
-                        "Connection: close\r\n",
-                        resp.status.code, detail::strip_crlf(resp.status.text), detail::strip_crlf(resp.content_type),
-                        resp.body.size());
+    head.reserve(240 + (resp.headers.data.size() * 64) + (resp.cookies.data.size() * 100));
+    head.append("HTTP/1.1 ");
+    {
+        std::array<char, 16> num_buf{};
+        const auto [p, ec] = std::to_chars(num_buf.data(), num_buf.data() + num_buf.size(), resp.status.code);
+        if (ec == std::errc{}) {
+            head.append(num_buf.data(), static_cast<std::size_t>(p - num_buf.data()));
+        }
+    }
+    head.push_back(' ');
+    detail::append_strip_crlf(head, resp.status.text);
+    head.append("\r\nContent-Type: ");
+    detail::append_strip_crlf(head, resp.content_type);
+    head.append("\r\nContent-Length: ");
+    {
+        std::array<char, 24> len_buf{};
+        const auto [p, ec] = std::to_chars(len_buf.data(), len_buf.data() + len_buf.size(), resp.body.size());
+        if (ec == std::errc{}) {
+            head.append(len_buf.data(), static_cast<std::size_t>(p - len_buf.data()));
+        }
+    }
+    if (keep_alive) {
+        head.append("\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n");
+    } else {
+        head.append("\r\nConnection: close\r\n");
+    }
 
     if (!resp.location.empty()) {
-        head += std::format("Location: {}\r\n", detail::strip_crlf(resp.location));
+        head.append("Location: ");
+        detail::append_strip_crlf(head, resp.location);
+        head.append("\r\n");
     }
     for (const auto& [k, v] : resp.headers.data) {
-        std::string clean_k = detail::strip_crlf(k);
-        std::erase(clean_k, ':');
-        if (clean_k.empty()) {
-            continue;
+        if (!detail::has_crlf_or_nul(k) && !k.contains(':')) {
+            if (k.empty()) {
+                continue;
+            }
+            head.append(k);
+        } else {
+            std::string clean_k = detail::strip_crlf(k);
+            std::erase(clean_k, ':');
+            if (clean_k.empty()) {
+                continue;
+            }
+            head.append(clean_k);
         }
-        head += std::format("{}: {}\r\n", clean_k, detail::strip_crlf(v));
+        head.append(": ");
+        detail::append_strip_crlf(head, v);
+        head.append("\r\n");
     }
     {
         // Emit `Secure` when configured. Sources: process-wide opt-in via
@@ -1435,13 +2026,27 @@ inline void send_response(int fd, const Response& resp, bool head_only = false) 
             }
             std::string clean_v = detail::strip_crlf(v);
             std::erase(clean_v, ';');
+            head.append("Set-Cookie: ");
+            head.append(clean_k);
+            head.push_back('=');
             if (clean_v.empty()) {
-                head +=
-                    std::format("Set-Cookie: {}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{}\r\n", clean_k, suffix);
+                head.append("; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+                head.append(suffix);
+                head.append("\r\n");
             } else {
-                const std::string age = resp.cookie_max_age ? std::format("; Max-Age={}", *resp.cookie_max_age) : "";
-                head += std::format("Set-Cookie: {}={}; Path=/; HttpOnly; SameSite=Lax{}{}\r\n", clean_k, clean_v, age,
-                                    suffix);
+                head.append(clean_v);
+                head.append("; Path=/; HttpOnly; SameSite=Lax");
+                if (resp.cookie_max_age) {
+                    head.append("; Max-Age=");
+                    std::array<char, 24> age_buf{};
+                    const auto [p, ec] =
+                        std::to_chars(age_buf.data(), age_buf.data() + age_buf.size(), *resp.cookie_max_age);
+                    if (ec == std::errc{}) {
+                        head.append(age_buf.data(), static_cast<std::size_t>(p - age_buf.data()));
+                    }
+                }
+                head.append(suffix);
+                head.append("\r\n");
             }
         }
     }
@@ -1611,6 +2216,9 @@ inline void clear_middlewares() {
 inline auto dispatch(const Request& req, const Handler& handler,
                      const std::vector<Middleware>& guards = {}) -> Response {
     const auto& global = middlewares();
+    if (guards.empty() && global.empty()) {
+        return handler(req);
+    }
     std::vector<const Middleware*> pipeline;
     pipeline.reserve(guards.size() + global.size());
     std::ranges::transform(guards, std::back_inserter(pipeline), [](const auto& g) -> auto { return &g; });
@@ -1705,6 +2313,228 @@ struct Route {
     std::vector<Middleware> guards;
     WSHandler ws;
 };
+
+namespace detail {
+
+inline void register_static_css_route(std::vector<Route>& out) {
+    const auto& url = html::detail::static_css_url();
+    if (url.empty() || html::detail::all_css_block().empty()) {
+        return;
+    }
+    Route r;
+    r.path = url;
+    r.get = [](const Request& req) -> Response {
+        return serve_static_asset(req, html::detail::all_css_block(), "text/css; charset=utf-8",
+                                  "public, max-age=31536000, immutable");
+    };
+    out.push_back(std::move(r));
+    html::detail::external_css_enabled() = true;
+}
+
+struct CompiledParamRoute {
+    std::size_t route_index = 0;
+    std::size_t literal_count = 0;
+    std::vector<std::pair<std::uint8_t, std::string_view>> literals;
+    std::vector<std::pair<std::uint8_t, std::string_view>> params;
+};
+
+class RouteIndex {
+public:
+    static constexpr std::size_t kMaxInlineSegs = 16;
+
+    explicit RouteIndex(const std::vector<Route>& routes) : count_(routes.size()), sig_(signature_of(routes)) {
+        static_map_.reserve(routes.size());
+        for (std::size_t i = 0; i < routes.size(); ++i) {
+            const std::string_view p = routes[i].path;
+            if (!p.contains(':')) {
+                static_map_.try_emplace(p, i);
+                continue;
+            }
+            CompiledParamRoute cr;
+            cr.route_index = i;
+            std::size_t pos = 0;
+            std::size_t seg_idx = 0;
+            while (true) {
+                const std::size_t slash = p.find('/', pos);
+                const auto seg = (slash == std::string_view::npos) ? p.substr(pos) : p.substr(pos, slash - pos);
+                if (seg_idx < kMaxInlineSegs) {
+                    if (seg.starts_with(':')) {
+                        cr.params.emplace_back(static_cast<std::uint8_t>(seg_idx), seg.substr(1));
+                    } else {
+                        ++cr.literal_count;
+                        cr.literals.emplace_back(static_cast<std::uint8_t>(seg_idx), seg);
+                    }
+                } else if (!seg.starts_with(':')) {
+                    ++cr.literal_count;
+                }
+                ++seg_idx;
+                if (slash == std::string_view::npos) {
+                    break;
+                }
+                pos = slash + 1;
+            }
+            has_param_routes_ = true;
+            if (seg_idx < kMaxInlineSegs) {
+                // Pre-sort params by name (keeping last on duplicate) so find() can bulk-load flat_map directly.
+                std::ranges::stable_sort(
+                    cr.params, [](const auto& a, const auto& b) noexcept -> bool { return a.second < b.second; });
+                std::vector<std::pair<std::uint8_t, std::string_view>> dedup;
+                dedup.reserve(cr.params.size());
+                for (std::size_t k = 0; k < cr.params.size(); ++k) {
+                    if (k + 1 < cr.params.size() && cr.params[k].second == cr.params[k + 1].second) {
+                        continue;
+                    }
+                    dedup.push_back(cr.params[k]);
+                }
+                cr.params = std::move(dedup);
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                by_depth_[seg_idx].push_back(std::move(cr));
+            } else {
+                overflow_routes_.push_back(std::move(cr));
+            }
+        }
+        const auto by_specificity = [](const CompiledParamRoute& a, const CompiledParamRoute& b) noexcept -> bool {
+            return a.literal_count > b.literal_count;
+        };
+        for (auto& bucket : by_depth_) {
+            if (bucket.size() > 1) {
+                std::ranges::stable_sort(bucket, by_specificity);
+            }
+        }
+        if (overflow_routes_.size() > 1) {
+            std::ranges::stable_sort(overflow_routes_, by_specificity);
+        }
+    }
+
+    [[nodiscard]] auto matches_source(const std::vector<Route>& routes) const noexcept -> bool {
+        return routes.size() == count_ && signature_of(routes) == sig_;
+    }
+
+    [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path,
+                            ParamMap& out_params) const -> const Route* {
+        if (const auto it = static_map_.find(path); it != static_map_.end()) {
+            out_params.data.clear();
+            return &routes[it->second];
+        }
+        if (!has_param_routes_) {
+            return nullptr;
+        }
+        // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup).
+        std::array<std::string_view, kMaxInlineSegs> segs{};
+        std::size_t n_segs = 0;
+        std::size_t pos = 0;
+        bool overflow = false;
+        while (true) {
+            const std::size_t slash = path.find('/', pos);
+            const auto seg = (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
+            if (n_segs < segs.size()) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                segs[n_segs++] = seg;
+            } else {
+                overflow = true;
+                break;
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            pos = slash + 1;
+        }
+        if (overflow) {
+            for (const auto& cr : overflow_routes_) {
+                if (match_route(routes[cr.route_index].path, path, out_params)) {
+                    return &routes[cr.route_index];
+                }
+            }
+            return nullptr;
+        }
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        const auto& bucket = by_depth_[n_segs];
+        for (const auto& cr : bucket) {
+            bool ok = true;
+            for (const auto& [idx, lit] : cr.literals) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                if (segs[idx] != lit) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) {
+                continue;
+            }
+            if (cr.params.empty()) {
+                out_params.data.clear();
+                return &routes[cr.route_index];
+            }
+            std::vector<std::string> keys;
+            std::vector<std::string> vals;
+            keys.reserve(cr.params.size());
+            vals.reserve(cr.params.size());
+            for (const auto& [idx, name] : cr.params) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                const std::string_view v = segs[idx];
+                keys.emplace_back(name);
+                vals.push_back(v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
+            }
+            out_params.data.replace(std::move(keys), std::move(vals));
+            return &routes[cr.route_index];
+        }
+        return nullptr;
+    }
+
+    static auto signature_of(const std::vector<Route>& routes) noexcept -> std::uint64_t {
+        std::uint64_t h = 14695981039346656037ULL ^ routes.size();
+        for (const auto& r : routes) {
+            // Mix pointer address and size of each route path string for fast O(R) coherence check.
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            const auto ptr_val = reinterpret_cast<std::uintptr_t>(r.path.data());
+            h ^= static_cast<std::uint64_t>(ptr_val);
+            h *= 1099511628211ULL;
+            h ^= static_cast<std::uint64_t>(r.path.size());
+            h *= 1099511628211ULL;
+        }
+        return h;
+    }
+
+private:
+    std::size_t count_ = 0;
+    std::uint64_t sig_ = 0;
+    bool has_param_routes_ = false;
+    std::unordered_map<std::string_view, std::size_t> static_map_;
+    std::array<std::vector<CompiledParamRoute>, kMaxInlineSegs> by_depth_;
+    std::vector<CompiledParamRoute> overflow_routes_;
+};
+
+} // namespace detail
+
+// Fast O(1) static / zero-alloc parameterized route lookup over `all_routes`.
+inline auto find_route(const std::vector<Route>& all_routes, std::string_view path,
+                       ParamMap& out_params) -> const Route* {
+    struct Slot {
+        const std::vector<Route>* vec = nullptr;
+        std::shared_ptr<const detail::RouteIndex> idx;
+    };
+    thread_local Slot tls;
+    if (tls.vec == &all_routes && tls.idx && tls.idx->matches_source(all_routes)) {
+        return tls.idx->find(all_routes, path, out_params);
+    }
+    static std::mutex idx_mu;
+    static const std::vector<Route>* global_vec = nullptr;
+    static std::shared_ptr<const detail::RouteIndex> global_idx;
+    std::shared_ptr<const detail::RouteIndex> active;
+    {
+        const std::scoped_lock lk(idx_mu);
+        if (global_vec == &all_routes && global_idx && global_idx->matches_source(all_routes)) {
+            active = global_idx;
+        } else {
+            active = std::make_shared<const detail::RouteIndex>(all_routes);
+            global_vec = &all_routes;
+            global_idx = active;
+        }
+    }
+    tls.vec = &all_routes;
+    tls.idx = active;
+    return active->find(all_routes, path, out_params);
+}
 
 namespace detail {
 // A listening socket, or the reason there isn't one. Empty address → every interface.
@@ -1812,29 +2642,76 @@ inline auto ws_origin_allowed(const Request& req) -> bool {
     return !host.empty() && origin_host == ascii_lower(host);
 }
 
-// One accepted connection. Tests call this with a socketpair; listen() is the poll loop.
-inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
+namespace detail {
+
+inline auto token_list_contains_ci(std::string_view header_val, std::string_view want_lower) noexcept -> bool {
+    std::size_t pos = 0;
+    while (pos <= header_val.size()) {
+        const std::size_t comma = header_val.find(',', pos);
+        const std::string_view raw_tok =
+            (comma == std::string_view::npos) ? header_val.substr(pos) : header_val.substr(pos, comma - pos);
+        const std::string_view tok = ws::detail::trim(raw_tok, " \t");
+        if (tok.size() == want_lower.size() && std::ranges::equal(tok, want_lower, [](char a, char b) -> bool {
+                return std::tolower(static_cast<unsigned char>(a)) == static_cast<unsigned char>(b);
+            })) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
+inline auto request_wants_keep_alive(const Request& req) noexcept -> bool {
+    const std::string_view conn = req.headers.get_view("connection");
+    if (req.http_version == "HTTP/1.1") {
+        return !token_list_contains_ci(conn, "close");
+    }
+    if (req.http_version == "HTTP/1.0") {
+        return token_list_contains_ci(conn, "keep-alive");
+    }
+    return false;
+}
+
+inline auto response_forces_close(const Response& resp) noexcept -> bool {
+    for (const auto& [k, v] : resp.headers.data) {
+        if (k.size() == 10 && std::ranges::equal(k, std::string_view("connection"), [](char a, char b) -> bool {
+                return std::tolower(static_cast<unsigned char>(a)) == b;
+            })) {
+            return token_list_contains_ci(v, "close");
+        }
+    }
+    return false;
+}
+
+// Handles a single HTTP request on `client_fd`. Returns true iff the socket remains owned by the caller
+// and keep-alive should continue for a subsequent request; otherwise `client_fd` has been closed (or
+// transferred to an async/SSE/WebSocket worker).
+inline auto handle_client_request(int client_fd, const std::vector<Route>& all_routes, const std::string* pre_peer_ip,
+                                  std::string& io_buf, bool allow_keep_alive) -> bool {
     Context::current().reset();
     std::string leftover;
     Request req;
     try {
-        req = parse_request(client_fd, &leftover);
+        req = parse_request(client_fd, &leftover, &io_buf);
     } catch (const std::exception& e) {
         std::println(stderr, "Error parsing request: {}", e.what());
         send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
         close(client_fd);
-        return;
+        return false;
     } catch (...) {
         std::println(stderr, "Error parsing request: unknown exception");
         send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
         close(client_fd);
-        return;
+        return false;
     }
-    req.peer_ip = detail::peer_ip(client_fd);
     if (req.path.path.empty()) {
         close(client_fd);
-        return;
+        return false;
     }
+    req.peer_ip = (pre_peer_ip != nullptr) ? *pre_peer_ip : detail::peer_ip(client_fd);
 
     if (req.body_too_large) {
         Response resp;
@@ -1846,7 +2723,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
         }
         send_response(client_fd, resp);
         close(client_fd);
-        return;
+        return false;
     }
 
     if (req.method == Method::UNKNOWN) {
@@ -1859,13 +2736,13 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
         }
         send_response(client_fd, resp);
         close(client_fd);
-        return;
+        return false;
     }
 
-    const auto it = std::ranges::find_if(
-        all_routes, [&req](const Route& r) -> bool { return match_route(r.path, req.path.path, req.params); });
+    const bool want_ka = allow_keep_alive && request_wants_keep_alive(req);
+    const Route* const it = find_route(all_routes, req.path.path, req.params);
 
-    if (it == all_routes.end()) {
+    if (it == nullptr) {
         Response resp;
         if (const auto handler = detail::error_handler_for(status::not_found)) {
             resp = handler(req);
@@ -1873,33 +2750,40 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             resp = to_response(std::string("404 Not Found"));
             resp.status = status::not_found;
         }
-        send_response(client_fd, resp);
-        close(client_fd);
-        return;
+        const bool is_head = (req.method == Method::HEAD);
+        const bool keep = want_ka && !response_forces_close(resp);
+        detail::maybe_compress(req, resp, is_head);
+        send_response(client_fd, resp, is_head, keep);
+        if (!keep) {
+            close(client_fd);
+            return false;
+        }
+        io_buf = std::move(leftover);
+        return true;
     }
 
     // WebSocket is checked first: a route may declare both, and an upgrade must not reach SSE.
     // Guards and global middleware run before the 101, so a refused upgrade stays HTTP.
     if (it->ws && is_ws_upgrade(req)) {
         // RFC 6455 §4.1 requires HTTP/1.1 and Host. Content-Length on an upgrade is a pipelined request.
-        if (req.http_version != "HTTP/1.1" || req.headers.get("host").empty() ||
-            req.headers.data.contains("content-length")) {
+        if (req.http_version != "HTTP/1.1" || req.headers.get_view("host").empty() ||
+            req.headers.has("content-length")) {
             send_response(client_fd, Response{.body = "Bad Request", .status = status::bad_request});
             close(client_fd);
-            return;
+            return false;
         }
         if (!ws_origin_allowed(req)) {
             send_response(client_fd, Response{.body = "Forbidden", .status = status::forbidden});
             close(client_fd);
-            return;
+            return false;
         }
-        if (req.headers.get("sec-websocket-version") != "13") {
+        if (req.headers.get_view("sec-websocket-version") != "13") {
             Response resp = to_response(std::string("Unsupported WebSocket version"));
             resp.status = Status{.code = 426, .text = "Upgrade Required"};
             resp.headers.data["Sec-WebSocket-Version"] = "13";
             send_response(client_fd, resp);
             close(client_fd);
-            return;
+            return false;
         }
         // Cap is checked before any thread or guard work, so floods can't exhaust threads.
         auto slot = ws::Slot::acquire();
@@ -1907,7 +2791,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             send_response(client_fd,
                           Response{.body = "Too many WebSocket connections", .status = status::service_unavailable});
             close(client_fd);
-            return;
+            return false;
         }
         try {
             revet::background::spawn([client_fd, slot = std::move(*slot), leftover = std::move(leftover),
@@ -1979,7 +2863,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             std::println(stderr, "WebSocket thread: unknown exception");
             close(client_fd);
         }
-        return;
+        return false;
     }
 
     // SSE — its own thread, so the pool isn't held for the connection's duration
@@ -1989,7 +2873,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             send_response(client_fd,
                           Response{.body = "Too many SSE connections", .status = status::service_unavailable});
             close(client_fd);
-            return;
+            return false;
         }
         try {
             revet::background::spawn([client_fd, slot = std::move(*slot), sse_fn = it->sse, guards = it->guards,
@@ -2049,7 +2933,7 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             std::println(stderr, "SSE thread: unknown exception");
             close(client_fd);
         }
-        return;
+        return false;
     }
 
     const bool is_head = (req.method == Method::HEAD);
@@ -2071,11 +2955,11 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
     if (async_h != nullptr) {
         const auto req_ptr = std::make_shared<const Request>(std::move(req));
         dispatch_async(req_ptr, *async_h, it->guards, [client_fd, req_ptr, is_head](Response resp) -> void {
-            detail::maybe_compress(*req_ptr, resp);
-            send_response(client_fd, resp, is_head);
+            detail::maybe_compress(*req_ptr, resp, is_head);
+            send_response(client_fd, resp, is_head, false);
             close(client_fd);
         });
-        return;
+        return false;
     }
 
     // Sync handlers
@@ -2116,9 +3000,216 @@ inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
             resp.status = status::internal_error;
         }
     }
-    detail::maybe_compress(req, resp);
-    send_response(client_fd, resp, is_head);
-    close(client_fd);
+    const bool keep = want_ka && !response_forces_close(resp);
+    detail::maybe_compress(req, resp, is_head);
+    send_response(client_fd, resp, is_head, keep);
+    if (!keep) {
+        close(client_fd);
+        return false;
+    }
+    io_buf = std::move(leftover);
+    return true;
+}
+
+#if defined(REVET_HAS_KQUEUE) || defined(REVET_HAS_EPOLL)
+struct ParkedConn {
+    int fd = -1;
+    std::string peer;
+    int req_num = 1;
+    std::chrono::steady_clock::time_point deadline{};
+};
+
+// Evented kqueue (macOS/BSD) / epoll (Linux) reactor for listeners and idle keep-alive sockets.
+// Idle connections never pin worker threads; workers are only dispatched when bytes are ready.
+class KeepAliveReactor {
+public:
+    static constexpr int kMaxKeepAliveReqs = 1000;
+    static constexpr int kIdleTimeoutSec = 15;
+    static constexpr std::size_t kMaxParkedConns = 4096;
+
+    KeepAliveReactor() {
+#if defined(REVET_HAS_KQUEUE)
+        ev_fd_ = ::kqueue();
+        if (ev_fd_ >= 0) {
+            (void)::fcntl(ev_fd_, F_SETFD, FD_CLOEXEC);
+        }
+#else
+        ev_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+#endif
+    }
+
+    ~KeepAliveReactor() {
+        if (ev_fd_ >= 0) {
+            ::close(ev_fd_);
+        }
+        const std::scoped_lock lk(mu_);
+        for (const auto& [fd, _] : parked_) {
+            ::close(fd);
+        }
+        parked_.clear();
+    }
+
+    KeepAliveReactor(const KeepAliveReactor&) = delete;
+    auto operator=(const KeepAliveReactor&) -> KeepAliveReactor& = delete;
+    KeepAliveReactor(KeepAliveReactor&&) = delete;
+    auto operator=(KeepAliveReactor&&) -> KeepAliveReactor& = delete;
+
+    [[nodiscard]] auto valid() const noexcept -> bool {
+        return ev_fd_ >= 0;
+    }
+
+    auto add_listener(int fd) const noexcept -> bool {
+#if defined(REVET_HAS_KQUEUE)
+        struct kevent ev {};
+        EV_SET(&ev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+        return ::kevent(ev_fd_, &ev, 1, nullptr, 0, nullptr) == 0;
+#else
+        epoll_event ev{};
+        ev.events = EPOLLIN;
+        ev.data.fd = fd;
+        return ::epoll_ctl(ev_fd_, EPOLL_CTL_ADD, fd, &ev) == 0;
+#endif
+    }
+
+    // Thread-safe: called from worker threads after finishing a keep-alive request.
+    void park(ParkedConn conn) {
+        const int fd = conn.fd;
+        {
+            const std::scoped_lock lk(mu_);
+            if (parked_.size() >= kMaxParkedConns && !parked_.contains(fd)) {
+                ::close(fd);
+                return;
+            }
+            parked_.insert_or_assign(fd, std::move(conn));
+        }
+        bool ok = false;
+#if defined(REVET_HAS_KQUEUE)
+        struct kevent ev {};
+        EV_SET(&ev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0,
+               reinterpret_cast<void*>(
+                   1)); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
+        ok = (::kevent(ev_fd_, &ev, 1, nullptr, 0, nullptr) == 0);
+#else
+        epoll_event ev{};
+        ev.events = EPOLLIN | EPOLLONESHOT | EPOLLRDHUP;
+        ev.data.fd = fd;
+        ok = (::epoll_ctl(ev_fd_, EPOLL_CTL_ADD, fd, &ev) == 0) ||
+             (errno == EEXIST && ::epoll_ctl(ev_fd_, EPOLL_CTL_MOD, fd, &ev) == 0);
+#endif
+        if (!ok) {
+            const std::scoped_lock lk(mu_);
+            if (parked_.erase(fd) > 0) {
+                ::close(fd);
+            }
+        }
+    }
+
+    auto take(int fd) -> std::optional<ParkedConn> {
+        const std::scoped_lock lk(mu_);
+        const auto it = parked_.find(fd);
+        if (it == parked_.end()) {
+            return std::nullopt;
+        }
+        ParkedConn out = std::move(it->second);
+        parked_.erase(it);
+        return out;
+    }
+
+    void sweep_expired(std::chrono::steady_clock::time_point now) {
+        std::vector<int> expired;
+        {
+            const std::scoped_lock lk(mu_);
+            for (auto it = parked_.begin(); it != parked_.end();) {
+                if (it->second.deadline <= now) {
+                    expired.push_back(it->first);
+                    it = parked_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (const int fd : expired) {
+            ::close(fd); // closing removes fd from kqueue/epoll automatically
+        }
+    }
+
+    [[nodiscard]] auto fd() const noexcept -> int {
+        return ev_fd_;
+    }
+
+private:
+    int ev_fd_ = -1;
+    std::mutex mu_;
+    std::unordered_map<int, ParkedConn> parked_;
+};
+
+inline void serve_client_reactor(ParkedConn conn, const std::vector<Route>& all_routes, KeepAliveReactor& reactor) {
+    std::string io_buf;
+    while (conn.req_num <= KeepAliveReactor::kMaxKeepAliveReqs) {
+        const bool allow_ka = (conn.req_num < KeepAliveReactor::kMaxKeepAliveReqs);
+        if (!handle_client_request(conn.fd, all_routes, &conn.peer, io_buf, allow_ka)) {
+            return;
+        }
+        ++conn.req_num;
+        if (!io_buf.empty()) {
+            continue;
+        }
+        conn.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(KeepAliveReactor::kIdleTimeoutSec);
+        reactor.park(std::move(conn));
+        return;
+    }
+    ::close(conn.fd);
+}
+#endif
+
+inline void serve_client_keepalive(int client_fd, const std::vector<Route>& all_routes, std::string peer,
+                                   std::atomic<int>& active_workers, int max_workers) {
+    struct ActiveGuard {
+        std::atomic<int>& count;
+        explicit ActiveGuard(std::atomic<int>& c) noexcept : count(c) {
+            count.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~ActiveGuard() {
+            count.fetch_sub(1, std::memory_order_relaxed);
+        }
+        ActiveGuard(const ActiveGuard&) = delete;
+        auto operator=(const ActiveGuard&) -> ActiveGuard& = delete;
+        ActiveGuard(ActiveGuard&&) = delete;
+        auto operator=(ActiveGuard&&) -> ActiveGuard& = delete;
+    };
+    const ActiveGuard guard(active_workers);
+
+    constexpr int kMaxKeepAliveReqs = 100;
+    std::string io_buf;
+    for (int req_num = 1; req_num <= kMaxKeepAliveReqs; ++req_num) {
+        const bool allow_ka = (req_num < kMaxKeepAliveReqs);
+        if (!handle_client_request(client_fd, all_routes, &peer, io_buf, allow_ka)) {
+            return;
+        }
+        if (!io_buf.empty()) {
+            continue;
+        }
+        // Adaptive idle timeout: 5s when spare worker threads exist, 5ms when all workers are busy
+        // so idle keep-alive sockets never starve newly accepted connections.
+        const int idle_ms = (active_workers.load(std::memory_order_relaxed) >= max_workers) ? 5 : 5000;
+        pollfd pfd{.fd = client_fd, .events = POLLIN, .revents = 0};
+        int prc = 0;
+        do {
+            prc = ::poll(&pfd, 1, idle_ms);
+        } while (prc < 0 && errno == EINTR);
+        if (prc <= 0 || (pfd.revents & POLLIN) == 0) { // NOLINT(*-signed-bitwise)
+            close(client_fd);
+            return;
+        }
+    }
+}
+
+} // namespace detail
+
+// One accepted connection (single-request mode; tests call this with a socketpair).
+inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
+    std::string io_buf;
+    (void)detail::handle_client_request(client_fd, all_routes, nullptr, io_buf, false);
 }
 
 inline void listen(const std::vector<Route>& all_routes) {
@@ -2140,6 +3231,12 @@ inline void listen(const std::vector<Route>& all_routes) {
     detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
     detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
 
+    // Pre-warm the compiled RouteIndex once before accepting traffic.
+    {
+        ParamMap dummy;
+        (void)find_route(all_routes, "/", dummy);
+    }
+
     auto listen_on = [&](const std::string& address) -> pollfd {
         const auto fd = detail::open_listener(address, cfg.port);
         if (!fd) {
@@ -2155,6 +3252,115 @@ inline void listen(const std::vector<Route>& all_routes) {
                  cfg.port, cfg.binds.empty() ? std::string("every interface") : std::format("{}", cfg.binds), rthreads,
                  ithreads);
 
+#if defined(REVET_HAS_KQUEUE) || defined(REVET_HAS_EPOLL)
+    detail::KeepAliveReactor reactor;
+    if (reactor.valid()) {
+        std::vector<int> listener_fds;
+        listener_fds.reserve(listeners.size());
+        for (const auto& l : listeners) {
+            (void)reactor.add_listener(l.fd);
+            listener_fds.push_back(l.fd);
+        }
+        const auto is_listener = [&listener_fds](int fd) noexcept -> bool {
+            return std::ranges::contains(listener_fds, fd);
+        };
+        const auto accept_one = [&](int lfd) -> void {
+            sockaddr_storage peer_ss{};
+            socklen_t peer_len = sizeof(peer_ss);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            const int client_fd = accept(lfd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
+            if (client_fd < 0) {
+                return;
+            }
+            const int nodelay = 1;
+            (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+            const int timeout_sec = config::socket_timeout_sec();
+            if (timeout_sec > 0) {
+                timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
+                setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+            }
+            const int init_timeout = timeout_sec > 0 ? timeout_sec : detail::KeepAliveReactor::kIdleTimeoutSec;
+            reactor.park(detail::ParkedConn{
+                .fd = client_fd,
+                .peer = detail::format_sockaddr(peer_ss),
+                .req_num = 1,
+                .deadline = std::chrono::steady_clock::now() + std::chrono::seconds(init_timeout),
+            });
+        };
+
+        auto next_sweep = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+#if defined(REVET_HAS_KQUEUE)
+        std::array<struct kevent, 64> events{};
+        const timespec ts{.tv_sec = 0, .tv_nsec = 250'000'000L};
+        while (true) {
+            const int n = ::kevent(reactor.fd(), nullptr, 0, events.data(), static_cast<int>(events.size()), &ts);
+            if (n > 0) {
+                for (int i = 0; i < n; ++i) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                    const auto& ev = events[static_cast<std::size_t>(i)];
+                    const int fd = static_cast<int>(ev.ident);
+                    if (ev.udata == nullptr && is_listener(fd)) {
+                        accept_one(fd);
+                        continue;
+                    }
+                    auto conn = reactor.take(fd);
+                    if (!conn) {
+                        continue;
+                    }
+                    // Peer cleanly closed with zero buffered bytes: close directly without waking a worker.
+                    if ((ev.flags & EV_EOF) != 0 && ev.data == 0) { // NOLINT(*-signed-bitwise)
+                        ::close(conn->fd);
+                        continue;
+                    }
+                    detail::request_pool()->submit([c = std::move(*conn), &all_routes, &reactor]() mutable -> void {
+                        detail::serve_client_reactor(std::move(c), all_routes, reactor);
+                    });
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_sweep) {
+                reactor.sweep_expired(now);
+                next_sweep = now + std::chrono::milliseconds(250);
+            }
+        }
+#else
+        std::array<epoll_event, 64> events{};
+        while (true) {
+            const int n = ::epoll_wait(reactor.fd(), events.data(), static_cast<int>(events.size()), 250);
+            if (n > 0) {
+                for (int i = 0; i < n; ++i) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+                    const auto& ev = events[static_cast<std::size_t>(i)];
+                    const int fd = ev.data.fd;
+                    if (is_listener(fd)) {
+                        accept_one(fd);
+                        continue;
+                    }
+                    auto conn = reactor.take(fd);
+                    if (!conn) {
+                        continue;
+                    }
+                    if ((ev.events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0 && (ev.events & EPOLLIN) == 0) {
+                        ::close(conn->fd);
+                        continue;
+                    }
+                    detail::request_pool()->submit([c = std::move(*conn), &all_routes, &reactor]() mutable -> void {
+                        detail::serve_client_reactor(std::move(c), all_routes, reactor);
+                    });
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= next_sweep) {
+                reactor.sweep_expired(now);
+                next_sweep = now + std::chrono::milliseconds(250);
+            }
+        }
+#endif
+    }
+#endif
+
+    std::atomic<int> active_workers{0};
     while (true) {
         if (poll(listeners.data(), static_cast<nfds_t>(listeners.size()), -1) <= 0) {
             continue;
@@ -2163,17 +3369,26 @@ inline void listen(const std::vector<Route>& all_routes) {
                                         // POSIX poll flags are int.
                                         return (l.revents & POLLIN) != 0; // NOLINT(*-signed-bitwise)
                                     })) {
-            const int client_fd = accept(listener.fd, nullptr, nullptr);
+            sockaddr_storage peer_ss{};
+            socklen_t peer_len = sizeof(peer_ss);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            const int client_fd = accept(listener.fd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
             if (client_fd < 0) {
                 continue;
             }
+            const int nodelay = 1;
+            (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
             if (const int timeout_sec = config::socket_timeout_sec(); timeout_sec > 0) {
                 timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
                 setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             }
+            std::string peer = detail::format_sockaddr(peer_ss);
 
-            detail::request_pool()->submit([client_fd, &all_routes] -> void { on_client(client_fd, all_routes); });
+            detail::request_pool()->submit(
+                [client_fd, &all_routes, peer = std::move(peer), &active_workers, rthreads]() mutable -> void {
+                    detail::serve_client_keepalive(client_fd, all_routes, std::move(peer), active_workers, rthreads);
+                });
         }
     }
 }

@@ -22,7 +22,7 @@ namespace ui {
 
 namespace detail {
 inline auto cls(std::string_view name) -> html::Node {
-    return html::Node{html::raw_tag{}, std::format(" .{}", name)};
+    return html::Node{html::raw_tag{}, html::detail::make_class_token(name)};
 }
 
 // Restricts an ID used inside CSS selectors (#id) to safe identifier characters.
@@ -86,17 +86,13 @@ inline const html::Node scroll_anim{html::raw_tag{}, " .ui-scroll-anim"};
 // ui::toggle("id", "Label", content) — native <details>/<summary>, zero JS.
 
 inline auto toggle(std::string_view id, std::string_view label, html::Node content) -> html::Node {
-    const auto fid = std::format("uitgl-{}", id);
-    return html::details{
-        html::attr.id(fid),
-        detail::cls("ui-tgl-wrap"),
-        html::summary{
-            detail::cls("ui-tgl-btn"),
-            label,
-            html::span{detail::cls("ui-tgl-arrow"), html::attr.aria("hidden", "true"), html::raw("&#x203A;")},
-        },
-        html::div{detail::cls("ui-tgl-body"), std::move(content)},
-    };
+    html::Buf b(192 + id.size() + label.size() + content.str.size());
+    b.raw("<details id=\"uitgl-").text(id).raw("\" class=\"ui-tgl-wrap\"><summary class=\"ui-tgl-btn\">");
+    b.text(label);
+    b.raw("<span class=\"ui-tgl-arrow\" aria-hidden=\"true\">&#x203A;</span></summary><div class=\"ui-tgl-body\">");
+    b.raw(content.str);
+    b.raw("</div></details>");
+    return std::move(b).node();
 }
 
 // ── accordion ─────────────────────────────────────────────────────────────────
@@ -108,15 +104,23 @@ struct accordion_item {
 };
 
 inline auto accordion(std::initializer_list<accordion_item> items, std::string_view group_name = "") -> html::Node {
-    html::Node children;
+    std::size_t est = 64;
     for (const auto& item : items) {
-        children = std::move(children) + html::details{
-                                             group_name.empty() ? html::Node{} : html::attr.name(group_name),
-                                             html::summary{item.title},
-                                             html::div{detail::cls("ui-acc-body"), item.body},
-                                         };
+        est += 96 + group_name.size() + item.title.size() + item.body.str.size();
     }
-    return html::div{detail::cls("ui-acc-wrap"), std::move(children)};
+    html::Buf b(est);
+    b.raw("<div class=\"ui-acc-wrap\">");
+    for (const auto& item : items) {
+        b.raw("<details");
+        if (!group_name.empty()) {
+            b.attr_unchecked("name", group_name);
+        }
+        b.raw("><summary>").text(item.title).raw("</summary><div class=\"ui-acc-body\">");
+        b.raw(item.body.str);
+        b.raw("</div></details>");
+    }
+    b.raw("</div>");
+    return std::move(b).node();
 }
 
 // ── modal ─────────────────────────────────────────────────────────────────────
@@ -125,28 +129,19 @@ inline auto accordion(std::initializer_list<accordion_item> items, std::string_v
 // showModal() handles top-layer, focus trap, inert background, Escape, and light-dismiss.
 
 inline auto modal(std::string_view id, html::Node trigger, html::Node body) -> html::Node {
-    const auto sid = std::string(id);
-    return html::raw("") +
-           html::button{
-               html::attr.type("button"),   html::attr.commandfor(sid), html::attr.command("show-modal"),
-               detail::cls("ui-modal-btn"), std::move(trigger),
-           } +
-           html::dialog{
-               html::attr.id(sid),
-               html::attr.closedby("any"),
-               detail::cls("ui-modal"),
-               std::move(body),
-               html::div{
-                   detail::cls("ui-modal-close"),
-                   html::button{
-                       html::attr.type("button"),
-                       html::attr.commandfor(sid),
-                       html::attr.command("close"),
-                       detail::cls("ui-modal-btn"),
-                       "Close",
-                   },
-               },
-           };
+    html::Buf b(256 + (id.size() * 3) + trigger.str.size() + body.str.size());
+    b.raw("<button type=\"button\"")
+        .attr_unchecked("commandfor", id)
+        .raw(" command=\"show-modal\" class=\"ui-modal-btn\">")
+        .raw(trigger.str)
+        .raw("</button><dialog")
+        .id(id)
+        .raw(" closedby=\"any\" class=\"ui-modal\">")
+        .raw(body.str)
+        .raw("<div class=\"ui-modal-close\"><button type=\"button\"")
+        .attr_unchecked("commandfor", id)
+        .raw(" command=\"close\" class=\"ui-modal-btn\">Close</button></div></dialog>");
+    return std::move(b).node();
 }
 
 // ── dropdown ──────────────────────────────────────────────────────────────────
@@ -155,21 +150,33 @@ inline auto modal(std::string_view id, html::Node trigger, html::Node body) -> h
 // light-dismiss, and Escape with zero JS and no checkbox/backdrop hacks.
 
 inline auto dropdown_item(std::string_view label, std::string_view href = "") -> html::Node {
+    html::Buf b(80 + label.size() + href.size());
     if (!href.empty()) {
-        return html::a{html::attr.href(href), detail::cls("ui-dd-item"), label};
+        b.raw("<a").href(href).raw(" class=\"ui-dd-item\">").text(label).raw("</a>");
+    } else {
+        b.raw("<button type=\"button\" class=\"ui-dd-item\">").text(label).raw("</button>");
     }
-    return html::button{html::attr.type("button"), detail::cls("ui-dd-item"), label};
+    return std::move(b).node();
 }
 
 inline auto dropdown(html::Node trigger, html::Node items, std::string_view id = "dd") -> html::Node {
     static std::atomic<int> counter{0};
-    const auto fid = std::format("{}-{}", id, counter++);
-    return html::div{
-        detail::cls("ui-dd-wrap"),
-        html::button{html::attr.type("button"), detail::cls("ui-dd-trigger"), html::attr.popovertarget(fid),
-                     std::move(trigger)},
-        html::div{html::attr.id(fid), html::attr.popover("auto"), detail::cls("ui-dd-menu"), std::move(items)},
-    };
+    const int seq = counter.fetch_add(1, std::memory_order_relaxed);
+    html::Buf b(192 + (id.size() * 2) + trigger.str.size() + items.str.size());
+    b.raw("<div class=\"ui-dd-wrap\"><button type=\"button\" class=\"ui-dd-trigger\" popovertarget=\"")
+        .text(id)
+        .raw("-")
+        .text(seq)
+        .raw("\">")
+        .raw(trigger.str)
+        .raw("</button><div id=\"")
+        .text(id)
+        .raw("-")
+        .text(seq)
+        .raw("\" popover=\"auto\" class=\"ui-dd-menu\">")
+        .raw(items.str)
+        .raw("</div></div>");
+    return std::move(b).node();
 }
 
 // ── tabs ──────────────────────────────────────────────────────────────────────
@@ -185,59 +192,113 @@ struct tab_item {
 
 inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items) -> html::Node {
     const auto safe_base = detail::sanitize_css_ident(base_id);
-    std::string inst_css;
-    html::Node nav_nodes;
-    html::Node panel_nodes;
+    std::size_t est = 128;
+    for (const auto& item : items) {
+        est += 220 + (safe_base.size() * 4) + (item.id.size() * 4) + item.label.size() + item.content.str.size();
+    }
+    html::Buf b(est);
+    std::string safe_item;
+    safe_item.reserve(32);
+
+    b.raw("<style>");
+    for (const auto& item : items) {
+        safe_item.clear();
+        for (const char c : item.id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                safe_item.push_back(c);
+            }
+        }
+        b.raw("body:has(#")
+            .raw(safe_base)
+            .raw("-")
+            .raw(safe_item)
+            .raw(":checked) #uitabp-")
+            .raw(safe_base)
+            .raw("-")
+            .raw(safe_item)
+            .raw("{display:block}");
+    }
+    b.raw("</style><div class=\"ui-tab-wrap\"><div role=\"tablist\" class=\"ui-tab-nav\">");
     bool first = true;
     for (const auto& item : items) {
-        const auto safe_item = detail::sanitize_css_ident(item.id);
-        const auto fid = std::format("{}-{}", safe_base, safe_item);
-        const auto panel_id = std::format("uitabp-{}", fid);
-        inst_css += std::format("body:has(#{}:checked) #{}{{display:block}}", fid, panel_id);
-        nav_nodes = std::move(nav_nodes) +
-                    html::input{
-                        html::attr.type("radio"),
-                        html::attr.name(safe_base),
-                        html::attr.id(fid),
-                        detail::cls("ui-tab-radio"),
-                        (first ? html::attr.checked() : html::Node{}),
-                    } +
-                    html::label{html::attr.for_(fid), detail::cls("ui-tab-label"), item.label};
-        panel_nodes = std::move(panel_nodes) + html::div{html::attr.id(panel_id), html::attr.role("tabpanel"),
-                                                         detail::cls("ui-tab-panel"), item.content};
-        first = false;
+        safe_item.clear();
+        for (const char c : item.id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                safe_item.push_back(c);
+            }
+        }
+        b.raw("<input type=\"radio\" name=\"")
+            .raw(safe_base)
+            .raw("\" id=\"")
+            .raw(safe_base)
+            .raw("-")
+            .raw(safe_item)
+            .raw("\" class=\"ui-tab-radio\"");
+        if (first) {
+            b.raw(" checked");
+            first = false;
+        }
+        b.raw("><label for=\"")
+            .raw(safe_base)
+            .raw("-")
+            .raw(safe_item)
+            .raw("\" class=\"ui-tab-label\">")
+            .text(item.label)
+            .raw("</label>");
     }
-    return html::style{html::raw(inst_css)} +
-           html::div{
-               detail::cls("ui-tab-wrap"),
-               html::div{html::attr.role("tablist"), detail::cls("ui-tab-nav"), std::move(nav_nodes)},
-               std::move(panel_nodes),
-           };
+    b.raw("</div>");
+    for (const auto& item : items) {
+        safe_item.clear();
+        for (const char c : item.id) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+                safe_item.push_back(c);
+            }
+        }
+        b.raw("<div id=\"uitabp-")
+            .raw(safe_base)
+            .raw("-")
+            .raw(safe_item)
+            .raw("\" role=\"tabpanel\" class=\"ui-tab-panel\">")
+            .raw(item.content.str)
+            .raw("</div>");
+    }
+    b.raw("</div>");
+    return std::move(b).node();
 }
 
 // ── tooltip ───────────────────────────────────────────────────────────────────
 // ui::tooltip(trigger_node, "Tooltip text")
 
 inline auto tooltip(html::Node trigger, std::string_view tip) -> html::Node {
-    return html::span{
-        detail::cls("ui-tip-wrap"),
-        std::move(trigger),
-        html::span{html::attr.role("tooltip"), detail::cls("ui-tip-text"), tip},
-    };
+    html::Buf b(96 + trigger.str.size() + tip.size());
+    b.raw("<span class=\"ui-tip-wrap\">")
+        .raw(trigger.str)
+        .raw("<span role=\"tooltip\" class=\"ui-tip-text\">")
+        .text(tip)
+        .raw("</span></span>");
+    return std::move(b).node();
 }
 
 // ── carousel ──────────────────────────────────────────────────────────────────
 // ui::carousel({node1, node2, node3})
 
 inline auto carousel_item(html::Node content) -> html::Node {
-    return html::div{detail::cls("ui-car-item"), std::move(content)};
+    html::Buf b(36 + content.str.size());
+    b.raw("<div class=\"ui-car-item\">").raw(content.str).raw("</div>");
+    return std::move(b).node();
 }
 inline auto carousel(std::initializer_list<html::Node> items) -> html::Node {
-    return html::div{
-        detail::cls("ui-car-wrap"),
-        std::ranges::fold_left(items, html::Node{}, [](html::Node acc, const html::Node& item) -> html::Node {
-            return std::move(acc) + carousel_item(item);
-        })};
+    std::size_t est = 36;
+    for (const auto& item : items) {
+        est += 36 + item.str.size();
+    }
+    html::Buf b(est);
+    b.raw("<div class=\"ui-car-wrap\">");
+    for (const auto& item : items) {
+        b.raw("<div class=\"ui-car-item\">").raw(item.str).raw("</div>");
+    }
+    b.raw("</div>");
+    return std::move(b).node();
 }
 inline auto carousel(html::Node items) -> html::Node {
     return html::div{detail::cls("ui-car-wrap"), std::move(items)};

@@ -27,35 +27,50 @@
 namespace web::otp {
 
 inline auto base32_decode(std::string_view text) -> std::string {
+    // 0..31 = valid symbol, 0xFE = whitespace, 0xFD = '=', 0xFF = invalid
+    static constexpr std::array<std::uint8_t, 256> kDec = [] constexpr -> std::array<std::uint8_t, 256> {
+        std::array<std::uint8_t, 256> t{};
+        t.fill(0xFFU);
+        for (unsigned c = 'A'; c <= 'Z'; ++c) {
+            t[c] = static_cast<std::uint8_t>(c - 'A');
+        }
+        for (unsigned c = 'a'; c <= 'z'; ++c) {
+            t[c] = static_cast<std::uint8_t>(c - 'a');
+        }
+        for (unsigned c = '2'; c <= '7'; ++c) {
+            t[c] = static_cast<std::uint8_t>((c - '2') + 26);
+        }
+        t[static_cast<unsigned>(' ')] = 0xFEU;
+        t[static_cast<unsigned>('\t')] = 0xFEU;
+        t[static_cast<unsigned>('\r')] = 0xFEU;
+        t[static_cast<unsigned>('\n')] = 0xFEU;
+        t[static_cast<unsigned>('=')] = 0xFDU;
+        return t;
+    }();
     std::string out;
+    out.reserve((text.size() * 5) / 8);
     std::uint32_t buffer = 0;
     int bits = 0;
     bool seen_padding = false;
     for (const char raw : text) {
-        if (raw == ' ' || raw == '\t' || raw == '\r' || raw == '\n') {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        const std::uint8_t v = kDec[static_cast<unsigned char>(raw)];
+        if (v < 32U) {
+            if (seen_padding) {
+                return {};
+            }
+            buffer = (buffer << 5U) | v;
+            bits += 5;
+            if (bits >= 8) {
+                bits -= 8;
+                out.push_back(static_cast<char>((buffer >> static_cast<unsigned>(bits)) & 0xFFU));
+            }
+        } else if (v == 0xFEU) {
             continue;
-        }
-        if (raw == '=') {
+        } else if (v == 0xFDU) {
             seen_padding = true;
-            continue;
-        }
-        if (seen_padding) {
-            return {};
-        }
-        const char c = (raw >= 'a' && raw <= 'z') ? static_cast<char>(raw - 'a' + 'A') : raw;
-        std::uint32_t value = 0;
-        if (c >= 'A' && c <= 'Z') {
-            value = static_cast<std::uint32_t>(c - 'A');
-        } else if (c >= '2' && c <= '7') {
-            value = static_cast<std::uint32_t>(c - '2') + 26;
         } else {
             return {};
-        }
-        buffer = (buffer << 5U) | value;
-        bits += 5;
-        if (bits >= 8) {
-            bits -= 8;
-            out += static_cast<char>((buffer >> static_cast<unsigned>(bits)) & 0xFFU);
         }
     }
     return out;
@@ -64,20 +79,50 @@ inline auto base32_decode(std::string_view text) -> std::string {
 // RFC 4648 base32 without padding, as authenticator apps expect in otpauth:// URLs.
 inline auto base32_encode(std::string_view bytes) -> std::string {
     static constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    const std::size_t n = bytes.size();
+    if (n == 0) {
+        return {};
+    }
+    const std::size_t out_len = ((n * 8) + 4) / 5;
     std::string out;
-    std::uint32_t buffer = 0;
-    int bits = 0;
-    for (const char ch : bytes) {
-        buffer = (buffer << 8U) | static_cast<std::uint8_t>(ch);
-        bits += 8;
-        while (bits >= 5) {
-            bits -= 5;
-            out += alphabet.at((buffer >> static_cast<unsigned>(bits)) & 0x1FU);
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+    out.resize_and_overwrite(out_len, [&](char* dst, std::size_t /*cap*/) noexcept -> std::size_t {
+        char* p = dst;
+        std::size_t i = 0;
+        while (i + 5 <= n) {
+            const auto b0 = static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i]));
+            const auto b1 = static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i + 1]));
+            const auto b2 = static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i + 2]));
+            const auto b3 = static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i + 3]));
+            const auto b4 = static_cast<std::uint64_t>(static_cast<unsigned char>(bytes[i + 4]));
+            const std::uint64_t v = (b0 << 32U) | (b1 << 24U) | (b2 << 16U) | (b3 << 8U) | b4;
+            p[0] = alphabet[(v >> 35U) & 0x1FU];
+            p[1] = alphabet[(v >> 30U) & 0x1FU];
+            p[2] = alphabet[(v >> 25U) & 0x1FU];
+            p[3] = alphabet[(v >> 20U) & 0x1FU];
+            p[4] = alphabet[(v >> 15U) & 0x1FU];
+            p[5] = alphabet[(v >> 10U) & 0x1FU];
+            p[6] = alphabet[(v >> 5U) & 0x1FU];
+            p[7] = alphabet[v & 0x1FU];
+            p += 8;
+            i += 5;
         }
-    }
-    if (bits > 0) {
-        out += alphabet.at((buffer << static_cast<unsigned>(5 - bits)) & 0x1FU);
-    }
+        std::uint32_t buffer = 0;
+        int bits = 0;
+        for (; i < n; ++i) {
+            buffer = (buffer << 8U) | static_cast<unsigned char>(bytes[i]);
+            bits += 8;
+            while (bits >= 5) {
+                bits -= 5;
+                *p++ = alphabet[(buffer >> static_cast<unsigned>(bits)) & 0x1FU];
+            }
+        }
+        if (bits > 0) {
+            *p++ = alphabet[(buffer << static_cast<unsigned>(5 - bits)) & 0x1FU];
+        }
+        return static_cast<std::size_t>(p - dst);
+    });
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
     return out;
 }
 
@@ -94,18 +139,27 @@ inline auto code(std::string_view secret, std::uint64_t counter) -> std::string 
     if (secret.empty()) {
         return {};
     }
-    std::string message(8, '\0');
+    std::array<char, 8> message{};
     for (int i = 7; i >= 0; --i) {
-        message.at(static_cast<std::size_t>(i)) = static_cast<char>(counter & 0xFFU);
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        message[static_cast<std::size_t>(i)] = static_cast<char>(counter & 0xFFU);
         counter >>= 8U;
     }
-    const auto mac = hash::hmac_sha1(std::string(secret), message);
-    const std::size_t offset = mac.at(19) & 0x0FU;
-    const std::uint32_t value = ((static_cast<std::uint32_t>(mac.at(offset)) & 0x7FU) << 24U) |
-                                (static_cast<std::uint32_t>(mac.at(offset + 1)) << 16U) |
-                                (static_cast<std::uint32_t>(mac.at(offset + 2)) << 8U) |
-                                static_cast<std::uint32_t>(mac.at(offset + 3));
-    return std::format("{:06}", value % 1000000);
+    const auto mac = hash::hmac_sha1(secret, std::string_view(message.data(), message.size()));
+    const std::size_t offset = mac[19] & 0x0FU;
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index)
+    const std::uint32_t value = ((static_cast<std::uint32_t>(mac[offset]) & 0x7FU) << 24U) |
+                                (static_cast<std::uint32_t>(mac[offset + 1]) << 16U) |
+                                (static_cast<std::uint32_t>(mac[offset + 2]) << 8U) |
+                                static_cast<std::uint32_t>(mac[offset + 3]);
+    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index)
+    std::uint32_t digits = value % 1'000'000U;
+    std::string out(6, '0');
+    for (int i = 5; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = static_cast<char>('0' + (digits % 10U));
+        digits /= 10U;
+    }
+    return out;
 }
 
 // The step `code` matches, allowing one step of clock drift either way; 0 if none.

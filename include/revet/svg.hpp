@@ -7,14 +7,24 @@ namespace svg {
 // follows it nests inside. So leaves always self-close.
 template<html::fixed_string Tag>
 struct leaf : html::Node {
-    leaf(std::initializer_list<html::Node> c = {})
-        : html::Node{html::raw_tag{}, html::detail::self_closing_tag(Tag.value.data(), c)} {}
+    static constexpr std::string_view kTagName{Tag.value.data(), Tag.value.size() - 1};
+
+    constexpr leaf(std::initializer_list<html::Node> c = {})
+        : html::Node{html::raw_tag{}, html::detail::self_closing_tag(kTagName, c)} {}
 
     template<typename... Args>
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, the svg DSL builds nodes and attributes from plain
     // values
-    leaf(Args&&... args) : leaf({html::Node(std::forward<Args>(args))...}) {}
+    constexpr leaf(Args&&... args) : html::Node{html::raw_tag{}, build_variadic(std::forward<Args>(args)...)} {}
     // NOLINTEND(*-explicit-constructor)
+
+private:
+    template<typename... Args>
+    static constexpr auto build_variadic(Args&&... args) -> std::string {
+        const std::array<html::detail::NodeView, sizeof...(Args)> views{
+            html::detail::NodeView(std::forward<Args>(args))...};
+        return html::detail::empty_tag_impl<true>(kTagName, views);
+    }
 };
 
 // ── Attribute helpers ─────────────────────────────────────────────────────────
@@ -25,144 +35,157 @@ struct attr_t {
 
     // Presentation
     [[nodiscard]] constexpr auto fill(const html::attr_value& v) const {
-        return (*this)("fill", v);
+        return html::attr.unchecked("fill", v.s);
     }
     [[nodiscard]] constexpr auto stroke(const html::attr_value& v) const {
-        return (*this)("stroke", v);
+        return html::attr.unchecked("stroke", v.s);
     }
     [[nodiscard]] constexpr auto stroke_width(const html::attr_value& v) const {
-        return (*this)("stroke-width", v);
+        return html::attr.unchecked("stroke-width", v.s);
     }
     [[nodiscard]] constexpr auto stroke_linecap(const html::attr_value& v) const {
-        return (*this)("stroke-linecap", v);
+        return html::attr.unchecked("stroke-linecap", v.s);
     }
     [[nodiscard]] constexpr auto stroke_linejoin(const html::attr_value& v) const {
-        return (*this)("stroke-linejoin", v);
+        return html::attr.unchecked("stroke-linejoin", v.s);
     }
     [[nodiscard]] constexpr auto fill_rule(const html::attr_value& v) const {
-        return (*this)("fill-rule", v);
+        return html::attr.unchecked("fill-rule", v.s);
     }
     [[nodiscard]] constexpr auto opacity(const html::attr_value& v) const {
-        return (*this)("opacity", v);
+        return html::attr.unchecked("opacity", v.s);
     }
 
     // Dimensions & position
     [[nodiscard]] constexpr auto width(const html::attr_value& v) const {
-        return (*this)("width", v);
+        return html::attr.unchecked("width", v.s);
     }
     [[nodiscard]] constexpr auto height(const html::attr_value& v) const {
-        return (*this)("height", v);
+        return html::attr.unchecked("height", v.s);
     }
     [[nodiscard]] constexpr auto x(const html::attr_value& v) const {
-        return (*this)("x", v);
+        return html::attr.unchecked("x", v.s);
     }
     [[nodiscard]] constexpr auto y(const html::attr_value& v) const {
-        return (*this)("y", v);
+        return html::attr.unchecked("y", v.s);
     }
     [[nodiscard]] constexpr auto rx(const html::attr_value& v) const {
-        return (*this)("rx", v);
+        return html::attr.unchecked("rx", v.s);
     }
     [[nodiscard]] constexpr auto ry(const html::attr_value& v) const {
-        return (*this)("ry", v);
+        return html::attr.unchecked("ry", v.s);
     }
     [[nodiscard]] constexpr auto cx(const html::attr_value& v) const {
-        return (*this)("cx", v);
+        return html::attr.unchecked("cx", v.s);
     }
     [[nodiscard]] constexpr auto cy(const html::attr_value& v) const {
-        return (*this)("cy", v);
+        return html::attr.unchecked("cy", v.s);
     }
     [[nodiscard]] constexpr auto r(const html::attr_value& v) const {
-        return (*this)("r", v);
+        return html::attr.unchecked("r", v.s);
     }
     [[nodiscard]] constexpr auto x1(const html::attr_value& v) const {
-        return (*this)("x1", v);
+        return html::attr.unchecked("x1", v.s);
     }
     [[nodiscard]] constexpr auto y1(const html::attr_value& v) const {
-        return (*this)("y1", v);
+        return html::attr.unchecked("y1", v.s);
     }
     [[nodiscard]] constexpr auto x2(const html::attr_value& v) const {
-        return (*this)("x2", v);
+        return html::attr.unchecked("x2", v.s);
     }
     [[nodiscard]] constexpr auto y2(const html::attr_value& v) const {
-        return (*this)("y2", v);
+        return html::attr.unchecked("y2", v.s);
     }
 
     // Path & shape data
     [[nodiscard]] constexpr auto d(const html::attr_value& v) const {
-        return (*this)("d", v);
+        return html::attr.unchecked("d", v.s);
     }
     [[nodiscard]] constexpr auto points(const html::attr_value& v) const {
-        return (*this)("points", v);
+        return html::attr.unchecked("points", v.s);
     }
 
     // Viewport & transform
     [[nodiscard]] constexpr auto viewBox(const html::attr_value& v) const {
-        return (*this)("viewBox", v);
+        return html::attr.unchecked("viewBox", v.s);
     }
     [[nodiscard]] constexpr auto transform(const html::attr_value& v) const {
-        return (*this)("transform", v);
+        return html::attr.unchecked("transform", v.s);
     }
     [[nodiscard]] constexpr auto preserveAspectRatio(const html::attr_value& v) const {
-        return (*this)("preserveAspectRatio", v);
+        return html::attr.unchecked("preserveAspectRatio", v.s);
     }
 
     // Gradient
     [[nodiscard]] constexpr auto offset(const html::attr_value& v) const {
-        return (*this)("offset", v);
+        return html::attr.unchecked("offset", v.s);
     }
     [[nodiscard]] constexpr auto stop_color(const html::attr_value& v) const {
-        return (*this)("stop-color", v);
+        return html::attr.unchecked("stop-color", v.s);
     }
     [[nodiscard]] constexpr auto stop_opacity(const html::attr_value& v) const {
-        return (*this)("stop-opacity", v);
+        return html::attr.unchecked("stop-opacity", v.s);
     }
     [[nodiscard]] constexpr auto gradientUnits(const html::attr_value& v) const {
-        return (*this)("gradientUnits", v);
+        return html::attr.unchecked("gradientUnits", v.s);
     }
 
     // General
     [[nodiscard]] constexpr auto id(const html::attr_value& v) const {
-        return (*this)("id", v);
+        return html::attr.unchecked("id", v.s);
     }
     [[nodiscard]] constexpr auto class_(const html::attr_value& v) const {
-        return (*this)("class", v);
+        return html::attr.unchecked("class", v.s);
     }
     [[nodiscard]] constexpr auto style(const html::attr_value& v) const {
-        return (*this)("style", v);
+        return html::attr.unchecked("style", v.s);
     }
     [[nodiscard]] auto href(const html::attr_value& v) const {
-        return (*this)("href", sanitize::safe_url(v.s));
+        return html::attr.unchecked("href", sanitize::safe_url_view(v.s));
     }
     [[nodiscard]] constexpr auto aria_label(const html::attr_value& v) const {
-        return (*this)("aria-label", v);
+        return html::attr.unchecked("aria-label", v.s);
     }
     [[nodiscard]] constexpr auto xmlns(const html::attr_value& v) const {
-        return (*this)("xmlns", v);
+        return html::attr.unchecked("xmlns", v.s);
     }
     [[nodiscard]] constexpr auto vector_effect(const html::attr_value& v) const {
-        return (*this)("vector-effect", v);
+        return html::attr.unchecked("vector-effect", v.s);
     }
     [[nodiscard]] constexpr auto stroke_dasharray(const html::attr_value& v) const {
-        return (*this)("stroke-dasharray", v);
+        return html::attr.unchecked("stroke-dasharray", v.s);
     }
     [[nodiscard]] constexpr auto stroke_opacity(const html::attr_value& v) const {
-        return (*this)("stroke-opacity", v);
+        return html::attr.unchecked("stroke-opacity", v.s);
     }
     [[nodiscard]] constexpr auto fill_opacity(const html::attr_value& v) const {
-        return (*this)("fill-opacity", v);
+        return html::attr.unchecked("fill-opacity", v.s);
     }
     [[nodiscard]] constexpr auto text_anchor(const html::attr_value& v) const {
-        return (*this)("text-anchor", v);
+        return html::attr.unchecked("text-anchor", v.s);
     }
     [[nodiscard]] constexpr auto role(const html::attr_value& v) const {
-        return (*this)("role", v);
+        return html::attr.unchecked("role", v.s);
     }
     // viewBox="0 0 w h"
     [[nodiscard]] auto viewbox(double w, double h) const {
-        return (*this)("viewBox", std::format("0 0 {} {}", html::num(w), html::num(h)));
+        std::string s = "0 0 ";
+        html::append_num(s, w);
+        s.push_back(' ');
+        html::append_num(s, h);
+        return html::attr.unchecked("viewBox", s);
     }
     [[nodiscard]] auto viewbox(double x, double y, double w, double h) const {
-        return (*this)("viewBox", std::format("{} {} {} {}", html::num(x), html::num(y), html::num(w), html::num(h)));
+        std::string s;
+        s.reserve(32);
+        html::append_num(s, x);
+        s.push_back(' ');
+        html::append_num(s, y);
+        s.push_back(' ');
+        html::append_num(s, w);
+        s.push_back(' ');
+        html::append_num(s, h);
+        return html::attr.unchecked("viewBox", s);
     }
 };
 
@@ -203,6 +226,9 @@ public:
     // Moves to the first point, then lines through the rest. Empty input adds nothing.
     template<std::ranges::range Points>
     auto polyline(const Points& pts) -> path_data& {
+        if constexpr (std::ranges::sized_range<Points>) {
+            d_.reserve(d_.size() + (std::ranges::size(pts) * 14));
+        }
         bool first = true;
         for (const auto& [x, y] : pts) {
             first ? move(x, y) : line(x, y);
@@ -231,7 +257,7 @@ private:
             if (!first) {
                 d_ += ',';
             }
-            d_ += html::num(a, decimals_);
+            html::append_num(d_, a, decimals_);
             first = false;
         }
         return *this;
@@ -244,13 +270,16 @@ private:
 template<std::ranges::range Points>
 auto points(const Points& pts, int decimals = 1) -> std::string {
     std::string out;
+    if constexpr (std::ranges::sized_range<Points>) {
+        out.reserve(std::ranges::size(pts) * 14);
+    }
     for (const auto& [x, y] : pts) {
         if (!out.empty()) {
             out += ' ';
         }
-        out += html::num(x, decimals);
+        html::append_num(out, x, decimals);
         out += ',';
-        out += html::num(y, decimals);
+        html::append_num(out, y, decimals);
     }
     return out;
 }

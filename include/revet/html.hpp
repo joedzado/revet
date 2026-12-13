@@ -37,18 +37,13 @@ struct Node {
     // A child starting with a space is read as an attribute by detail::split, so text
     // must never start with one, or " onclick=x" in user data would become a live attribute.
     static constexpr auto escape_text(std::string_view s) -> std::string {
-        const bool lead_sp = s.starts_with(' ');
-        if (!lead_sp && s.find_first_of("&<>\"'") == std::string_view::npos) {
-            return std::string(s);
+        if (!s.starts_with(' ')) {
+            return sanitize::html_escape(s);
         }
         std::string out;
-        out.reserve(s.size() + (lead_sp ? 5 : 16));
-        if (lead_sp) {
-            out.append("&#32;");
-            sanitize::append_html_escaped(out, s.substr(1));
-        } else {
-            sanitize::append_html_escaped(out, s);
-        }
+        out.reserve(s.size() + 5);
+        out.append("&#32;");
+        sanitize::append_html_escaped(out, s.substr(1));
         return out;
     }
 
@@ -105,22 +100,47 @@ constexpr auto operator+(Node lhs, const Node& rhs) -> Node {
 }
 
 // ── Numbers ──────────────────────────────────────────────────────────────────
-// Shortest text for a number, rounded to `decimals` places: 12.5, 3, -0.25. Never "1e+06".
-inline auto num(double v, int decimals = 3) -> std::string {
+// Appends shortest text for a number, rounded to `decimals` places: 12.5, 3, -0.25. Never "1e+06".
+inline void append_num(std::string& out, double v, int decimals = 3) {
     if (!std::isfinite(v)) {
-        return "0";
+        out.push_back('0');
+        return;
     }
     const int prec = std::clamp(decimals, 0, 20);
-    std::string s = std::format("{:.{}f}", v, prec);
-    if (s.contains('.')) {
-        s.erase(s.find_last_not_of('0') + 1);
-        if (s.back() == '.') {
-            s.pop_back();
+    std::array<char, 128> buf{};
+    const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed, prec);
+    if (ec != std::errc{}) {
+        std::string s = std::format("{:.{}f}", v, prec);
+        if (s.contains('.')) {
+            s.erase(s.find_last_not_of('0') + 1);
+            if (s.back() == '.') {
+                s.pop_back();
+            }
+        }
+        if (s == "-0") {
+            s = "0";
+        }
+        out.append(s);
+        return;
+    }
+    std::string_view sv(buf.data(), static_cast<std::size_t>(ptr - buf.data()));
+    if (prec > 0 && sv.contains('.')) {
+        while (!sv.empty() && sv.back() == '0') {
+            sv.remove_suffix(1);
+        }
+        if (!sv.empty() && sv.back() == '.') {
+            sv.remove_suffix(1);
         }
     }
-    if (s == "-0") {
-        s = "0";
+    if (sv == "-0") {
+        sv = "0";
     }
+    out.append(sv);
+}
+
+inline auto num(double v, int decimals = 3) -> std::string {
+    std::string s;
+    append_num(s, v, decimals);
     return s;
 }
 
@@ -160,159 +180,239 @@ constexpr auto raw(std::string s) -> Node {
 
 template<typename... Args>
 auto fragment(Args&&... args) -> Node {
-    std::string result;
-    const auto append = [&result](auto&& arg) -> auto {
-        result.append(std::string(Node(std::forward<decltype(arg)>(arg))));
-    };
-    (append(std::forward<Args>(args)), ...);
-    return Node{raw_tag{}, std::move(result)};
+    if constexpr (sizeof...(Args) == 0) {
+        return {};
+    } else {
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        std::array<Node, sizeof...(Args)> nodes{Node(std::forward<Args>(args))...};
+        size_t total = 0;
+        for (const auto& n : nodes) {
+            total += n.str.size();
+        }
+        std::string result;
+        result.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+            char* p = buf;
+            for (const auto& n : nodes) {
+                if (!n.str.empty()) {
+                    std::memcpy(p, n.str.data(), n.str.size());
+                    p += n.str.size();
+                }
+            }
+            return total;
+        });
+        return Node{raw_tag{}, std::move(result)};
+        // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    }
 }
 
 namespace detail {
-constexpr auto is_valid_attr_char(char c) -> bool {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
-           c == ':' || c == '.';
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+constexpr std::array<std::uint8_t, 256> kValidAttrChar = [] constexpr -> std::array<std::uint8_t, 256> {
+    std::array<std::uint8_t, 256> t{};
+    for (unsigned c = 'a'; c <= 'z'; ++c) {
+        t[c] = 1;
+    }
+    for (unsigned c = 'A'; c <= 'Z'; ++c) {
+        t[c] = 1;
+    }
+    for (unsigned c = '0'; c <= '9'; ++c) {
+        t[c] = 1;
+    }
+    t[static_cast<unsigned>('-')] = 1;
+    t[static_cast<unsigned>('_')] = 1;
+    t[static_cast<unsigned>(':')] = 1;
+    t[static_cast<unsigned>('.')] = 1;
+    return t;
+}();
+
+constexpr auto is_valid_attr_char(char c) noexcept -> bool {
+    return kValidAttrChar[static_cast<unsigned char>(c)] != 0;
 }
 
-constexpr auto is_valid_attr_name(std::string_view name) -> bool {
+constexpr auto is_valid_attr_name(std::string_view name) noexcept -> bool {
     return !name.empty() && std::ranges::all_of(name, is_valid_attr_char);
 }
 
-constexpr auto ascii_lower(char c) -> char {
-    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+constexpr auto ascii_lower(char c) noexcept -> char {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(static_cast<unsigned char>(c) | 0x20U) : c;
 }
 
 // Neutralizes </tag_name (case-insensitive) inside raw-text elements (<script>, <style>) so content cannot break out.
-constexpr auto escape_closing_tag(std::string_view content, std::string_view tag_name) -> std::string {
-    std::string out;
-    out.reserve(content.size());
+constexpr void append_escaped_closing_tag(std::string& out, std::string_view content, std::string_view tag_name) {
     const size_t needle_len = 2 + tag_name.size();
-    for (size_t i = 0; i < content.size(); ++i) {
-        if (content.at(i) == '<' && i + needle_len <= content.size() && content.at(i + 1) == '/') {
-            bool match = true;
-            for (size_t j = 0; j < tag_name.size(); ++j) {
-                if (ascii_lower(content.at(i + 2 + j)) != ascii_lower(tag_name.at(j))) {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) {
-                out += "<\\/";
-                ++i; // skip '/'
-                continue;
+    size_t pos = 0;
+    while (pos < content.size()) {
+        const size_t hit = content.find("</", pos);
+        if (hit == std::string_view::npos || hit + needle_len > content.size()) {
+            out.append(content.data() + pos, content.size() - pos);
+            return;
+        }
+        bool match = true;
+        for (size_t j = 0; j < tag_name.size(); ++j) {
+            if (ascii_lower(content[hit + 2 + j]) != ascii_lower(tag_name[j])) {
+                match = false;
+                break;
             }
         }
-        out += content.at(i);
+        if (match) {
+            out.append(content.data() + pos, hit - pos);
+            out.append("<\\/", 3);
+            pos = hit + 2;
+        } else {
+            out.append(content.data() + pos, (hit + 2) - pos);
+            pos = hit + 2;
+        }
     }
+}
+
+constexpr auto escape_closing_tag(std::string_view content, std::string_view tag_name) -> std::string {
+    if (!content.contains("</")) {
+        return std::string(content);
+    }
+    std::string out;
+    out.reserve(content.size() + 4);
+    append_escaped_closing_tag(out, content, tag_name);
     return out;
 }
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 } // namespace detail
 
 struct attr_t {
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+    [[nodiscard]] constexpr auto unchecked(std::string_view name, std::string_view val) const -> Node {
+        if !consteval {
+            if (sanitize::detail::find_first_html_special_simd(val, 0) == std::string_view::npos) {
+                std::string out;
+                const size_t total = 1 + name.size() + 2 + val.size() + 1;
+                out.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                    char* p = buf;
+                    *p++ = ' ';
+                    std::memcpy(p, name.data(), name.size());
+                    p += name.size();
+                    *p++ = '=';
+                    *p++ = '"';
+                    if (!val.empty()) {
+                        std::memcpy(p, val.data(), val.size());
+                        p += val.size();
+                    }
+                    *p++ = '"';
+                    return total;
+                });
+                return Node{raw_tag{}, std::move(out)};
+            }
+        }
+        std::string out;
+        out.reserve(name.size() + val.size() + 4);
+        out.push_back(' ');
+        out.append(name);
+        out.append("=\"");
+        sanitize::append_html_escaped(out, val);
+        out.push_back('"');
+        return Node{raw_tag{}, std::move(out)};
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+
     constexpr auto operator()(std::string_view name, const attr_value& value) const -> Node {
         if (!detail::is_valid_attr_name(name)) {
             return {};
         }
-        std::string out;
-        out.reserve(name.size() + value.s.size() + 4);
-        out.push_back(' ');
-        out.append(name);
-        out.append("=\"");
-        sanitize::append_html_escaped(out, value.s);
-        out.push_back('"');
-        return Node{raw_tag{}, std::move(out)};
+        return unchecked(name, value.s);
     }
 
     // Common Attributes
     [[nodiscard]] constexpr auto id(const attr_value& v) const {
-        return (*this)("id", v);
+        return unchecked("id", v.s);
     }
     [[nodiscard]] constexpr auto name(const attr_value& v) const {
-        return (*this)("name", v);
+        return unchecked("name", v.s);
     }
     [[nodiscard]] constexpr auto type(const attr_value& v) const {
-        return (*this)("type", v);
+        return unchecked("type", v.s);
     }
     [[nodiscard]] constexpr auto value(const attr_value& v) const {
-        return (*this)("value", v);
+        return unchecked("value", v.s);
     }
     [[nodiscard]] constexpr auto placeholder(const attr_value& v) const {
-        return (*this)("placeholder", v);
+        return unchecked("placeholder", v.s);
     }
     [[nodiscard]] auto href(const attr_value& v) const {
-        return (*this)("href", sanitize::safe_url(v.s));
+        return unchecked("href", sanitize::safe_url_view(v.s));
     }
     [[nodiscard]] auto src(const attr_value& v) const {
-        return (*this)("src", sanitize::safe_url(v.s));
+        return unchecked("src", sanitize::safe_url_view(v.s));
     }
     [[nodiscard]] constexpr auto for_(const attr_value& v) const {
-        return (*this)("for", v);
+        return unchecked("for", v.s);
     }
     [[nodiscard]] constexpr auto style(const attr_value& v) const {
-        return (*this)("style", v);
+        return unchecked("style", v.s);
     }
     [[nodiscard]] constexpr auto title(const attr_value& v) const {
-        return (*this)("title", v);
+        return unchecked("title", v.s);
     }
     [[nodiscard]] constexpr auto width(const attr_value& v) const {
-        return (*this)("width", v);
+        return unchecked("width", v.s);
     }
     [[nodiscard]] constexpr auto height(const attr_value& v) const {
-        return (*this)("height", v);
+        return unchecked("height", v.s);
     }
     [[nodiscard]] constexpr auto alt(const attr_value& v) const {
-        return (*this)("alt", v);
+        return unchecked("alt", v.s);
     }
     [[nodiscard]] constexpr auto loading(const attr_value& v) const {
-        return (*this)("loading", v);
+        return unchecked("loading", v.s);
     }
     [[nodiscard]] constexpr auto rel(const attr_value& v) const {
-        return (*this)("rel", v);
+        return unchecked("rel", v.s);
     }
     [[nodiscard]] constexpr auto target(const attr_value& v) const {
-        return (*this)("target", v);
+        return unchecked("target", v.s);
     }
     [[nodiscard]] constexpr auto charset(const attr_value& v) const {
-        return (*this)("charset", v);
+        return unchecked("charset", v.s);
     }
     [[nodiscard]] constexpr auto content(const attr_value& v) const {
-        return (*this)("content", v);
+        return unchecked("content", v.s);
     }
     [[nodiscard]] constexpr auto method(const attr_value& v) const {
-        return (*this)("method", v);
+        return unchecked("method", v.s);
     }
     [[nodiscard]] auto action(const attr_value& v) const {
-        return (*this)("action", sanitize::safe_url(v.s));
+        return unchecked("action", sanitize::safe_url_view(v.s));
     }
     [[nodiscard]] constexpr auto autocomplete(const attr_value& v) const {
-        return (*this)("autocomplete", v);
+        return unchecked("autocomplete", v.s);
     }
     [[nodiscard]] constexpr auto enctype(const attr_value& v) const {
-        return (*this)("enctype", v);
+        return unchecked("enctype", v.s);
     }
     [[nodiscard]] constexpr auto accept(const attr_value& v) const {
-        return (*this)("accept", v);
+        return unchecked("accept", v.s);
     }
     [[nodiscard]] constexpr auto min(const attr_value& v) const {
-        return (*this)("min", v);
+        return unchecked("min", v.s);
     }
     [[nodiscard]] constexpr auto max(const attr_value& v) const {
-        return (*this)("max", v);
+        return unchecked("max", v.s);
     }
     [[nodiscard]] constexpr auto maxlength(const attr_value& v) const {
-        return (*this)("maxlength", v);
+        return unchecked("maxlength", v.s);
     }
     [[nodiscard]] constexpr auto step(const attr_value& v) const {
-        return (*this)("step", v);
+        return unchecked("step", v.s);
     }
     [[nodiscard]] constexpr auto class_(const attr_value& v) const {
-        return (*this)("class", v);
+        return unchecked("class", v.s);
     }
     [[nodiscard]] auto data(std::string_view key, const attr_value& value) const -> Node {
         if (!detail::is_valid_attr_name(key)) {
             return {};
         }
-        return (*this)(std::format("data-{}", key), value);
+        std::string full;
+        full.reserve(5 + key.size());
+        full.append("data-", 5);
+        full.append(key);
+        return (*this)(full, value);
     }
 
     // Fixed-value attributes — pre-fill common single-value attrs so callers never pass them as strings.
@@ -389,7 +489,11 @@ struct attr_t {
         if (!detail::is_valid_attr_name(name)) {
             return {};
         }
-        return (*this)(std::format("aria-{}", name), v);
+        std::string full;
+        full.reserve(5 + name.size());
+        full.append("aria-", 5);
+        full.append(name);
+        return (*this)(full, v);
     }
     [[nodiscard]] constexpr auto inputmode(const attr_value& v) const {
         return (*this)("inputmode", v);
@@ -595,7 +699,132 @@ constexpr auto split(std::initializer_list<Node> children) -> std::pair<std::str
     return {std::move(attrs), std::move(content)};
 }
 
-constexpr auto tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
+// Lightweight child view for variadic elem(...) calls: borrows string literals / Node::str with zero allocation,
+// only materializing an owned std::string when HTML escaping or number formatting is needed.
+struct NodeView {
+    std::string owned;
+    std::string_view sv;
+
+    constexpr NodeView(const Node& n) noexcept : sv(n.str) {}
+    constexpr NodeView(std::string_view s) {
+        if !consteval {
+            if (!s.starts_with(' ') && sanitize::detail::find_first_html_special_simd(s, 0) == std::string_view::npos) {
+                sv = s;
+                return;
+            }
+        }
+        owned = Node::escape_text(s);
+        sv = owned;
+    }
+    constexpr NodeView(const std::string& s) : NodeView(std::string_view(s)) {}
+    constexpr NodeView(const char* s) {
+        if (s == nullptr) {
+            return;
+        }
+        const std::string_view view(s);
+        if !consteval {
+            const bool shorthand = view.starts_with(" #") || view.starts_with(" .");
+            if ((shorthand || !view.starts_with(' ')) &&
+                sanitize::detail::find_first_html_special_simd(view, 0) == std::string_view::npos) {
+                sv = view;
+                return;
+            }
+        }
+        owned = Node::escape_cstr(s);
+        sv = owned;
+    }
+    template<std::integral T>
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
+                (!std::is_same_v<T, unsigned char>)
+    NodeView(T v) {
+        owned.resize_and_overwrite(24, [v](char* buf, size_t cap) noexcept -> size_t {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            const auto [ptr, ec] = std::to_chars(buf, buf + cap, v);
+            return ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0;
+        });
+        sv = owned;
+    }
+    template<typename T>
+        requires(!std::derived_from<std::decay_t<T>, Node>) && (!std::same_as<std::decay_t<T>, std::string>) &&
+                    (!std::same_as<std::decay_t<T>, std::string_view>) &&
+                    (!std::same_as<std::decay_t<T>, const char*>) && (!std::same_as<std::decay_t<T>, char*>) &&
+                    (!(std::integral<std::decay_t<T>> && !std::same_as<std::decay_t<T>, bool> &&
+                       !std::same_as<std::decay_t<T>, char> && !std::same_as<std::decay_t<T>, signed char> &&
+                       !std::same_as<std::decay_t<T>, unsigned char>))
+    constexpr NodeView(T&& v) : owned(Node(std::forward<T>(v)).str), sv(owned) {}
+};
+
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+template<typename Range>
+constexpr auto tag_impl(std::string_view name, const Range& children) -> std::string {
+    const auto get_sv = [](const auto& c) noexcept -> std::string_view {
+        if constexpr (requires { c.sv; }) {
+            return c.sv;
+        } else {
+            return c.str;
+        }
+    };
+    const bool is_raw_text = (name == "script" || name == "style");
+    if !consteval {
+        if (!is_raw_text && children.size() == 1) {
+            const std::string_view sv = get_sv(*children.begin());
+            if (sv.empty() || sv[0] != ' ') {
+                const size_t total = (name.size() * 2) + 5 + sv.size();
+                std::string out;
+                out.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                    char* p = buf;
+                    *p++ = '<';
+                    std::memcpy(p, name.data(), name.size());
+                    p += name.size();
+                    *p++ = '>';
+                    if (!sv.empty()) {
+                        std::memcpy(p, sv.data(), sv.size());
+                        p += sv.size();
+                    }
+                    *p++ = '<';
+                    *p++ = '/';
+                    std::memcpy(p, name.data(), name.size());
+                    p += name.size();
+                    *p++ = '>';
+                    return total;
+                });
+                return out;
+            }
+        } else if (!is_raw_text && children.size() == 2) {
+            auto it = children.begin();
+            const std::string_view sv0 = get_sv(*it++);
+            const std::string_view sv1 = get_sv(*it);
+            if (sv0.size() > 2 && sv0[0] == ' ' && sv0[1] == '.' && (sv1.empty() || sv1[0] != ' ')) {
+                const size_t clen = sv0.size() - 2;
+                const size_t total = (name.size() * 2) + 14 + clen + sv1.size();
+                std::string out;
+                out.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                    char* p = buf;
+                    *p++ = '<';
+                    std::memcpy(p, name.data(), name.size());
+                    p += name.size();
+                    std::memcpy(p, " class=\"", 8);
+                    p += 8;
+                    std::memcpy(p, sv0.data() + 2, clen);
+                    p += clen;
+                    *p++ = '"';
+                    *p++ = '>';
+                    if (!sv1.empty()) {
+                        std::memcpy(p, sv1.data(), sv1.size());
+                        p += sv1.size();
+                    }
+                    *p++ = '<';
+                    *p++ = '/';
+                    std::memcpy(p, name.data(), name.size());
+                    p += name.size();
+                    *p++ = '>';
+                    return total;
+                });
+                return out;
+            }
+        }
+    }
+
     size_t attrs_len = 0;
     size_t classes_len = 0;
     size_t class_count = 0;
@@ -603,14 +832,16 @@ constexpr auto tag(std::string_view name, std::initializer_list<Node> children) 
     std::string_view id_sv;
 
     for (const auto& c : children) {
-        const std::string_view sv(c.str);
-        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
-            classes_len += sv.size() - 2;
-            ++class_count;
-        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
-            id_sv = sv.substr(2);
-        } else if (sv.starts_with(' ')) {
-            attrs_len += sv.size();
+        const std::string_view sv = get_sv(c);
+        if (!sv.empty() && sv[0] == ' ') {
+            if (sv.size() > 1 && sv[1] == '.') {
+                classes_len += sv.size() - 2;
+                ++class_count;
+            } else if (sv.size() > 1 && sv[1] == '#') {
+                id_sv = sv.substr(2);
+            } else {
+                attrs_len += sv.size();
+            }
         } else {
             content_len += sv.size();
         }
@@ -618,7 +849,70 @@ constexpr auto tag(std::string_view name, std::initializer_list<Node> children) 
 
     const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
     const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
-    const bool is_raw_text = (name == "script" || name == "style");
+
+    if !consteval {
+        if (!is_raw_text) {
+            const size_t total = 1 + name.size() + id_total + cls_total + attrs_len + 1 + content_len + 3 + name.size();
+            std::string out;
+            out.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                char* p = buf;
+                *p++ = '<';
+                std::memcpy(p, name.data(), name.size());
+                p += name.size();
+                if (!id_sv.empty()) {
+                    std::memcpy(p, " id=\"", 5);
+                    p += 5;
+                    std::memcpy(p, id_sv.data(), id_sv.size());
+                    p += id_sv.size();
+                    *p++ = '"';
+                }
+                if (class_count > 0) {
+                    std::memcpy(p, " class=\"", 8);
+                    p += 8;
+                    bool first = true;
+                    for (const auto& c : children) {
+                        const std::string_view sv = get_sv(c);
+                        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                            if (!first) {
+                                *p++ = ' ';
+                            }
+                            const size_t clen = sv.size() - 2;
+                            std::memcpy(p, sv.data() + 2, clen);
+                            p += clen;
+                            first = false;
+                        }
+                    }
+                    *p++ = '"';
+                }
+                if (attrs_len > 0) {
+                    for (const auto& c : children) {
+                        const std::string_view sv = get_sv(c);
+                        if (!sv.empty() && sv[0] == ' ' && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+                            std::memcpy(p, sv.data(), sv.size());
+                            p += sv.size();
+                        }
+                    }
+                }
+                *p++ = '>';
+                if (content_len > 0) {
+                    for (const auto& c : children) {
+                        const std::string_view sv = get_sv(c);
+                        if (!sv.empty() && sv[0] != ' ') {
+                            std::memcpy(p, sv.data(), sv.size());
+                            p += sv.size();
+                        }
+                    }
+                }
+                *p++ = '<';
+                *p++ = '/';
+                std::memcpy(p, name.data(), name.size());
+                p += name.size();
+                *p++ = '>';
+                return static_cast<size_t>(p - buf);
+            });
+            return out;
+        }
+    }
 
     std::string out;
     out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 1 + content_len + 3 + name.size());
@@ -633,7 +927,7 @@ constexpr auto tag(std::string_view name, std::initializer_list<Node> children) 
         out.append(" class=\"");
         bool first = true;
         for (const auto& c : children) {
-            const std::string_view sv(c.str);
+            const std::string_view sv = get_sv(c);
             if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
                 if (!first) {
                     out.push_back(' ');
@@ -644,27 +938,42 @@ constexpr auto tag(std::string_view name, std::initializer_list<Node> children) 
         }
         out.push_back('"');
     }
-    for (const auto& c : children) {
-        const std::string_view sv(c.str);
-        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
-            out.append(sv);
+    if (attrs_len > 0) {
+        for (const auto& c : children) {
+            const std::string_view sv = get_sv(c);
+            if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+                out.append(sv);
+            }
         }
     }
     out.push_back('>');
 
     if (is_raw_text) {
-        std::string raw_content;
-        raw_content.reserve(content_len);
+        size_t content_children = 0;
+        std::string_view single_sv;
         for (const auto& c : children) {
-            const std::string_view sv(c.str);
+            const std::string_view sv = get_sv(c);
             if (!sv.starts_with(' ')) {
-                raw_content.append(sv);
+                single_sv = sv;
+                ++content_children;
             }
         }
-        out.append(escape_closing_tag(raw_content, name));
-    } else {
+        if (content_children == 1) {
+            append_escaped_closing_tag(out, single_sv, name);
+        } else if (content_children > 1) {
+            std::string raw_content;
+            raw_content.reserve(content_len);
+            for (const auto& c : children) {
+                const std::string_view sv = get_sv(c);
+                if (!sv.starts_with(' ')) {
+                    raw_content.append(sv);
+                }
+            }
+            append_escaped_closing_tag(out, raw_content, name);
+        }
+    } else if (content_len > 0) {
         for (const auto& c : children) {
-            const std::string_view sv(c.str);
+            const std::string_view sv = get_sv(c);
             if (!sv.starts_with(' ')) {
                 out.append(sv);
             }
@@ -677,29 +986,95 @@ constexpr auto tag(std::string_view name, std::initializer_list<Node> children) 
     return out;
 }
 
-constexpr auto void_tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
+constexpr auto tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
+    return tag_impl(name, children);
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+template<bool SelfClosing, typename Range>
+constexpr auto empty_tag_impl(std::string_view name, const Range& children) -> std::string {
+    const auto get_sv = [](const auto& c) noexcept -> std::string_view {
+        if constexpr (requires { c.sv; }) {
+            return c.sv;
+        } else {
+            return c.str;
+        }
+    };
     size_t attrs_len = 0;
     size_t classes_len = 0;
     size_t class_count = 0;
     std::string_view id_sv;
 
     for (const auto& c : children) {
-        const std::string_view sv(c.str);
+        const std::string_view sv = get_sv(c);
         if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
             classes_len += sv.size() - 2;
             ++class_count;
         } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
             id_sv = sv.substr(2);
-        } else if (sv.starts_with(' ')) {
+        } else if (!sv.empty() && sv[0] == ' ') {
             attrs_len += sv.size();
         }
     }
 
     const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
     const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
+    const size_t close_len = SelfClosing ? 2 : 1;
+    const size_t total = 1 + name.size() + id_total + cls_total + attrs_len + close_len;
+
+    if !consteval {
+        std::string out;
+        out.resize_and_overwrite(total, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+            char* p = buf;
+            *p++ = '<';
+            std::memcpy(p, name.data(), name.size());
+            p += name.size();
+            if (!id_sv.empty()) {
+                std::memcpy(p, " id=\"", 5);
+                p += 5;
+                std::memcpy(p, id_sv.data(), id_sv.size());
+                p += id_sv.size();
+                *p++ = '"';
+            }
+            if (class_count > 0) {
+                std::memcpy(p, " class=\"", 8);
+                p += 8;
+                bool first = true;
+                for (const auto& c : children) {
+                    const std::string_view sv = get_sv(c);
+                    if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
+                        if (!first) {
+                            *p++ = ' ';
+                        }
+                        const size_t clen = sv.size() - 2;
+                        std::memcpy(p, sv.data() + 2, clen);
+                        p += clen;
+                        first = false;
+                    }
+                }
+                *p++ = '"';
+            }
+            if (attrs_len > 0) {
+                for (const auto& c : children) {
+                    const std::string_view sv = get_sv(c);
+                    if (!sv.empty() && sv[0] == ' ' && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+                        std::memcpy(p, sv.data(), sv.size());
+                        p += sv.size();
+                    }
+                }
+            }
+            if constexpr (SelfClosing) {
+                *p++ = '/';
+            }
+            *p++ = '>';
+            return static_cast<size_t>(p - buf);
+        });
+        return out;
+    }
 
     std::string out;
-    out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 1);
+    out.reserve(total);
     out.push_back('<');
     out.append(name);
     if (!id_sv.empty()) {
@@ -711,7 +1086,7 @@ constexpr auto void_tag(std::string_view name, std::initializer_list<Node> child
         out.append(" class=\"");
         bool first = true;
         for (const auto& c : children) {
-            const std::string_view sv(c.str);
+            const std::string_view sv = get_sv(c);
             if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
                 if (!first) {
                     out.push_back(' ');
@@ -722,87 +1097,65 @@ constexpr auto void_tag(std::string_view name, std::initializer_list<Node> child
         }
         out.push_back('"');
     }
-    for (const auto& c : children) {
-        const std::string_view sv(c.str);
-        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
-            out.append(sv);
+    if (attrs_len > 0) {
+        for (const auto& c : children) {
+            const std::string_view sv = get_sv(c);
+            if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
+                out.append(sv);
+            }
         }
     }
-    out.push_back('>');
+    if constexpr (SelfClosing) {
+        out.append("/>");
+    } else {
+        out.push_back('>');
+    }
     return out;
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+
+constexpr auto void_tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
+    return empty_tag_impl<false>(name, children);
 }
 
 constexpr auto self_closing_tag(std::string_view name, std::initializer_list<Node> children) -> std::string {
-    size_t attrs_len = 0;
-    size_t classes_len = 0;
-    size_t class_count = 0;
-    std::string_view id_sv;
-
-    for (const auto& c : children) {
-        const std::string_view sv(c.str);
-        if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
-            classes_len += sv.size() - 2;
-            ++class_count;
-        } else if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '#') {
-            id_sv = sv.substr(2);
-        } else if (sv.starts_with(' ')) {
-            attrs_len += sv.size();
-        }
-    }
-
-    const size_t id_total = id_sv.empty() ? 0 : (6 + id_sv.size());
-    const size_t cls_total = class_count == 0 ? 0 : (9 + classes_len + (class_count - 1));
-
-    std::string out;
-    out.reserve(1 + name.size() + id_total + cls_total + attrs_len + 2);
-    out.push_back('<');
-    out.append(name);
-    if (!id_sv.empty()) {
-        out.append(" id=\"");
-        out.append(id_sv);
-        out.push_back('"');
-    }
-    if (class_count > 0) {
-        out.append(" class=\"");
-        bool first = true;
-        for (const auto& c : children) {
-            const std::string_view sv(c.str);
-            if (sv.size() > 1 && sv[0] == ' ' && sv[1] == '.') {
-                if (!first) {
-                    out.push_back(' ');
-                }
-                out.append(sv.substr(2));
-                first = false;
-            }
-        }
-        out.push_back('"');
-    }
-    for (const auto& c : children) {
-        const std::string_view sv(c.str);
-        if (sv.starts_with(' ') && !(sv.size() > 1 && (sv[1] == '.' || sv[1] == '#'))) {
-            out.append(sv);
-        }
-    }
-    out.append("/>");
-    return out;
+    return empty_tag_impl<true>(name, children);
 }
 } // namespace detail
 
 // ── components ────────────────────────────────────────────────────────────────
 template<fixed_string Tag>
 struct elem : Node {
-    constexpr elem(std::initializer_list<Node> c) : Node{raw_tag{}, detail::tag(Tag.value.data(), c)} {}
+    static constexpr std::string_view kTagName{Tag.value.data(), Tag.value.size() - 1};
+
+    constexpr elem(std::initializer_list<Node> c) : Node{raw_tag{}, detail::tag(kTagName, c)} {}
 
     template<typename... Args>
-    constexpr elem(Args&&... args) : elem({Node(std::forward<Args>(args))...}) {}
+    constexpr elem(Args&&... args) : Node{raw_tag{}, build_variadic(std::forward<Args>(args)...)} {}
+
+private:
+    template<typename... Args>
+    static constexpr auto build_variadic(Args&&... args) -> std::string {
+        const std::array<detail::NodeView, sizeof...(Args)> views{detail::NodeView(std::forward<Args>(args))...};
+        return detail::tag_impl(kTagName, views);
+    }
 };
 
 template<fixed_string Tag>
 struct void_elem : Node {
-    constexpr void_elem(std::initializer_list<Node> c = {}) : Node{raw_tag{}, detail::void_tag(Tag.value.data(), c)} {}
+    static constexpr std::string_view kTagName{Tag.value.data(), Tag.value.size() - 1};
+
+    constexpr void_elem(std::initializer_list<Node> c = {}) : Node{raw_tag{}, detail::void_tag(kTagName, c)} {}
 
     template<typename... Args>
-    constexpr void_elem(Args&&... args) : void_elem({Node(std::forward<Args>(args))...}) {}
+    constexpr void_elem(Args&&... args) : Node{raw_tag{}, build_variadic(std::forward<Args>(args)...)} {}
+
+private:
+    template<typename... Args>
+    static constexpr auto build_variadic(Args&&... args) -> std::string {
+        const std::array<detail::NodeView, sizeof...(Args)> views{detail::NodeView(std::forward<Args>(args))...};
+        return detail::empty_tag_impl<false>(kTagName, views);
+    }
 };
 
 // ── elements ──────────────────────────────────────────────────────────────────
@@ -990,21 +1343,311 @@ auto list(Range&& range) -> Node {
 // ── classes ───────────────────────────────────────────────────────────────────
 template<typename... Args>
 auto classes(Args&&... args) -> Node {
-    std::string result;
-    const auto add = [&result](std::string_view s) -> auto {
-        if (!s.empty()) {
-            if (!result.empty()) {
-                result += ' ';
-            }
-            result += sanitize::html_escape(s);
-        }
-    };
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-array-to-pointer-decay,hicpp-no-array-decay)
-    (add(std::forward<Args>(args)), ...);
-    if (result.empty()) {
+    if constexpr (sizeof...(Args) == 0) {
         return {};
+    } else {
+        const std::array<std::string_view, sizeof...(Args)> views{std::string_view(args)...};
+        std::size_t est = 2;
+        for (const auto s : views) {
+            if (!s.empty()) {
+                est += s.size() + 1;
+            }
+        }
+        if (est == 2) {
+            return {};
+        }
+        std::string result;
+        result.reserve(est);
+        result.append(" .", 2);
+        bool first = true;
+        for (const auto s : views) {
+            if (!s.empty()) {
+                if (!first) {
+                    result.push_back(' ');
+                }
+                sanitize::append_html_escaped(result, s);
+                first = false;
+            }
+        }
+        return raw(std::move(result));
     }
-    return raw(std::format(" .{}", result));
 }
+
+// ── Buf (single-buffer HTML/SVG writer: raw cursor into one std::string, zero intermediate allocs) ──
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+class Buf {
+public:
+    explicit Buf(std::size_t reserve_bytes = 256) {
+        const std::size_t cap = std::max<std::size_t>(reserve_bytes, 64);
+        out_.resize_and_overwrite(cap, [](char*, std::size_t n) noexcept -> std::size_t { return n; });
+        cur_ = out_.data();
+        end_ = cur_ + out_.size();
+    }
+
+    auto reserve(std::size_t n) -> Buf& {
+        const std::size_t used = size();
+        if (n > out_.size()) {
+            grow_to(n, used);
+        }
+        return *this;
+    }
+
+    auto open(std::string_view tag) -> Buf& {
+        ensure(tag.size() + 1);
+        *cur_++ = '<';
+        copy_raw(tag);
+        return *this;
+    }
+
+    auto gt() -> Buf& {
+        ensure(1);
+        *cur_++ = '>';
+        return *this;
+    }
+
+    auto self_close() -> Buf& {
+        ensure(2);
+        *cur_++ = '/';
+        *cur_++ = '>';
+        return *this;
+    }
+
+    auto close(std::string_view tag) -> Buf& {
+        ensure(tag.size() + 3);
+        *cur_++ = '<';
+        *cur_++ = '/';
+        copy_raw(tag);
+        *cur_++ = '>';
+        return *this;
+    }
+
+    auto cls(std::string_view v) -> Buf& {
+        return attr_unchecked("class", v);
+    }
+
+    auto id(std::string_view v) -> Buf& {
+        return attr_unchecked("id", v);
+    }
+
+    auto href(std::string_view v) -> Buf& {
+        return attr_unchecked("href", sanitize::safe_url_view(v));
+    }
+
+    auto src(std::string_view v) -> Buf& {
+        return attr_unchecked("src", sanitize::safe_url_view(v));
+    }
+
+    auto attr_unchecked(std::string_view name, std::string_view val) -> Buf& {
+        ensure(name.size() + 4);
+        *cur_++ = ' ';
+        copy_raw(name);
+        *cur_++ = '=';
+        *cur_++ = '"';
+        append_escaped(val);
+        ensure(1);
+        *cur_++ = '"';
+        return *this;
+    }
+
+    template<std::integral T>
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
+                    (!std::is_same_v<T, unsigned char>)
+    auto attr_unchecked(std::string_view name, T val) -> Buf& {
+        ensure(name.size() + 28);
+        *cur_++ = ' ';
+        copy_raw(name);
+        *cur_++ = '=';
+        *cur_++ = '"';
+        const auto [ptr, ec] = std::to_chars(cur_, cur_ + 24, val);
+        if (ec == std::errc{}) {
+            cur_ = ptr;
+        }
+        *cur_++ = '"';
+        return *this;
+    }
+
+    auto attr_unchecked(std::string_view name, double val, int decimals = 3) -> Buf& {
+        ensure(name.size() + 4);
+        *cur_++ = ' ';
+        copy_raw(name);
+        *cur_++ = '=';
+        *cur_++ = '"';
+        append_double(val, decimals);
+        ensure(1);
+        *cur_++ = '"';
+        return *this;
+    }
+
+    auto attr(std::string_view name, std::string_view val) -> Buf& {
+        if (detail::is_valid_attr_name(name)) {
+            return attr_unchecked(name, val);
+        }
+        return *this;
+    }
+
+    template<std::integral T>
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
+                    (!std::is_same_v<T, unsigned char>)
+    auto attr(std::string_view name, T val) -> Buf& {
+        if (detail::is_valid_attr_name(name)) {
+            return attr_unchecked(name, val);
+        }
+        return *this;
+    }
+
+    auto attr(std::string_view name, double val, int decimals = 3) -> Buf& {
+        if (detail::is_valid_attr_name(name)) {
+            return attr_unchecked(name, val, decimals);
+        }
+        return *this;
+    }
+
+    auto text(std::string_view s) -> Buf& {
+        append_escaped(s);
+        return *this;
+    }
+
+    template<std::integral T>
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
+                    (!std::is_same_v<T, unsigned char>)
+    auto text(T val) -> Buf& {
+        ensure(24);
+        const auto [ptr, ec] = std::to_chars(cur_, cur_ + 24, val);
+        if (ec == std::errc{}) {
+            cur_ = ptr;
+        }
+        return *this;
+    }
+
+    auto text(double val, int decimals = 3) -> Buf& {
+        append_double(val, decimals);
+        return *this;
+    }
+
+    auto raw(std::string_view s) -> Buf& {
+        ensure(s.size());
+        copy_raw(s);
+        return *this;
+    }
+
+    template<std::derived_from<Node> N>
+    auto raw(const N& n) -> Buf& {
+        return raw(std::string_view(n.str));
+    }
+
+    [[nodiscard]] auto size() const noexcept -> std::size_t {
+        return static_cast<std::size_t>(cur_ - out_.data());
+    }
+
+    [[nodiscard]] auto view() const noexcept -> std::string_view {
+        return {out_.data(), size()};
+    }
+
+    [[nodiscard]] auto str() && -> std::string {
+        out_.resize(size());
+        cur_ = nullptr;
+        end_ = nullptr;
+        return std::move(out_);
+    }
+
+    [[nodiscard]] auto node() && -> Node {
+        return html::raw(std::move(*this).str());
+    }
+
+private:
+    void ensure(std::size_t need) {
+        if (static_cast<std::size_t>(end_ - cur_) < need) [[unlikely]] {
+            const std::size_t used = size();
+            grow_to(std::max(used + need, out_.size() * 2), used);
+        }
+    }
+
+    void grow_to(std::size_t new_cap, std::size_t used) {
+        out_.resize(used);
+        out_.reserve(new_cap);
+        out_.resize_and_overwrite(out_.capacity(), [](char*, std::size_t n) noexcept -> std::size_t { return n; });
+        cur_ = out_.data() + used;
+        end_ = out_.data() + out_.size();
+    }
+
+    void copy_raw(std::string_view s) noexcept {
+        if (!s.empty()) {
+            std::memcpy(cur_, s.data(), s.size());
+            cur_ += s.size();
+        }
+    }
+
+    void append_escaped(std::string_view s) {
+        if (s.empty()) {
+            return;
+        }
+        const std::size_t first = sanitize::detail::find_first_html_special_simd(s, 0);
+        if (first == std::string_view::npos) {
+            ensure(s.size());
+            std::memcpy(cur_, s.data(), s.size());
+            cur_ += s.size();
+            return;
+        }
+        const std::size_t rem = s.size() - first;
+        if (rem <= 1024) {
+            ensure(first + (rem * 6));
+            if (first > 0) {
+                std::memcpy(cur_, s.data(), first);
+                cur_ += first;
+            }
+            for (std::size_t i = first; i < s.size(); ++i) {
+                const char c = s[i];
+                switch (c) {
+                    case '&':
+                        std::memcpy(cur_, "&amp;", 5);
+                        cur_ += 5;
+                        break;
+                    case '<':
+                        std::memcpy(cur_, "&lt;", 4);
+                        cur_ += 4;
+                        break;
+                    case '>':
+                        std::memcpy(cur_, "&gt;", 4);
+                        cur_ += 4;
+                        break;
+                    case '"':
+                        std::memcpy(cur_, "&quot;", 6);
+                        cur_ += 6;
+                        break;
+                    case '\'':
+                        std::memcpy(cur_, "&#39;", 5);
+                        cur_ += 5;
+                        break;
+                    default:
+                        *cur_++ = c;
+                        break;
+                }
+            }
+            return;
+        }
+        const std::size_t used = size();
+        out_.resize(used);
+        sanitize::append_html_escaped_simd(out_, s);
+        const std::size_t new_used = out_.size();
+        out_.resize_and_overwrite(out_.capacity(), [](char*, std::size_t n) noexcept -> std::size_t { return n; });
+        cur_ = out_.data() + new_used;
+        end_ = out_.data() + out_.size();
+    }
+
+    void append_double(double val, int decimals) {
+        const std::size_t used = size();
+        out_.resize(used);
+        append_num(out_, val, decimals);
+        const std::size_t new_used = out_.size();
+        out_.resize_and_overwrite(out_.capacity(), [](char*, std::size_t n) noexcept -> std::size_t { return n; });
+        cur_ = out_.data() + new_used;
+        end_ = out_.data() + out_.size();
+    }
+
+    std::string out_;
+    char* cur_ = nullptr;
+    char* end_ = nullptr;
+};
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 
 } // namespace html

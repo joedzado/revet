@@ -45,43 +45,66 @@ inline auto speculation_rules_prefetch(std::string_view eagerness = "moderate", 
 }
 
 inline auto standard_head(const HeadOptions& o, std::initializer_list<Node> extra = {}) -> Node {
-    std::string out = "<head>";
-    out += meta{attr.charset("utf-8")}.str;
-    out += meta{attr.name("viewport"), attr.content(o.viewport)}.str;
+    std::string out;
+    out.reserve(1024);
+    out.append("<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"");
+    sanitize::append_html_escaped(out, o.viewport);
+    out.append("\">");
     if (!o.color_scheme.empty()) {
-        out += meta{attr.name("color-scheme"), attr.content(o.color_scheme)}.str;
+        out.append("<meta name=\"color-scheme\" content=\"");
+        sanitize::append_html_escaped(out, o.color_scheme);
+        out.append("\">");
     }
-    out += title{o.title}.str;
+    out.append("<title>");
+    sanitize::append_html_escaped(out, o.title);
+    out.append("</title>");
     if (!o.description.empty()) {
-        out += meta{attr.name("description"), attr.content(o.description)}.str;
+        out.append("<meta name=\"description\" content=\"");
+        sanitize::append_html_escaped(out, o.description);
+        out.append("\">");
     }
     if (!o.theme_color.empty()) {
-        out += meta{attr.name("theme-color"), attr.content(o.theme_color)}.str;
+        out.append("<meta name=\"theme-color\" content=\"");
+        sanitize::append_html_escaped(out, o.theme_color);
+        out.append("\">");
     }
     if (!o.icon.empty()) {
-        out += link{attr.rel("icon"), attr.href(o.icon)}.str;
+        out.append("<link rel=\"icon\" href=\"");
+        sanitize::append_html_escaped(out, sanitize::safe_url_view(o.icon));
+        out.append("\">");
     }
     if (!o.htmx_config.empty()) {
-        out += meta{attr.name("htmx-config"), attr.content(o.htmx_config)}.str;
+        out.append("<meta name=\"htmx-config\" content=\"");
+        sanitize::append_html_escaped(out, o.htmx_config);
+        out.append("\">");
     }
     if (o.theme_restore) {
-        const auto js = raw("(function(){try{var t=localStorage.getItem('theme');"
-                            "if(t==='light'||t==='dark'){"
-                            "var m=document.querySelector('meta[name=\"color-scheme\"]');"
-                            "if(m)m.content=t;document.documentElement.dataset.theme=t;}}catch(e){}})()");
-        out += o.nonce.empty() ? script{js}.str : script{attr.nonce(o.nonce), js}.str;
+        static constexpr std::string_view kThemeJs =
+            "(function(){try{var t=localStorage.getItem('theme');"
+            "if(t==='light'||t==='dark'){"
+            "var m=document.querySelector('meta[name=\"color-scheme\"]');"
+            "if(m)m.content=t;document.documentElement.dataset.theme=t;}}catch(e){}})()";
+        if (o.nonce.empty()) {
+            out.append("<script>");
+        } else {
+            out.append("<script nonce=\"");
+            sanitize::append_html_escaped(out, o.nonce);
+            out.append("\">");
+        }
+        out.append(kThemeJs);
+        out.append("</script>");
     }
-    out += collect_styles().str;
+    out.append(collect_styles().str);
     if (o.htmx) {
-        out += htmx::script_tag(o.nonce).str;
+        out.append(htmx::script_tag(o.nonce).str);
     }
     if (o.optimistic) {
-        out += htmx::optimistic_script_tag(o.nonce).str;
+        out.append(htmx::optimistic_script_tag(o.nonce).str);
     }
     for (const auto& n : extra) {
-        out += n.str;
+        out.append(n.str);
     }
-    out += "</head>";
+    out.append("</head>");
     return raw(std::move(out));
 }
 

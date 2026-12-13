@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <simdjson.h>
 #include <sodium.h>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,12 @@
 #include <unistd.h>
 #include <utility>
 #include <zlib.h>
+
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#elifdef __AVX2__
+#include <immintrin.h>
+#endif
 
 #include "c_api.hpp"
 #include "hash.hpp"
@@ -98,49 +105,63 @@ private:
 };
 
 // Strict UTF-8 (RFC 3629): no overlongs, no surrogates, nothing above U+10FFFF.
-inline auto utf8_valid(std::string_view s) -> bool {
-    size_t i = 0;
-    while (i < s.size()) {
-        const auto lead = static_cast<uint8_t>(s.at(i));
-        if (lead < 0x80) {
-            ++i;
-            continue;
-        }
-        size_t extra = 0;
-        uint32_t cp = 0;
-        uint32_t min = 0;
-        if ((lead & 0xE0) == 0xC0) {
-            extra = 1;
-            cp = lead & 0x1F;
-            min = 0x80;
-        } else if ((lead & 0xF0) == 0xE0) {
-            extra = 2;
-            cp = lead & 0x0F;
-            min = 0x800;
-        } else if ((lead & 0xF8) == 0xF0) {
-            extra = 3;
-            cp = lead & 0x07;
-            min = 0x10000;
-        } else {
-            return false;
-        }
-        if (i + extra >= s.size()) {
-            return false;
-        }
-        for (size_t k = 1; k <= extra; ++k) {
-            const auto cont = static_cast<uint8_t>(s.at(i + k));
-            if ((cont & 0xC0) != 0x80) {
-                return false;
-            }
-            cp = (cp << 6U) | (cont & 0x3FU);
-        }
-        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
-            return false;
-        }
-        i += extra + 1;
-    }
-    return true;
+// Delegates to simdjson's SIMD (NEON/AVX2/AVX-512) validator.
+inline auto utf8_valid(std::string_view s) noexcept -> bool {
+    return simdjson::validate_utf8(s);
 }
+
+// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+inline void unmask_copy(char* dst, const char* src, size_t len, const std::array<char, 4>& mask,
+                        uint64_t offset) noexcept {
+    const auto rot = static_cast<unsigned>(offset & 3U);
+    std::array<uint8_t, 4> m{};
+    for (unsigned k = 0; k < 4; ++k) {
+        m[k] = static_cast<uint8_t>(mask[(rot + k) & 3U]);
+    }
+    uint32_t m32 = 0;
+    std::memcpy(&m32, m.data(), sizeof(m32));
+
+    auto* d = reinterpret_cast<uint8_t*>(dst);
+    const auto* s = reinterpret_cast<const uint8_t*>(src);
+    size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+    const uint8x16_t vmask = vreinterpretq_u8_u32(vdupq_n_u32(m32));
+    while (i + 64 <= len) {
+        vst1q_u8(d + i, veorq_u8(vld1q_u8(s + i), vmask));
+        vst1q_u8(d + i + 16, veorq_u8(vld1q_u8(s + i + 16), vmask));
+        vst1q_u8(d + i + 32, veorq_u8(vld1q_u8(s + i + 32), vmask));
+        vst1q_u8(d + i + 48, veorq_u8(vld1q_u8(s + i + 48), vmask));
+        i += 64;
+    }
+    while (i + 16 <= len) {
+        vst1q_u8(d + i, veorq_u8(vld1q_u8(s + i), vmask));
+        i += 16;
+    }
+#elifdef __AVX2__
+    const __m256i vmask = _mm256_set1_epi32(static_cast<int>(m32));
+    while (i + 32 <= len) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d + i), _mm256_xor_si256(v, vmask));
+        i += 32;
+    }
+#endif
+    const uint64_t m64 = static_cast<uint64_t>(m32) | (static_cast<uint64_t>(m32) << 32U);
+    while (i + 8 <= len) {
+        uint64_t w = 0;
+        std::memcpy(&w, s + i, sizeof(w));
+        w ^= m64;
+        std::memcpy(d + i, &w, sizeof(w));
+        i += 8;
+    }
+    for (; i < len; ++i) {
+        d[i] = static_cast<uint8_t>(s[i] ^ m[i & 3U]);
+    }
+}
+
+inline void unmask_bytes(char* data, size_t len, const std::array<char, 4>& mask, uint64_t offset) noexcept {
+    unmask_copy(data, data, len, mask, offset);
+}
+// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 
 // Length of the trailing, possibly incomplete UTF-8 sequence in s; bytes before it can be validated now.
 inline auto utf8_cut(std::string_view s) -> size_t {
@@ -445,6 +466,7 @@ public:
     // Bytes that arrived after the upgrade request's headers; consumed before the socket is read.
     void prime(std::string bytes) {
         inbuf_ = std::move(bytes);
+        inbuf_pos_ = 0;
     }
 
     // Next data message, or nullopt once the peer closes or stops answering pings.
@@ -463,13 +485,19 @@ public:
                 fail(CloseCode::TooBig, "message too large");
             }
             if (!msg.binary) {
-                const std::string chunk = utf8_pending + std::string(bytes);
-                const size_t cut = detail::utf8_cut(chunk);
-                const std::string_view view(chunk);
+                std::string joined;
+                std::string_view view = bytes;
+                if (!utf8_pending.empty()) {
+                    joined.reserve(utf8_pending.size() + bytes.size());
+                    joined.append(utf8_pending);
+                    joined.append(bytes);
+                    view = joined;
+                }
+                const size_t cut = detail::utf8_cut(view);
                 if (!detail::utf8_valid(view.substr(0, cut)) || !detail::utf8_tail_ok(view.substr(cut))) {
                     fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
                 }
-                utf8_pending = chunk.substr(cut);
+                utf8_pending.assign(view.substr(cut));
             }
             if (!held.reserve(bytes.size())) {
                 fail(CloseCode::TryAgainLater, "too many bytes buffered");
@@ -566,6 +594,71 @@ public:
             if (!compressed && msg.data.size() + head->len > k_max_message) {
                 fail(CloseCode::TooBig, "message too large");
             }
+            if (!compressed && head->len > 0) {
+                // Fast path: read directly into msg.data and unmask in place (zero intermediate copy).
+                const auto flen = static_cast<size_t>(head->len);
+                if (!held.reserve(flen)) {
+                    fail(CloseCode::TryAgainLater, "too many bytes buffered");
+                }
+                const size_t base = msg.data.size();
+                bool ok = true;
+                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                msg.data.resize_and_overwrite(base + flen, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                    size_t done = 0;
+                    if (inbuf_pos_ < inbuf_.size()) {
+                        const size_t avail = inbuf_.size() - inbuf_pos_;
+                        const size_t take = std::min(flen, avail);
+                        detail::unmask_copy(buf + base, inbuf_.data() + inbuf_pos_, take, head->mask, 0);
+                        inbuf_pos_ += take;
+                        if (inbuf_pos_ == inbuf_.size()) {
+                            inbuf_.clear();
+                            inbuf_pos_ = 0;
+                        }
+                        done = take;
+                    }
+                    while (done < flen) {
+                        const size_t got = read_some(buf + base + done, flen - done, st);
+                        if (got == 0) {
+                            if (st == IoStatus::Timeout) {
+                                st = IoStatus::Closed;
+                            }
+                            ok = false;
+                            return base + done;
+                        }
+                        detail::unmask_bytes(buf + base + done, got, head->mask, done);
+                        done += got;
+                    }
+                    return base + flen;
+                });
+                // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                if (!ok) {
+                    open_ = false;
+                    return std::nullopt;
+                }
+                if (!msg.binary) {
+                    const std::string_view added(msg.data.data() + base, flen);
+                    std::string joined;
+                    std::string_view view = added;
+                    if (!utf8_pending.empty()) {
+                        joined.reserve(utf8_pending.size() + added.size());
+                        joined.append(utf8_pending);
+                        joined.append(added);
+                        view = joined;
+                    }
+                    const size_t cut = detail::utf8_cut(view);
+                    if (!detail::utf8_valid(view.substr(0, cut)) || !detail::utf8_tail_ok(view.substr(cut))) {
+                        fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                    }
+                    utf8_pending.assign(view.substr(cut));
+                }
+                if (head->fin) {
+                    if (!msg.binary && !utf8_pending.empty()) {
+                        fail(CloseCode::InvalidData, "incomplete UTF-8 at end of message");
+                    }
+                    return msg;
+                }
+                continue;
+            }
 
             const bool ok =
                 compressed
@@ -646,10 +739,15 @@ private:
 
     // Reads 1 to n bytes, or returns 0 with st set: Timeout if the socket timed out before any byte, else Closed.
     auto read_some(char* buf, size_t n, IoStatus& st) -> size_t {
-        if (!inbuf_.empty()) {
-            const size_t take = std::min(n, inbuf_.size());
-            std::memcpy(buf, inbuf_.data(), take);
-            inbuf_.erase(0, take);
+        if (inbuf_pos_ < inbuf_.size()) {
+            const size_t avail = inbuf_.size() - inbuf_pos_;
+            const size_t take = std::min(n, avail);
+            std::memcpy(buf, inbuf_.data() + inbuf_pos_, take);
+            inbuf_pos_ += take;
+            if (inbuf_pos_ == inbuf_.size()) {
+                inbuf_.clear();
+                inbuf_pos_ = 0;
+            }
             return take;
         }
         while (true) {
@@ -766,22 +864,18 @@ private:
     // Reads and unmasks a payload in pieces; on_bytes sees each piece before the rest of the frame arrives.
     template<typename OnBytes>
     auto read_payload(const Header& h, IoStatus& st, OnBytes on_bytes) -> bool {
-        std::array<char, 16384> buf{};
         uint64_t done = 0;
         while (done < h.len) {
-            const auto want = static_cast<size_t>(std::min<uint64_t>(buf.size(), h.len - done));
-            const size_t got = read_some(buf.data(), want, st);
+            const auto want = static_cast<size_t>(std::min<uint64_t>(rx_buf_.size(), h.len - done));
+            const size_t got = read_some(rx_buf_.data(), want, st);
             if (got == 0) {
                 if (st == IoStatus::Timeout) {
                     st = IoStatus::Closed; // a dead peer mid-frame, not an idle one
                 }
                 return false;
             }
-            for (size_t i = 0; i < got; ++i) {
-                buf.at(i) = static_cast<char>(static_cast<unsigned>(static_cast<uint8_t>(buf.at(i))) ^
-                                              static_cast<unsigned>(static_cast<uint8_t>(h.mask.at((done + i) % 4))));
-            }
-            on_bytes(std::string_view(buf.data(), got));
+            detail::unmask_bytes(rx_buf_.data(), got, h.mask, done);
+            on_bytes(std::string_view(rx_buf_.data(), got));
             done += got;
         }
         return true;
@@ -867,6 +961,8 @@ private:
     z_stream zin_{};
     z_stream zout_{};
     std::string inbuf_; // bytes read with the upgrade request, served before the socket
+    size_t inbuf_pos_ = 0;
+    std::array<char, 16384> rx_buf_{};
     std::chrono::steady_clock::time_point frame_deadline_;
     std::atomic<bool> open_{true};
     std::mutex write_mu_;
