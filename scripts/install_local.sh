@@ -51,7 +51,7 @@ mkdir -p "$(dirname "$PREFIX")"
 STAGE_DIR="$(mktemp -d "$(dirname "$PREFIX")/.current.stage.XXXXXX")"
 OLD_DIR=""
 cleanup_stage() {
-    [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
+    [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" || true
 }
 trap cleanup_stage EXIT
 

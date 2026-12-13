@@ -57,7 +57,7 @@ find_library(REVET_ZLIB_NG_LIB NAMES z-ng HINTS /opt/homebrew/opt/zlib-ng/lib /u
 find_path(REVET_ZLIB_NG_INCLUDE NAMES zlib-ng.h HINTS /opt/homebrew/opt/zlib-ng/include /usr/local/opt/zlib-ng/include)
 
 # ── Target: revet_core (Framework library) ──────────────────────────────────
-add_library(revet_core src/http_client.cpp src/json.cpp src/rails_encryption.cpp src/webauthn.cpp src/mail.cpp src/compression.cpp)
+add_library(revet_core src/http_client.cpp src/json.cpp src/rails_encryption.cpp src/webauthn.cpp src/mail.cpp src/compression.cpp src/reactor.cpp)
 target_include_directories(revet_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(revet_core PUBLIC libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre ZLIB::ZLIB OpenSSL::Crypto)
 if(REVET_ZLIB_NG_LIB AND REVET_ZLIB_NG_INCLUDE)
