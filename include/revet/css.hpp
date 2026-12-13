@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <format>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,14 +44,35 @@ struct css_props {
     std::string_view interpolate_size, transition_behavior;
 
     [[nodiscard]] auto to_string() const -> std::string {
-        std::string s;
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        std::array<char, 1024> stack_buf{};
+        char* dst = stack_buf.data();
+        char* const stack_end = stack_buf.data() + stack_buf.size();
+        std::string heap_out;
+        bool spilled = false;
         const auto emit = [&](std::string_view prop, std::string_view val) -> void {
-            if (!val.empty()) {
-                s += prop;
-                s += ':';
-                s += val;
-                s += ';';
+            if (val.empty()) {
+                return;
             }
+            const std::size_t need = prop.size() + val.size() + 2;
+            if (!spilled && static_cast<std::size_t>(stack_end - dst) >= need) {
+                std::memcpy(dst, prop.data(), prop.size());
+                dst += prop.size();
+                *dst++ = ':';
+                std::memcpy(dst, val.data(), val.size());
+                dst += val.size();
+                *dst++ = ';';
+                return;
+            }
+            if (!spilled) {
+                heap_out.reserve(static_cast<std::size_t>(dst - stack_buf.data()) + need + 256);
+                heap_out.append(stack_buf.data(), static_cast<std::size_t>(dst - stack_buf.data()));
+                spilled = true;
+            }
+            heap_out.append(prop);
+            heap_out.push_back(':');
+            heap_out.append(val);
+            heap_out.push_back(';');
         };
         emit("display", display);
         emit("position", position);
@@ -155,7 +178,11 @@ struct css_props {
         emit("position-try-fallbacks", position_try_fallbacks);
         emit("interpolate-size", interpolate_size);
         emit("transition-behavior", transition_behavior);
-        return s;
+        if (spilled) {
+            return heap_out;
+        }
+        return {stack_buf.data(), static_cast<std::size_t>(dst - stack_buf.data())};
+        // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
     }
 };
 
@@ -183,6 +210,29 @@ inline auto ui_js_registry() -> std::unordered_map<std::string_view, std::string
 inline auto all_css_block() -> std::string& {
     static std::string block;
     return block;
+}
+
+inline auto static_css_url() -> std::string& {
+    static std::string url;
+    return url;
+}
+
+inline auto external_css_enabled() -> bool& {
+    static bool enabled = false;
+    return enabled;
+}
+
+inline void set_static_css(std::string_view css, std::string_view url = {}) {
+    all_css_block().assign(css.data(), css.size());
+    static_css_url().assign(url.data(), url.size());
+}
+
+inline auto make_class_token(std::string_view name) -> std::string {
+    std::string s;
+    s.reserve(2 + name.size());
+    s.append(" .");
+    s.append(name);
+    return s;
 }
 
 constexpr auto fnv1a(std::string_view s) -> uint32_t {
@@ -227,11 +277,11 @@ struct css_class {
 
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, classes are passed directly as html nodes
     operator Node() const {
-        detail::style_registry()[name] = rules;
+        detail::style_registry().try_emplace(name, rules);
         for (const auto& [sel, r] : pseudo) {
-            detail::style_registry()[name + sel] = r;
+            detail::style_registry().try_emplace(name + sel, r);
         }
-        return Node{raw_tag{}, std::format(" .{}", name)};
+        return Node{raw_tag{}, detail::make_class_token(name)};
     }
 
 private:
@@ -249,14 +299,20 @@ struct named_class {
 
     [[nodiscard]] auto extra(std::string_view rules) const -> Node {
         std::string dyn_name = detail::make_class_name(rules);
-        detail::style_registry()[dyn_name] = std::string(rules);
+        detail::style_registry().try_emplace(dyn_name, std::string(rules));
         // " .sec-label cw-abc123" → split() strips " ." prefix → "sec-label cw-abc123" → class="sec-label cw-abc123"
-        return Node{raw_tag{}, std::format(" .{} {}", css_name, dyn_name)};
+        std::string tok;
+        tok.reserve(3 + css_name.size() + dyn_name.size());
+        tok.append(" .");
+        tok.append(css_name);
+        tok.push_back(' ');
+        tok.append(dyn_name);
+        return Node{raw_tag{}, std::move(tok)};
     }
 
     operator Node() const {
         // NOLINTEND(*-explicit-constructor)
-        return Node{raw_tag{}, std::format(" .{}", css_name)};
+        return Node{raw_tag{}, detail::make_class_token(css_name)};
     }
 };
 
@@ -280,6 +336,13 @@ struct html_doc : Node {
     std::string lang;
 
     html_doc(std::initializer_list<Node> c) : Node{raw_tag{}, ""} {
+        std::size_t inner_len = 0;
+        for (const auto& n : c) {
+            if (!n.str.starts_with(LANG_MARKER)) {
+                inner_len += n.str.size();
+            }
+        }
+        inner.reserve(inner_len);
         for (const auto& n : c) {
             if (n.str.starts_with(LANG_MARKER)) {
                 lang = n.str.substr(LANG_MARKER.size());
@@ -305,30 +368,78 @@ struct html_doc : Node {
         };
         const RegistryGuard guard;
 
-        std::string raw_css;
-        raw_css.reserve(detail::all_css_block().size() + (detail::ui_css_registry().size() * 100) +
-                        (detail::style_registry().size() * 150));
-        raw_css += detail::all_css_block();
-        for (const auto& [k, rules] : detail::ui_css_registry()) {
-            raw_css += rules;
-        }
-        for (const auto& [name, rules] : detail::style_registry()) {
-            raw_css += '.';
-            raw_css += name;
-            raw_css += '{';
-            raw_css += rules;
-            raw_css += '}';
-        }
-        const std::string css = "<style>" + detail::escape_closing_tag(raw_css, "style") + "</style>";
+        const bool use_external =
+            detail::external_css_enabled() && !detail::static_css_url().empty() && !detail::all_css_block().empty();
 
-        std::string out = lang.empty() ? "<!DOCTYPE html><html>"
-                                       : std::format("<!DOCTYPE html><html lang=\"{}\">", sanitize::html_escape(lang));
-        out += inner;
-        out += "</html>";
-        const auto pos = out.find(STYLES_SENTINEL);
-        if (pos != std::string::npos) {
-            out.replace(pos, STYLES_SENTINEL.size(), css);
+        std::string dyn_css;
+        if (!detail::ui_css_registry().empty() || !detail::style_registry().empty()) {
+            dyn_css.reserve((detail::ui_css_registry().size() * 100) + (detail::style_registry().size() * 150));
+            for (const auto& [k, rules] : detail::ui_css_registry()) {
+                dyn_css += rules;
+            }
+            for (const auto& [name, rules] : detail::style_registry()) {
+                dyn_css += '.';
+                dyn_css += name;
+                dyn_css += '{';
+                dyn_css += rules;
+                dyn_css += '}';
+            }
+        }
+
+        std::string css;
+        if (use_external) {
+            css.reserve(40 + detail::static_css_url().size() + (dyn_css.empty() ? 0 : dyn_css.size() + 16));
+            css.append("<link rel=\"stylesheet\" href=\"");
+            sanitize::append_html_escaped(css, detail::static_css_url());
+            css.append("\">");
+            if (!dyn_css.empty()) {
+                css.append("<style>");
+                css.append(detail::escape_closing_tag(dyn_css, "style"));
+                css.append("</style>");
+            }
         } else {
+            // Cache escaped static CSS so inline mode does not re-scan 20+ KB on every request.
+            static std::mutex esc_mu;
+            static std::string cached_src;
+            static std::string cached_esc;
+            std::string static_esc;
+            if (!detail::all_css_block().empty()) {
+                const std::scoped_lock lk(esc_mu);
+                if (cached_src != detail::all_css_block()) {
+                    cached_src = detail::all_css_block();
+                    cached_esc = detail::escape_closing_tag(cached_src, "style");
+                }
+                static_esc = cached_esc;
+            }
+            css.reserve(15 + static_esc.size() + dyn_css.size());
+            css.append("<style>");
+            css.append(static_esc);
+            if (!dyn_css.empty()) {
+                css.append(detail::escape_closing_tag(dyn_css, "style"));
+            }
+            css.append("</style>");
+        }
+
+        const std::string_view inner_sv(inner);
+        const auto sentinel_pos = inner_sv.find(STYLES_SENTINEL);
+        std::string out;
+        out.reserve(32 + lang.size() + inner.size() + css.size());
+        if (lang.empty()) {
+            out.append("<!DOCTYPE html><html>");
+        } else {
+            out.append("<!DOCTYPE html><html lang=\"");
+            sanitize::append_html_escaped(out, lang);
+            out.append("\">");
+        }
+
+        if (sentinel_pos != std::string_view::npos) {
+            out.append(inner_sv.substr(0, sentinel_pos));
+            out.append(css);
+            out.append(inner_sv.substr(sentinel_pos + STYLES_SENTINEL.size()));
+            out.append("</html>");
+        } else {
+            out.append(inner_sv);
+            out.append("</html>");
             size_t head_insert = std::string::npos;
             for (size_t search = 0; (search = out.find("<head", search)) != std::string::npos; search += 5) {
                 if (search + 5 < out.size()) {
@@ -349,17 +460,19 @@ struct html_doc : Node {
             }
         }
 
-        std::string js;
-        for (const auto& [k, snippet] : detail::ui_js_registry()) {
-            js += snippet;
-        }
-        if (!js.empty()) {
-            const auto script = "<script>" + detail::escape_closing_tag(js, "script") + "</script>";
-            const auto body = out.rfind("</body>");
-            if (body != std::string::npos) {
-                out.insert(body, script);
-            } else {
-                out += script;
+        if (!detail::ui_js_registry().empty()) {
+            std::string js;
+            for (const auto& [k, snippet] : detail::ui_js_registry()) {
+                js += snippet;
+            }
+            if (!js.empty()) {
+                const auto script = "<script>" + detail::escape_closing_tag(js, "script") + "</script>";
+                const auto body = out.rfind("</body>");
+                if (body != std::string::npos) {
+                    out.insert(body, script);
+                } else {
+                    out += script;
+                }
             }
         }
         return out;

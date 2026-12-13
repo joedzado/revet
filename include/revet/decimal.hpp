@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <ranges>
@@ -48,15 +49,35 @@ public:
         if (dot != std::string_view::npos && frac.empty()) {
             throw DecimalError("decimal: invalid number");
         }
+        if (frac.size() > kMaxScale) {
+            throw DecimalError("decimal: scale too large");
+        }
+        // Single-pass 64-bit fast path for <= 18 total digits (fits in uint64_t without overflow).
+        if (whole.size() + frac.size() <= 18) {
+            std::uint64_t acc = 0;
+            for (const char c : whole) {
+                const auto d = static_cast<unsigned>(static_cast<unsigned char>(c - '0'));
+                if (d > 9U) {
+                    throw DecimalError("decimal: invalid number");
+                }
+                acc = (acc * 10U) + d;
+            }
+            for (const char c : frac) {
+                const auto d = static_cast<unsigned>(static_cast<unsigned char>(c - '0'));
+                if (d > 9U) {
+                    throw DecimalError("decimal: invalid number");
+                }
+                acc = (acc * 10U) + d;
+            }
+            const auto value = static_cast<wide>(acc);
+            return {negative ? -value : value, static_cast<int>(frac.size())};
+        }
         const auto is_digit = [](char c) -> bool { return c >= '0' && c <= '9'; };
         if (!std::ranges::all_of(whole, is_digit) || !std::ranges::all_of(frac, is_digit)) {
             throw DecimalError("decimal: invalid number");
         }
         const auto shift_in = [](wide acc, char c) -> wide { return add_checked(mul_checked(acc, 10), c - '0'); };
         const wide value = std::ranges::fold_left(frac, std::ranges::fold_left(whole, wide{0}, shift_in), shift_in);
-        if (frac.size() > kMaxScale) {
-            throw DecimalError("decimal: scale too large");
-        }
         return {negative ? -value : value, static_cast<int>(frac.size())};
     }
 
@@ -75,19 +96,54 @@ public:
     }
 
     [[nodiscard]] auto to_string() const -> std::string {
-        std::string digits;
-        // Digits of |value_|, most significant first; zero is "0".
-        for (wide v = value_ < 0 ? -value_ : value_; v != 0 || digits.empty(); v /= 10) {
-            digits.insert(digits.begin(), static_cast<char>('0' + static_cast<int>(v % 10)));
-        }
-        if (scale_ > 0) {
-            const auto s = static_cast<std::size_t>(scale_);
-            if (digits.size() <= s) {
-                digits.insert(0, s - digits.size() + 1, '0');
+        std::array<char, 64> rev{};
+        std::size_t n = 0;
+        const uwide mag = value_ < 0 ? static_cast<uwide>(-value_) : static_cast<uwide>(value_);
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        if (mag <= static_cast<uwide>(UINT64_MAX)) {
+            auto v = static_cast<std::uint64_t>(mag);
+            while (v != 0 || n == 0) {
+                rev[n++] = static_cast<char>('0' + (v % 10U));
+                v /= 10U;
             }
-            digits.insert(digits.size() - s, 1, '.');
+        } else {
+            uwide v = mag;
+            while (v > static_cast<uwide>(UINT64_MAX)) {
+                constexpr std::uint64_t kChunk = 1'000'000'000ULL;
+                auto rem = static_cast<std::uint64_t>(v % kChunk);
+                v /= kChunk;
+                for (int k = 0; k < 9; ++k) {
+                    rev[n++] = static_cast<char>('0' + (rem % 10U));
+                    rem /= 10U;
+                }
+            }
+            auto lo = static_cast<std::uint64_t>(v);
+            while (lo != 0 || n == 0) {
+                rev[n++] = static_cast<char>('0' + (lo % 10U));
+                lo /= 10U;
+            }
         }
-        return value_ < 0 ? "-" + digits : digits;
+        const auto s = static_cast<std::size_t>(scale_);
+        while (n <= s) {
+            rev[n++] = '0';
+        }
+        const std::size_t total = n + (value_ < 0 ? 1U : 0U) + (scale_ > 0 ? 1U : 0U);
+        std::string out;
+        out.resize_and_overwrite(total, [&](char* buf, std::size_t /*cap*/) noexcept -> std::size_t {
+            char* p = buf;
+            if (value_ < 0) {
+                *p++ = '-';
+            }
+            for (std::size_t i = n; i > 0; --i) {
+                if (scale_ > 0 && i == s) {
+                    *p++ = '.';
+                }
+                *p++ = rev[i - 1];
+            }
+            return total;
+        });
+        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        return out;
     }
 
     friend auto operator+(const Decimal& a, const Decimal& b) -> Decimal {
@@ -186,8 +242,19 @@ private:
         }
     }
 
+    static constexpr auto pow10_table() -> std::array<wide, kMaxScale + 1> {
+        std::array<wide, kMaxScale + 1> t{};
+        t[0] = 1;
+        for (int i = 1; i <= kMaxScale; ++i) {
+            t[static_cast<std::size_t>(i)] = t[static_cast<std::size_t>(i - 1)] * 10;
+        }
+        return t;
+    }
+
     static auto pow10(int n) -> wide {
-        return std::ranges::fold_left(std::views::repeat(wide{10}, n), wide{1}, mul_checked);
+        static constexpr auto kTable = pow10_table();
+        check_scale(n);
+        return kTable.at(static_cast<std::size_t>(n));
     }
 
     static auto add_checked(wide a, wide b) -> wide {

@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -21,13 +23,28 @@ inline auto to_pg_param(T&& arg) -> std::string {
     if constexpr (std::is_same_v<U, bool>) {
         return arg ? "true" : "false";
     } else if constexpr (std::is_floating_point_v<U>) {
-        return std::format("{:.17g}", static_cast<double>(arg));
-    } else if constexpr (std::is_integral_v<U>) {
-        if constexpr (std::is_unsigned_v<U>) {
-            return std::format("{}", static_cast<uint64_t>(arg));
-        } else {
-            return std::format("{}", static_cast<int64_t>(arg));
+        const auto v = static_cast<double>(arg);
+        std::array<char, 64> buf{};
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::general, 17);
+        if (ec == std::errc{}) {
+            return {buf.data(), static_cast<std::size_t>(ptr - buf.data())};
         }
+        return std::format("{:.17g}", v);
+    } else if constexpr (std::is_integral_v<U>) {
+        std::string out;
+        out.resize_and_overwrite(24, [arg](char* buf, std::size_t cap) noexcept -> std::size_t {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            const auto [ptr, ec] = [&] {
+                if constexpr (std::is_unsigned_v<U>) {
+                    return std::to_chars(buf, buf + cap, static_cast<uint64_t>(arg));
+                } else {
+                    return std::to_chars(buf, buf + cap, static_cast<int64_t>(arg));
+                }
+            }();
+            return ec == std::errc{} ? static_cast<std::size_t>(ptr - buf) : 0;
+        });
+        return out;
     } else if constexpr (requires { arg.to_string(); } && !std::is_convertible_v<U, std::string_view>) {
         return arg.to_string(); // revet::Decimal and similar
     } else {
@@ -61,33 +78,46 @@ inline auto to_nullable_pg_param(T&& arg) -> std::optional<std::string> {
 // literal, quoted identifier, comment or dollar-quoted body is left alone. Write
 // ?? for a literal ? operator (for example the jsonb "has key" operator).
 inline auto positional_sql(std::string_view sql) -> std::string {
+    if (!sql.contains('?')) {
+        return std::string(sql);
+    }
     std::string out;
     out.reserve(sql.size() + 16);
     int next_param = 1;
     size_t i = 0;
 
     const auto copy_until = [&](size_t end) -> void {
-        out.append(sql.substr(i, end - i));
+        out.append(sql.data() + i, end - i); // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
         i = end;
     };
-    const auto is_ident = [](char c) -> bool { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+    const auto is_ident = [](char c) noexcept -> bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
 
     while (i < sql.size()) {
-        const char c = sql.at(i);
-        const char next = i + 1 < sql.size() ? sql.at(i + 1) : '\0';
+        const size_t special = sql.find_first_of("'\"-/$?", i);
+        if (special == std::string_view::npos) {
+            copy_until(sql.size());
+            break;
+        }
+        if (special > i) {
+            copy_until(special);
+        }
+        const char c = sql[i];
+        const char next = i + 1 < sql.size() ? sql[i + 1] : '\0';
 
         if (c == '\'' || c == '"') {
             // E'...' strings also escape with a backslash. The prefix only counts
             // when it is a whole token, so name'x' style text is not misread.
-            const bool backslash = c == '\'' && i > 0 && (sql.at(i - 1) == 'e' || sql.at(i - 1) == 'E') &&
-                                   (i < 2 || !is_ident(sql.at(i - 2)));
+            const bool backslash =
+                c == '\'' && i > 0 && (sql[i - 1] == 'e' || sql[i - 1] == 'E') && (i < 2 || !is_ident(sql[i - 2]));
             size_t j = i + 1;
             while (j < sql.size()) {
-                if (backslash && sql.at(j) == '\\') {
+                if (backslash && sql[j] == '\\') {
                     j += 2;
-                } else if (sql.at(j) == c) {
+                } else if (sql[j] == c) {
                     // A doubled quote is an escaped quote, not the end.
-                    if (j + 1 < sql.size() && sql.at(j + 1) == c) {
+                    if (j + 1 < sql.size() && sql[j + 1] == c) {
                         j += 2;
                     } else {
                         break;
@@ -116,30 +146,36 @@ inline auto positional_sql(std::string_view sql) -> std::string {
                 }
             }
             copy_until(std::min(j, sql.size()));
-        } else if (c == '$' && (i == 0 || !is_ident(sql.at(i - 1)))) {
+        } else if (c == '$' && (i == 0 || !is_ident(sql[i - 1]))) {
             // $tag$ ... $tag$ (tag may be empty). Anything else, like $1, is copied.
             size_t tag_end = i + 1;
-            while (tag_end < sql.size() && is_ident(sql.at(tag_end))) {
+            while (tag_end < sql.size() && is_ident(sql[tag_end])) {
                 ++tag_end;
             }
-            const bool tag_ok = tag_end < sql.size() && sql.at(tag_end) == '$' &&
-                                std::isdigit(static_cast<unsigned char>(sql.at(i + 1))) == 0;
+            const bool tag_ok =
+                tag_end < sql.size() && sql[tag_end] == '$' && !(sql[i + 1] >= '0' && sql[i + 1] <= '9');
             if (tag_ok) {
                 const std::string_view tag = sql.substr(i, tag_end - i + 1);
                 const size_t close = sql.find(tag, tag_end + 1);
                 copy_until(close == std::string_view::npos ? sql.size() : close + tag.size());
             } else {
-                out += c;
+                out.push_back(c);
                 ++i;
             }
         } else if (c == '?' && next == '?') {
-            out += '?';
+            out.push_back('?');
             i += 2;
         } else if (c == '?') {
-            out += std::format("${}", next_param++);
+            std::array<char, 16> num{};
+            num[0] = '$';
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            const auto [ptr, ec] = std::to_chars(num.data() + 1, num.data() + num.size(), next_param++);
+            if (ec == std::errc{}) {
+                out.append(num.data(), static_cast<std::size_t>(ptr - num.data()));
+            }
             ++i;
         } else {
-            out += c;
+            out.push_back(c);
             ++i;
         }
     }

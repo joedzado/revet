@@ -93,7 +93,7 @@ struct Field {
     explicit constexpr Field(std::string_view n, Rules... rs) : name(n), rules(rs...) {}
 
     void validate(std::string_view val, std::vector<Error>& out) const {
-        std::apply([&val, &out, this](const auto&... rule) -> auto { (check_rule(rule, val, out), ...); }, rules);
+        std::apply([&](const auto&... rule) -> auto { (check_rule(rule, val, out), ...); }, rules);
     }
 
 private:
@@ -129,7 +129,7 @@ constexpr auto schema(Fields... fs) {
 template<typename... Fields>
 auto check(const web::ParamMap& data, const Schema<Fields...>& s) -> Result {
     std::vector<Error> errs;
-    std::apply([&](const auto&... f) -> auto { (f.validate(data.get(f.name), errs), ...); }, s.fields);
+    std::apply([&](const auto&... f) -> auto { (f.validate(data.get_view(f.name), errs), ...); }, s.fields);
     if (errs.empty()) {
         return {};
     }

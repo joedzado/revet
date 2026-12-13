@@ -41,11 +41,13 @@ else()
 
     # libsodium 1.0.22 — official release tarball, built with its configure script.
     set(REVET_SODIUM_PREFIX "${CMAKE_BINARY_DIR}/vendor/libsodium")
-    # libsodium's configure does not know the macOS SDK; pass it explicitly.
-    set(REVET_SODIUM_FLAGS "")
+    # libsodium's configure skips -O2 whenever CFLAGS is set, so pass -O3 explicitly.
+    set(REVET_SODIUM_CFLAGS "-O3")
+    set(REVET_SODIUM_LDFLAGS "")
     if(APPLE)
         execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE REVET_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
-        set(REVET_SODIUM_FLAGS "-isysroot ${REVET_SDK_PATH}")
+        set(REVET_SODIUM_CFLAGS "-O3 -isysroot ${REVET_SDK_PATH}")
+        set(REVET_SODIUM_LDFLAGS "-isysroot ${REVET_SDK_PATH}")
     endif()
     include(ExternalProject)
     ExternalProject_Add(libsodium_build
@@ -53,7 +55,7 @@ else()
         URL_HASH SHA256=adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349
         PREFIX "${REVET_SODIUM_PREFIX}"
         BUILD_IN_SOURCE TRUE
-        CONFIGURE_COMMAND ./configure --prefix=${REVET_SODIUM_PREFIX} --disable-shared --enable-static CC=${CMAKE_C_COMPILER} "CFLAGS=${REVET_SODIUM_FLAGS}" "LDFLAGS=${REVET_SODIUM_FLAGS}"
+        CONFIGURE_COMMAND ./configure --prefix=${REVET_SODIUM_PREFIX} --disable-shared --enable-static CC=${CMAKE_C_COMPILER} "CFLAGS=${REVET_SODIUM_CFLAGS}" "LDFLAGS=${REVET_SODIUM_LDFLAGS}"
         BUILD_COMMAND make
         INSTALL_COMMAND make install
         BUILD_BYPRODUCTS "${REVET_SODIUM_PREFIX}/lib/libsodium.a"
@@ -69,4 +71,38 @@ endif()
 if(REVET_BUILDING_FRAMEWORK)
     set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     add_subdirectory("${REVET_VENDOR_DIR}/ftxui" "${CMAKE_BINARY_DIR}/vendor/ftxui" EXCLUDE_FROM_ALL)
+elseif(TARGET revet_core)
+    # App builds inherit optional zlib-ng acceleration and ThinLTO from vendor.cmake.
+    option(REVET_USE_ZLIB_NG "Use zlib-ng for HTTP gzip compression when available" ON)
+    if(REVET_USE_ZLIB_NG AND NOT CMAKE_CROSSCOMPILING)
+        find_path(ZLIBNG_INCLUDE_DIR zlib-ng.h HINTS /opt/homebrew/opt/zlib-ng/include /usr/local/opt/zlib-ng/include)
+        find_library(ZLIBNG_LIB NAMES z-ng HINTS /opt/homebrew/opt/zlib-ng/lib /usr/local/opt/zlib-ng/lib)
+        if(ZLIBNG_INCLUDE_DIR AND ZLIBNG_LIB)
+            target_compile_definitions(revet_core INTERFACE REVET_HAS_ZLIB_NG=1)
+            target_include_directories(revet_core SYSTEM INTERFACE ${ZLIBNG_INCLUDE_DIR})
+            target_link_libraries(revet_core INTERFACE ${ZLIBNG_LIB})
+        endif()
+    endif()
+    option(REVET_LTO "Enable ThinLTO for Release builds" OFF)
+    if(REVET_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+            target_compile_options(revet_core INTERFACE -flto=thin)
+            target_link_options(revet_core INTERFACE -flto=thin)
+        elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+            target_compile_options(revet_core INTERFACE -flto)
+            target_link_options(revet_core INTERFACE -flto)
+        endif()
+    endif()
+    option(REVET_PGO_GENERATE "Instrument Release builds for Profile-Guided Optimization" OFF)
+    set(REVET_PGO_USE "" CACHE FILEPATH "Path to merged PGO .profdata (Clang) or profile dir (GCC)")
+    if(REVET_PGO_GENERATE AND NOT REVET_PGO_USE STREQUAL "")
+        message(FATAL_ERROR "REVET_PGO_GENERATE and REVET_PGO_USE cannot be enabled simultaneously")
+    endif()
+    if(REVET_PGO_GENERATE AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_options(revet_core INTERFACE -fprofile-instr-generate)
+        target_link_options(revet_core INTERFACE -fprofile-instr-generate)
+    elseif(NOT REVET_PGO_USE STREQUAL "" AND CMAKE_BUILD_TYPE STREQUAL "Release")
+        target_compile_options(revet_core INTERFACE -fprofile-instr-use=${REVET_PGO_USE} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
+        target_link_options(revet_core INTERFACE -fprofile-instr-use=${REVET_PGO_USE})
+    endif()
 endif()

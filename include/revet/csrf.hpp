@@ -21,17 +21,30 @@ inline auto generate_token() -> std::string {
     web::crypto::init();
     std::array<unsigned char, 32> buf{};
     randombytes_buf(buf.data(), buf.size());
-    std::vector<char> hex((buf.size() * 2) + 1);
+    std::array<char, 65> hex{};
     sodium_bin2hex(hex.data(), hex.size(), buf.data(), buf.size());
-    return {hex.data()};
+    return std::string(hex.data(), 64);
 }
 
 inline auto seal_cookie(std::string_view raw_token) -> std::string {
+    if (raw_token.size() <= 120) {
+        std::array<char, 128> buf{};
+        std::memcpy(buf.data(), k_domain_prefix.data(), k_domain_prefix.size());
+        if (!raw_token.empty()) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            std::memcpy(buf.data() + k_domain_prefix.size(), raw_token.data(), raw_token.size());
+        }
+        auto sealed = web::crypto::encrypt(std::string_view(buf.data(), k_domain_prefix.size() + raw_token.size()));
+        sodium_memzero(buf.data(), buf.size());
+        return sealed;
+    }
     std::string payload;
     payload.reserve(k_domain_prefix.size() + raw_token.size());
     payload += k_domain_prefix;
     payload += raw_token;
-    return web::crypto::encrypt(payload);
+    auto sealed = web::crypto::encrypt(payload);
+    sodium_memzero(payload.data(), payload.size());
+    return sealed;
 }
 
 // Recover the plaintext CSRF token from an encrypted cookie value. Returns
@@ -53,7 +66,8 @@ inline auto unseal_cookie(std::string_view sealed) -> std::string {
             !std::ranges::all_of(tok, [](unsigned char c) -> bool { return std::isxdigit(c) != 0; })) {
             return "";
         }
-        return std::string(tok);
+        plain.erase(0, k_domain_prefix.size());
+        return plain;
     }
     // Backwards compatibility for legacy unprefixed tokens (e.g. unit tests);
     // still rejects structured/packed state cookies containing delimiters or control chars.
@@ -89,7 +103,7 @@ inline auto token_from(const Request& req) -> std::string {
     if (!req.csrf_token.empty()) {
         return req.csrf_token;
     }
-    return unseal_cookie(req.cookies.get(k_cookie_name));
+    return unseal_cookie(req.cookies.get_view(k_cookie_name));
 }
 
 inline auto field(const Request& req) -> html::Node {
@@ -124,7 +138,11 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
     if (req.path.path == "/api" || req.path.path.starts_with("/api/")) {
         return next();
     }
-    const std::string sealed_in = req.cookies.get(k_cookie_name);
+    if ((req.method == Method::GET || req.method == Method::HEAD) &&
+        (req.path.path.starts_with("/_revet/") || req.path.path.starts_with("/_app/"))) {
+        return next();
+    }
+    const std::string_view sealed_in = req.cookies.get_view(k_cookie_name);
     std::string raw_token = unseal_cookie(sealed_in);
     const bool need_rotate = raw_token.empty();
 
@@ -141,9 +159,9 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
     // Validate for state-changing methods.
     if (req.method == Method::POST || req.method == Method::PUT || req.method == Method::PATCH ||
         req.method == Method::DEL) {
-        std::string provided = req.form.get(k_field_name);
+        std::string_view provided = req.form.get_view(k_field_name);
         if (provided.empty()) {
-            provided = req.headers.get(k_header_name);
+            provided = req.headers.get_view(k_header_name);
         }
 
         // Two conditions to reject:
