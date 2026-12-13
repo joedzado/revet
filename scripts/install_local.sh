@@ -42,8 +42,8 @@ fi
 # Framework deps (curl, catch2) from Conan, with the same "revet" profile the CLI uses.
 conan profile path revet >/dev/null 2>&1 || conan profile detect --name revet >/dev/null
 conan install . --output-folder="$BUILD_DIR/conan" --build=missing -s build_type=Release -pr:h=revet -pr:b=revet
-cmake "${GEN[@]}" -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$BUILD_DIR"
+cmake "${GEN[@]}" -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF
+cmake --build "$BUILD_DIR" --target revet_cli revet_codegen_tool revet_core
 
 # ── install ───────────────────────────────────────────────────────────────────
 info "Installing revet to $PREFIX..."
@@ -88,7 +88,9 @@ if [ -f "$SRC_DIR/scripts/update.sh" ]; then
     mv "$UPDATE_TMP" "$REVET_HOME/update.sh"
 fi
 
-if [ -w "$(dirname "$BIN_LINK")" ]; then
+if [ "$(readlink "$BIN_LINK" 2>/dev/null || true)" = "$PREFIX/revet" ]; then
+    : # symlink already points to current install
+elif [ -w "$(dirname "$BIN_LINK")" ]; then
     ln -sf "$PREFIX/revet" "$BIN_LINK"
 else
     sudo ln -sf "$PREFIX/revet" "$BIN_LINK"
