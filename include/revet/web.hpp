@@ -47,21 +47,9 @@
 // Network headers
 #include <arpa/inet.h>
 #include <csignal>
-#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
-// macOS <sys/event.h> forward-declares `struct proc;` globally; alias it during include to avoid colliding with app
-// namespaces.
-#define proc revet_sys_event_proc_
-#include <sys/event.h>
-#undef proc
-#define REVET_HAS_KQUEUE 1
-#elif defined(__linux__)
-#include <sys/epoll.h>
-#define REVET_HAS_EPOLL 1
-#endif
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -3015,7 +3003,17 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     return true;
 }
 
-#if defined(REVET_HAS_KQUEUE) || defined(REVET_HAS_EPOLL)
+struct ReactorEvent {
+    int fd = -1;
+    bool is_listener = false;
+    bool peer_closed_empty = false;
+};
+
+auto reactor_create() noexcept -> int;
+auto reactor_add_listener(int ev_fd, int lfd) noexcept -> bool;
+auto reactor_arm_oneshot(int ev_fd, int fd) noexcept -> bool;
+auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int timeout_ms) noexcept -> int;
+
 struct ParkedConn {
     int fd = -1;
     std::string peer;
@@ -3031,16 +3029,7 @@ public:
     static constexpr int kIdleTimeoutSec = 15;
     static constexpr std::size_t kMaxParkedConns = 4096;
 
-    KeepAliveReactor() {
-#if defined(REVET_HAS_KQUEUE)
-        ev_fd_ = ::kqueue();
-        if (ev_fd_ >= 0) {
-            (void)::fcntl(ev_fd_, F_SETFD, FD_CLOEXEC);
-        }
-#else
-        ev_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-#endif
-    }
+    KeepAliveReactor() : ev_fd_(reactor_create()) {}
 
     ~KeepAliveReactor() {
         if (ev_fd_ >= 0) {
@@ -3063,16 +3052,7 @@ public:
     }
 
     auto add_listener(int fd) const noexcept -> bool {
-#if defined(REVET_HAS_KQUEUE)
-        struct kevent ev {};
-        EV_SET(&ev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-        return ::kevent(ev_fd_, &ev, 1, nullptr, 0, nullptr) == 0;
-#else
-        epoll_event ev{};
-        ev.events = EPOLLIN;
-        ev.data.fd = fd;
-        return ::epoll_ctl(ev_fd_, EPOLL_CTL_ADD, fd, &ev) == 0;
-#endif
+        return reactor_add_listener(ev_fd_, fd);
     }
 
     // Thread-safe: called from worker threads after finishing a keep-alive request.
@@ -3086,21 +3066,7 @@ public:
             }
             parked_.insert_or_assign(fd, std::move(conn));
         }
-        bool ok = false;
-#if defined(REVET_HAS_KQUEUE)
-        struct kevent ev {};
-        EV_SET(&ev, static_cast<uintptr_t>(fd), EVFILT_READ, EV_ADD | EV_ENABLE | EV_ONESHOT, 0, 0,
-               reinterpret_cast<void*>(
-                   1)); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
-        ok = (::kevent(ev_fd_, &ev, 1, nullptr, 0, nullptr) == 0);
-#else
-        epoll_event ev{};
-        ev.events = EPOLLIN | EPOLLONESHOT | EPOLLRDHUP;
-        ev.data.fd = fd;
-        ok = (::epoll_ctl(ev_fd_, EPOLL_CTL_ADD, fd, &ev) == 0) ||
-             (errno == EEXIST && ::epoll_ctl(ev_fd_, EPOLL_CTL_MOD, fd, &ev) == 0);
-#endif
-        if (!ok) {
+        if (!reactor_arm_oneshot(ev_fd_, fd)) {
             const std::scoped_lock lk(mu_);
             if (parked_.erase(fd) > 0) {
                 ::close(fd);
@@ -3164,7 +3130,6 @@ inline void serve_client_reactor(ParkedConn conn, const std::vector<Route>& all_
     }
     ::close(conn.fd);
 }
-#endif
 
 inline void serve_client_keepalive(int client_fd, const std::vector<Route>& all_routes, std::string peer,
                                    std::atomic<int>& active_workers, int max_workers) {
@@ -3256,7 +3221,6 @@ inline void listen(const std::vector<Route>& all_routes) {
                  cfg.port, cfg.binds.empty() ? std::string("every interface") : std::format("{}", cfg.binds), rthreads,
                  ithreads);
 
-#if defined(REVET_HAS_KQUEUE) || defined(REVET_HAS_EPOLL)
     detail::KeepAliveReactor reactor;
     if (reactor.valid()) {
         std::vector<int> listener_fds;
@@ -3294,26 +3258,22 @@ inline void listen(const std::vector<Route>& all_routes) {
         };
 
         auto next_sweep = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
-#if defined(REVET_HAS_KQUEUE)
-        std::array<struct kevent, 64> events{};
-        const timespec ts{.tv_sec = 0, .tv_nsec = 250'000'000L};
+        std::array<detail::ReactorEvent, 64> events{};
         while (true) {
-            const int n = ::kevent(reactor.fd(), nullptr, 0, events.data(), static_cast<int>(events.size()), &ts);
+            const int n = detail::reactor_wait(reactor.fd(), events.data(), events.size(), 250);
             if (n > 0) {
                 for (int i = 0; i < n; ++i) {
                     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
                     const auto& ev = events[static_cast<std::size_t>(i)];
-                    const int fd = static_cast<int>(ev.ident);
-                    if (ev.udata == nullptr && is_listener(fd)) {
-                        accept_one(fd);
+                    if ((ev.is_listener || is_listener(ev.fd)) && is_listener(ev.fd)) {
+                        accept_one(ev.fd);
                         continue;
                     }
-                    auto conn = reactor.take(fd);
+                    auto conn = reactor.take(ev.fd);
                     if (!conn) {
                         continue;
                     }
-                    // Peer cleanly closed with zero buffered bytes: close directly without waking a worker.
-                    if ((ev.flags & EV_EOF) != 0 && ev.data == 0) { // NOLINT(*-signed-bitwise)
+                    if (ev.peer_closed_empty) {
                         ::close(conn->fd);
                         continue;
                     }
@@ -3328,41 +3288,7 @@ inline void listen(const std::vector<Route>& all_routes) {
                 next_sweep = now + std::chrono::milliseconds(250);
             }
         }
-#else
-        std::array<epoll_event, 64> events{};
-        while (true) {
-            const int n = ::epoll_wait(reactor.fd(), events.data(), static_cast<int>(events.size()), 250);
-            if (n > 0) {
-                for (int i = 0; i < n; ++i) {
-                    // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-                    const auto& ev = events[static_cast<std::size_t>(i)];
-                    const int fd = ev.data.fd;
-                    if (is_listener(fd)) {
-                        accept_one(fd);
-                        continue;
-                    }
-                    auto conn = reactor.take(fd);
-                    if (!conn) {
-                        continue;
-                    }
-                    if ((ev.events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0 && (ev.events & EPOLLIN) == 0) {
-                        ::close(conn->fd);
-                        continue;
-                    }
-                    detail::request_pool()->submit([c = std::move(*conn), &all_routes, &reactor]() mutable -> void {
-                        detail::serve_client_reactor(std::move(c), all_routes, reactor);
-                    });
-                }
-            }
-            const auto now = std::chrono::steady_clock::now();
-            if (now >= next_sweep) {
-                reactor.sweep_expired(now);
-                next_sweep = now + std::chrono::milliseconds(250);
-            }
-        }
-#endif
     }
-#endif
 
     std::atomic<int> active_workers{0};
     while (true) {
