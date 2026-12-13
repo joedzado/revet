@@ -52,7 +52,11 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+// macOS <sys/event.h> forward-declares `struct proc;` globally; alias it during include to avoid colliding with app
+// namespaces.
+#define proc revet_sys_event_proc_
 #include <sys/event.h>
+#undef proc
 #define REVET_HAS_KQUEUE 1
 #elif defined(__linux__)
 #include <sys/epoll.h>
