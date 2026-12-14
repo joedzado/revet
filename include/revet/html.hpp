@@ -737,7 +737,8 @@ struct NodeView {
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
                 (!std::is_same_v<T, unsigned char>)
     NodeView(T v) {
-        owned.resize_and_overwrite(24, [v](char* buf, size_t cap) noexcept -> size_t {
+        // 22 holds any 64-bit integer and is the most a string keeps without allocating.
+        owned.resize_and_overwrite(22, [v](char* buf, size_t cap) noexcept -> size_t {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
             const auto [ptr, ec] = std::to_chars(buf, buf + cap, v);
             return ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0;
