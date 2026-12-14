@@ -14,6 +14,7 @@
 #endif
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -52,6 +53,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -727,50 +729,115 @@ inline auto mime_for(std::string_view path) -> std::string_view {
     return "application/octet-stream";
 }
 
-// The file a request path names, inside the public root. Empty (so a 404) for anything that could leave
-// it: an absolute path (`root / "/etc/passwd"` is `/etc/passwd`), a `..` component, a symlink escaping
-// public_root(), or a NUL. Route params are percent-decoded, so `serve_file(req.params.get("file"))`
-// receives all of these straight from a client.
-inline auto resolve_path(std::string_view path) -> std::filesystem::path {
-    const std::filesystem::path rel{std::string(path)};
-    if (path.empty() || path.contains('\0') || rel.has_root_path() ||
-        std::ranges::any_of(rel, [](const std::filesystem::path& part) -> bool { return part == ".."; })) {
-        return {};
-    }
+// Whether any '/'-separated part of path is "..".
+constexpr auto has_parent_part(std::string_view path) -> bool {
+    return std::ranges::any_of(std::views::split(path, '/'),
+                               [](const auto& part) -> bool { return std::string_view(part) == ".."; });
+}
+static_assert(has_parent_part("..") && has_parent_part("a/../b") && has_parent_part("a/.."));
+static_assert(!has_parent_part("a/..b/c..") && !has_parent_part("...") && !has_parent_part(""));
+
+// The canonical public root, or the working directory when none is set. Empty if it cannot be
+// resolved. Each thread resolves it again only when the root or the working directory is another
+// path than the last time it asked.
+inline auto canonical_root() -> const std::string& {
+    struct Seen {
+        std::string in;
+        std::string canon;
+    };
+    thread_local Seen seen;
+    static const std::string none;
     std::error_code ec;
     const auto& root = public_root();
-    std::filesystem::path base;
-    if (root.empty()) {
-        base = std::filesystem::canonical(std::filesystem::current_path(ec), ec);
-    } else {
-        static std::mutex root_mu;
-        static std::filesystem::path cached_in;
-        static std::filesystem::path cached_canon;
-        const std::scoped_lock lk(root_mu);
-        if (cached_in != root || cached_canon.empty()) {
-            cached_canon = std::filesystem::canonical(root, ec);
-            if (!ec) {
-                cached_in = root;
-            }
-        }
-        base = cached_canon;
-    }
-    if (ec || base.empty()) {
-        return {};
-    }
-    auto target = std::filesystem::weakly_canonical(base / rel, ec);
+    const std::filesystem::path cwd = root.empty() ? std::filesystem::current_path(ec) : std::filesystem::path{};
     if (ec) {
+        return none;
+    }
+    const auto& in = root.empty() ? cwd : root;
+    if (seen.canon.empty() || seen.in != in.native()) {
+        const auto canon = std::filesystem::canonical(in, ec);
+        if (ec) {
+            return none;
+        }
+        seen.in = in.native();
+        seen.canon = canon.string();
+    }
+    return seen.canon;
+}
+
+// path under the public root with every symlink on the way resolved; empty when it names
+// nothing or ends up outside the root.
+inline auto resolve_through_links(std::string_view path) -> std::filesystem::path {
+    const std::string& base = canonical_root();
+    if (base.empty()) {
         return {};
     }
-    auto base_s = base.string();
-    if (!base_s.ends_with('/')) {
-        base_s += '/';
+    std::string joined;
+    joined.reserve(base.size() + 1 + path.size());
+    joined = base;
+    if (!joined.ends_with('/')) {
+        joined += '/';
     }
-    const auto target_s = target.string();
-    if (target_s != base.string() && !target_s.starts_with(base_s)) {
+    const size_t prefix = joined.size(); // the root with its trailing slash
+    joined += path;
+    std::array<char, PATH_MAX> resolved; // NOLINT(cppcoreguidelines-pro-type-member-init,hicpp-member-init)
+    if (::realpath(joined.c_str(), resolved.data()) == nullptr) {
         return {};
     }
-    return target;
+    const std::string_view target(resolved.data());
+    if (target != base && !target.starts_with(std::string_view(joined).substr(0, prefix))) {
+        return {};
+    }
+    return {target};
+}
+
+// The file a request path names, inside the public root. Empty (so a 404) for anything that could leave
+// it: an absolute path (`root / "/etc/passwd"` is `/etc/passwd`), a `..` component, a symlink escaping
+// public_root(), or a NUL; and for a path that names nothing. Route params are percent-decoded, so
+// `serve_file(req.params.get("file"))` receives all of these straight from a client.
+//
+// Each part is looked at without following it. With no `..` and no symlink among them the file is
+// under the root by construction; a symlink anywhere sends the whole path through realpath instead.
+// With no root set the result is relative, so it is opened against the working directory as it is then.
+inline auto resolve_path(std::string_view path) -> std::filesystem::path {
+    if (path.empty() || path.contains('\0') || path.starts_with('/') || has_parent_part(path)) {
+        return {};
+    }
+    std::string full;
+    if (!public_root().empty()) {
+        const std::string& base = canonical_root();
+        if (base.empty()) {
+            return {};
+        }
+        full.reserve(base.size() + 1 + path.size());
+        full = base;
+        if (!full.ends_with('/')) {
+            full += '/';
+        }
+    }
+    const size_t prefix = full.size();
+    for (const auto part_chars : std::views::split(path, '/')) {
+        const std::string_view part(part_chars);
+        if (part.empty() || part == ".") {
+            continue;
+        }
+        if (full.size() > prefix) {
+            full += '/';
+        }
+        full += part;
+        struct stat st{};
+        if (::lstat(full.c_str(), &st) != 0) {
+            return {};
+        }
+        if (S_ISLNK(st.st_mode)) {
+            return resolve_through_links(path);
+        }
+    }
+    // Nothing named, or named as a directory ("a/", "a/."): never a file to serve.
+    if (full.size() == prefix || path.ends_with('/') || path.ends_with("/.")) {
+        return {};
+    }
+    return {std::move(full)};
 }
 
 auto gzip_compress(std::string_view input) -> std::optional<std::string>;

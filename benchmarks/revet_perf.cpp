@@ -676,6 +676,10 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                          auto resp = web::detail::read_file(fx.js_path, "application/javascript", "*");
                          do_not_optimize(resp.status);
                      }});
+    cases.push_back(
+        {"http_resolve_path css", [&] { do_not_optimize(web::detail::resolve_path("benchmarks/revet_perf.cpp")); }});
+    cases.push_back(
+        {"http_resolve_path missing", [&] { do_not_optimize(web::detail::resolve_path("css/no-such-file.css")); }});
     cases.push_back({"db_pg_params 6-arg", [&] {
                          const auto sql = db::postgres::detail::positional_sql(
                              "SELECT id, name FROM items WHERE org_id = ? AND score >= ? AND active = ? "

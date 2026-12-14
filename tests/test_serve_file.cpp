@@ -51,6 +51,60 @@ TEST_CASE("serve_file: nothing outside the public root is reachable", "[static]"
     }
 }
 
+TEST_CASE("serve_file: symlinks are followed inside the public root and refused when they leave it", "[static]") {
+    const Tree t;
+    const auto pub = t.base / "public";
+    std::filesystem::create_directories(t.base / "outside");
+    std::ofstream(t.base / "outside" / "o.txt") << "outside";
+    std::filesystem::create_symlink(pub / "fonts" / "a.txt", pub / "alias.txt");
+    std::filesystem::create_directory_symlink(pub / "fonts", pub / "type");
+    std::filesystem::create_symlink(t.base / "secret.txt", pub / "leak.txt");
+    std::filesystem::create_directory_symlink(t.base / "outside", pub / "out");
+    std::filesystem::create_symlink(pub / "nowhere.txt", pub / "dangling.txt");
+
+    REQUIRE(web::serve_file("alias.txt").body == "public");
+    REQUIRE(web::serve_file("type/a.txt").body == "public");
+    REQUIRE(web::serve_file("./fonts//a.txt").body == "public");
+    for (const std::string bad : std::initializer_list<std::string>{
+             "leak.txt", "out/o.txt", "out", "dangling.txt", "fonts", "fonts/", "fonts/a.txt/", "fonts/a.txt/x", ".",
+             "missing.txt", "missing/a.txt", std::string("fonts/a.txt\0x", 13), std::string(5000, 'a')}) {
+        const auto r = web::serve_file(bad);
+        INFO(bad);
+        REQUIRE(r.status.code == 404);
+        REQUIRE(r.body == "Not Found");
+    }
+    // A sibling whose name starts with the root's name is not inside the root.
+    std::filesystem::create_directories(t.base / "public-other");
+    std::ofstream(t.base / "public-other" / "p.txt") << "other";
+    std::filesystem::create_directory_symlink(t.base / "public-other", pub / "sib");
+    REQUIRE(web::serve_file("sib/p.txt").status.code == 404);
+}
+
+TEST_CASE("serve_file: the root in force at each call is the one used", "[static]") {
+    const Tree t;
+    std::filesystem::create_directories(t.base / "second");
+    std::ofstream(t.base / "second" / "s.txt") << "second";
+    REQUIRE(web::serve_file("fonts/a.txt").status.code == 200);
+    REQUIRE(web::serve_file("s.txt").status.code == 404);
+
+    web::set_public_root(t.base / "second");
+    REQUIRE(web::serve_file("s.txt").body == "second");
+    REQUIRE(web::serve_file("fonts/a.txt").status.code == 404);
+
+    // With no root set, the working directory is the root, wherever it is at the time.
+    web::set_public_root({});
+    const auto before = std::filesystem::current_path();
+    std::filesystem::current_path(t.base / "public");
+    const auto in_public = web::serve_file("fonts/a.txt");
+    std::filesystem::current_path(t.base / "second");
+    const auto in_second = web::serve_file("s.txt");
+    const auto gone = web::serve_file("fonts/a.txt");
+    std::filesystem::current_path(before);
+    REQUIRE(in_public.body == "public");
+    REQUIRE(in_second.body == "second");
+    REQUIRE(gone.status.code == 404);
+}
+
 namespace {
 auto script_text(char fill, std::size_t size) -> std::string {
     std::string text;
