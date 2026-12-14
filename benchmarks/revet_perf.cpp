@@ -275,8 +275,13 @@ struct Fixtures {
     std::string sqlite_path;
     std::unique_ptr<db::sqlite::Pool> sqlite_pool;
     web::Request static_req;
+    std::string js_path;
 
     ~Fixtures() {
+        if (!js_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(js_path, ec);
+        }
         sqlite_pool.reset();
         if (!sqlite_path.empty()) {
             std::error_code ec;
@@ -330,6 +335,23 @@ struct Fixtures {
 
         static_req.headers.data["accept-encoding"] = "gzip, deflate, br";
         (void)web::serve_static_asset(static_req, html_4k, "text/html", "public, max-age=3600");
+
+        {
+            // About 48 KB of script-like text: words drawn from a small vocabulary, so it
+            // compresses about as a real script does.
+            constexpr std::array<std::string_view, 16> words = {
+                "function", "return",  "const ", "element", "(event)", " => {",   "document.", "querySelector",
+                "if (",     "} else ", "this.",  "length",  "=== ",    "null;\n", "value",     "addEventListener"};
+            std::string js;
+            std::uint32_t x = 12345;
+            while (js.size() < 48 * 1024) {
+                x = (x * 1664525U) + 1013904223U;
+                js += words.at((x >> 13U) % words.size());
+                js += static_cast<char>('a' + ((x >> 20U) % 26U));
+            }
+            js_path = std::format("/tmp/revet_perf_js_{}.js", ::getpid());
+            std::ofstream(js_path, std::ios::binary) << js;
+        }
 
         sqlite_path = std::format("/tmp/revet_perf_db_{}.db", ::getpid());
         sqlite_pool = std::make_unique<db::sqlite::Pool>(sqlite_path, 1);
@@ -644,6 +666,15 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
     cases.push_back({"http_static_asset_gz", [&] {
                          do_not_optimize(
                              web::serve_static_asset(fx.static_req, fx.html_4k, "text/html", "public, max-age=3600"));
+                     }});
+    cases.push_back({"http_serve_file js 48KB gzip", [&] {
+                         auto resp = web::detail::read_file(fx.js_path, "application/javascript");
+                         web::detail::maybe_compress(fx.static_req, resp);
+                         do_not_optimize(resp.body);
+                     }});
+    cases.push_back({"http_serve_file js 48KB 304", [&] {
+                         auto resp = web::detail::read_file(fx.js_path, "application/javascript", "*");
+                         do_not_optimize(resp.status);
                      }});
     cases.push_back({"db_pg_params 6-arg", [&] {
                          const auto sql = db::postgres::detail::positional_sql(

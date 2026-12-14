@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <any>
 #include <array>
+#include <atomic>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -96,6 +97,20 @@ inline auto max_body_bytes() -> size_t {
 }
 inline void max_body_bytes(size_t bytes) {
     max_body_bytes_ref() = bytes;
+}
+
+// Memory the file cache may hold, in bytes. serve_file keeps compressible files it has read,
+// with their gzip form, so a repeat request skips the read and the compression. Default
+// 64 MiB; 0 turns the cache off.
+inline auto file_cache_bytes_ref() -> std::atomic<size_t>& {
+    static std::atomic<size_t> bytes{64UL * 1024UL * 1024UL};
+    return bytes;
+}
+inline auto file_cache_bytes() -> size_t {
+    return file_cache_bytes_ref().load(std::memory_order_relaxed);
+}
+inline void file_cache_bytes(size_t bytes) {
+    file_cache_bytes_ref().store(bytes, std::memory_order_relaxed);
 }
 
 // Where the app keeps its files. Priority: --data-dir, REVET_DATA_DIR, revet.toml `data_dir`, "data".
@@ -518,6 +533,10 @@ struct Request {
     std::shared_ptr<detail::TempDirGuard> upload_tmp_guard; // owns upload tmp dir for the request's full lifetime
 };
 
+namespace detail {
+struct CachedFile;
+} // namespace detail
+
 struct Response {
     std::string body;
     std::string location;
@@ -537,6 +556,9 @@ struct Response {
         cookie_max_age = age.count();
         return *this;
     }
+
+    // Set by serve_file: the cached file the body was copied from, with its gzip form.
+    std::shared_ptr<const detail::CachedFile> cached_file;
 };
 
 struct Context {
@@ -751,14 +773,91 @@ inline auto resolve_path(std::string_view path) -> std::filesystem::path {
     return target;
 }
 
+auto gzip_compress(std::string_view input) -> std::optional<std::string>;
+inline auto is_compressible_mime(std::string_view ct) -> bool;
+
+// A compressible file as it was on disk, and its gzip form (empty when gzip does not shrink it).
+struct CachedFile {
+    std::uintmax_t size = 0;
+    std::int64_t mtime_ticks = 0;
+    std::string raw;
+    std::string gzipped;
+};
+
+// Files serve_file has read, by path. An entry answers only for the size and modification
+// time it was read at, the same pair the ETag is made of, so a changed file is read again.
+class FileCache {
+public:
+    static constexpr std::size_t k_min_file = 1024; // smaller responses are not compressed
+    static constexpr std::size_t k_max_file = 1024UL * 1024UL;
+
+    static auto instance() -> FileCache& {
+        static FileCache cache;
+        return cache;
+    }
+    [[nodiscard]] auto find(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks)
+        -> std::shared_ptr<const CachedFile> {
+        const std::shared_lock lk(mu_);
+        const auto it = files_.find(path);
+        if (it == files_.end() || it->second->size != size || it->second->mtime_ticks != mtime_ticks) {
+            return nullptr;
+        }
+        return it->second;
+    }
+    // Keeps `raw` and compresses it. Returns nothing when the cache is off or the file cannot fit.
+    [[nodiscard]] auto store(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks,
+                             std::string_view raw) -> std::shared_ptr<const CachedFile> {
+        const std::size_t limit = config::file_cache_bytes();
+        auto file = std::make_shared<CachedFile>();
+        file->size = size;
+        file->mtime_ticks = mtime_ticks;
+        file->raw.assign(raw);
+        if (auto gz = gzip_compress(raw); gz && gz->size() < raw.size()) {
+            file->gzipped = std::move(*gz);
+        }
+        const std::size_t cost = file->raw.size() + file->gzipped.size();
+        if (cost > limit) {
+            return nullptr;
+        }
+        const std::unique_lock lk(mu_);
+        if (const auto it = files_.find(path); it != files_.end()) {
+            bytes_ -= it->second->raw.size() + it->second->gzipped.size();
+            files_.erase(it);
+        }
+        if (bytes_ + cost > limit) {
+            // Over the limit: start again. Responses in flight keep their file alive.
+            files_.clear();
+            bytes_ = 0;
+        }
+        bytes_ += cost;
+        files_.emplace(path, file);
+        return file;
+    }
+    void clear() {
+        const std::unique_lock lk(mu_);
+        files_.clear();
+        bytes_ = 0;
+    }
+
+private:
+    std::shared_mutex mu_;
+    std::unordered_map<std::string, std::shared_ptr<const CachedFile>> files_;
+    std::size_t bytes_ = 0;
+};
+
 inline auto read_file(const std::filesystem::path& full_path, std::string_view content_type,
                       std::string_view if_none_match = {}) -> Response {
     std::error_code ec;
-    if (full_path.empty() || !std::filesystem::is_regular_file(full_path, ec) || ec) {
+    if (full_path.empty()) {
         return {.body = "Not Found", .status = status::not_found};
     }
-    const auto fsize = std::filesystem::file_size(full_path, ec);
-    const auto mtime = std::filesystem::last_write_time(full_path, ec);
+    // One status call answers all three questions.
+    const std::filesystem::directory_entry entry(full_path, ec);
+    if (ec || !entry.is_regular_file(ec) || ec) {
+        return {.body = "Not Found", .status = status::not_found};
+    }
+    const auto fsize = entry.file_size(ec);
+    const auto mtime = entry.last_write_time(ec);
     std::string etag;
     if (!ec) {
         const auto ticks = mtime.time_since_epoch().count();
@@ -772,19 +871,33 @@ inline auto read_file(const std::filesystem::path& full_path, std::string_view c
             return r;
         }
     }
-    std::ifstream f(full_path, std::ios::binary);
-    if (!f) {
-        return {.body = "Not Found", .status = status::not_found};
-    }
+    const bool cacheable = !ec && fsize >= FileCache::k_min_file && fsize <= FileCache::k_max_file &&
+                           config::file_cache_bytes() != 0 && is_compressible_mime(content_type);
+    const std::int64_t ticks = ec ? 0 : static_cast<std::int64_t>(mtime.time_since_epoch().count());
+    std::shared_ptr<const CachedFile> cached =
+        cacheable ? FileCache::instance().find(full_path.native(), fsize, ticks) : nullptr;
     std::string body;
-    if (!ec && fsize > 0) {
-        body.resize(static_cast<std::size_t>(fsize));
-        f.read(body.data(), static_cast<std::streamsize>(fsize));
-        body.resize(static_cast<std::size_t>(f.gcount()));
+    if (cached) {
+        body = cached->raw;
     } else {
-        body.assign(std::istreambuf_iterator<char>(f), {});
+        std::ifstream f(full_path, std::ios::binary);
+        if (!f) {
+            return {.body = "Not Found", .status = status::not_found};
+        }
+        if (!ec && fsize > 0) {
+            body.resize(static_cast<std::size_t>(fsize));
+            f.read(body.data(), static_cast<std::streamsize>(fsize));
+            body.resize(static_cast<std::size_t>(f.gcount()));
+        } else {
+            body.assign(std::istreambuf_iterator<char>(f), {});
+        }
+        // Only a whole read is kept: a file that changed size under the read is not.
+        if (cacheable && body.size() == fsize) {
+            cached = FileCache::instance().store(full_path.native(), fsize, ticks, body);
+        }
     }
     Response r{.body = std::move(body), .content_type = std::string(content_type)};
+    r.cached_file = std::move(cached);
     if (!etag.empty()) {
         r.headers["ETag"] = std::move(etag);
     }
@@ -829,8 +942,7 @@ inline void maybe_compress(const Request& req, Response& resp, bool is_head = fa
     if (!ae.contains("gzip")) {
         return;
     }
-    if (auto gz = gzip_compress(resp.body); gz && gz->size() < resp.body.size()) {
-        resp.body = std::move(*gz);
+    const auto mark_gzip = [&] -> void {
         resp.headers["Content-Encoding"] = "gzip";
         if (const std::string_view vary = resp.headers.get_view("Vary");
             vary.empty() && !has_header_ci(resp.headers, "Vary")) {
@@ -838,6 +950,18 @@ inline void maybe_compress(const Request& req, Response& resp, bool is_head = fa
         } else if (!vary.empty() && !vary.contains("Accept-Encoding")) {
             resp.headers["Vary"] = std::string(vary) + ", Accept-Encoding";
         }
+    };
+    // A file from the cache was compressed when it was read, unless the handler changed the body since.
+    if (resp.cached_file && resp.body == resp.cached_file->raw) {
+        if (!resp.cached_file->gzipped.empty()) {
+            resp.body = resp.cached_file->gzipped;
+            mark_gzip();
+        }
+        return;
+    }
+    if (auto gz = gzip_compress(resp.body); gz && gz->size() < resp.body.size()) {
+        resp.body = std::move(*gz);
+        mark_gzip();
     }
 }
 
