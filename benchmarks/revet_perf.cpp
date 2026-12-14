@@ -667,6 +667,34 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                              "SELECT id, name, score, active FROM items WHERE id >= ? ORDER BY id", 0);
                          do_not_optimize(rows.size());
                      }});
+    cases.push_back({"db_sqlite_strings 50-row", [&] {
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto rows =
+                             h.query("SELECT id, name, score, active FROM items WHERE id >= ? ORDER BY id", 0);
+                         do_not_optimize(rows.size());
+                     }});
+    cases.push_back({"db_sqlite_point select", [&, n = 0]() mutable {
+                         db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto active = h.scalar<std::int64_t>("SELECT active FROM items WHERE id = ?", n++ % 50);
+                         do_not_optimize(active);
+                     }});
+    cases.push_back({"db_sqlite_count no-arg", [&] {
+                         db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto count = h.scalar<std::int64_t>("SELECT count(*) FROM items");
+                         do_not_optimize(count);
+                     }});
+    cases.push_back({"db_sqlite_query no-arg 5-row", [&] {
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto rows = h.query("SELECT id, name FROM items WHERE id < 5");
+                         do_not_optimize(rows.size());
+                     }});
+    cases.push_back({"db_sqlite_write txn 2-update", [&, n = 0]() mutable {
+                         db::sqlite::Handle<db::Write> h(*fx.sqlite_pool);
+                         db::sqlite::Transaction tx(h);
+                         h.exec("UPDATE items SET score = score + ? WHERE id = ?", 0.5, n % 50);
+                         h.exec("UPDATE items SET score = score - ? WHERE id = ?", 0.5, n++ % 50);
+                         tx.commit();
+                     }});
     cases.push_back({"ui_accordion 10-item", [&] {
                          auto acc = ui::accordion(
                              {

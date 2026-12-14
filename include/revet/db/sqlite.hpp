@@ -4,6 +4,8 @@
 #pragma once
 #ifdef REVET_DB_SQLITE
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -27,6 +29,8 @@
 #include <tuple>
 #include <type_traits>
 #include <unistd.h>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "../c_api.hpp"
@@ -122,6 +126,230 @@ inline void on_open(std::function<void(sqlite3*)> hook) {
     connection_hooks().push_back(std::move(hook));
 }
 
+// How many prepared statements each connection keeps for reuse, by SQL text (default 128).
+// Read when a pool opens its connections; 0 prepares every statement afresh.
+inline auto statement_cache_capacity() -> std::size_t& {
+    static std::size_t capacity = 128;
+    return capacity;
+}
+
+// How much of the database file each connection maps into memory for reads, in bytes
+// (address space, not RAM); 0, the default and SQLite's own, maps nothing. Read when a pool
+// opens its connections. Mapped pages are read in place instead of being copied through
+// read(): that is faster for reads over a large file on a quiet database and slower when
+// many threads read while others write, so measure before turning it on. With mapping on,
+// a disk I/O error while reading raises a signal instead of returning an error.
+inline auto mmap_size() -> std::int64_t& {
+    static std::int64_t bytes = 0;
+    return bytes;
+}
+
+namespace detail {
+
+// Counts statements that may have changed the schema, in any pool of this process. A
+// connection drops its cached statements when the count has moved: SQLite re-prepares a
+// stale statement by itself, but not every engine does.
+inline auto schema_generation() noexcept -> std::atomic<std::uint64_t>& {
+    static std::atomic<std::uint64_t> generation{0};
+    return generation;
+}
+
+// Whether sql, by its first keyword, leaves the schema alone. Anything unrecognized counts
+// as a schema change, which costs one re-prepare and is never wrong.
+constexpr auto keeps_schema(std::string_view sql) -> bool {
+    // Leading blanks, parentheses and comments.
+    while (!sql.empty()) {
+        if (sql.front() == ' ' || sql.front() == '\t' || sql.front() == '\n' || sql.front() == '\r' ||
+            sql.front() == '(') {
+            sql.remove_prefix(1);
+        } else if (sql.starts_with("--")) {
+            const auto eol = sql.find('\n');
+            sql.remove_prefix(eol == std::string_view::npos ? sql.size() : eol + 1);
+        } else if (sql.starts_with("/*")) {
+            const auto close = sql.find("*/", 2);
+            sql.remove_prefix(close == std::string_view::npos ? sql.size() : close + 2);
+        } else {
+            break;
+        }
+    }
+    constexpr std::array<std::string_view, 15> k_plain = {"select",   "insert",    "update",  "delete",  "replace",
+                                                          "with",     "values",    "begin",   "commit",  "end",
+                                                          "rollback", "savepoint", "release", "explain", "pragma"};
+    const auto lower = [](char c) -> char { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c; };
+    const auto word_char = [](char c) -> bool {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+    };
+    return std::ranges::any_of(k_plain, [&](std::string_view word) -> bool {
+        if (sql.size() < word.size() || !std::ranges::equal(sql.substr(0, word.size()), word, {}, lower)) {
+            return false;
+        }
+        // The keyword must end there: "selection" is not "select".
+        const std::string_view rest = sql.substr(word.size());
+        return rest.empty() || !word_char(rest.front());
+    });
+}
+static_assert(keeps_schema("select 1") && keeps_schema("  SELECT 1") && keeps_schema("-- note\n/* x */ (Select 1)"));
+static_assert(keeps_schema("INSERT INTO t VALUES (1)") && keeps_schema("with a as (select 1) select * from a"));
+static_assert(keeps_schema("BEGIN IMMEDIATE") && keeps_schema("COMMIT") && keeps_schema("pragma foreign_keys"));
+static_assert(!keeps_schema("create table t (a)") && !keeps_schema("DROP TABLE t") &&
+              !keeps_schema("alter table t add b"));
+static_assert(!keeps_schema("attach 'x' as y") && !keeps_schema("vacuum") && !keeps_schema("") &&
+              !keeps_schema("selection"));
+
+// Marks the schema as possibly changed once the statement has run, whether or not it succeeded.
+class SchemaWatch {
+public:
+    explicit SchemaWatch(bool may_change) noexcept : may_change_(may_change) {}
+    ~SchemaWatch() {
+        if (may_change_) {
+            schema_generation().fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    SchemaWatch(const SchemaWatch&) = delete;
+    auto operator=(const SchemaWatch&) -> SchemaWatch& = delete;
+    SchemaWatch(SchemaWatch&&) = delete;
+    auto operator=(SchemaWatch&&) -> SchemaWatch& = delete;
+
+private:
+    bool may_change_;
+};
+
+// One connection's prepared statements, keyed by SQL text, least recently used evicted.
+// A connection serves one thread at a time, so there is no locking.
+class StmtCache {
+public:
+    struct Entry {
+        sqlite3_stmt* stmt = nullptr; // null for a script
+        bool script = false;          // more than one statement: only sqlite3_exec runs all of it
+        std::uint64_t used = 0;
+    };
+
+    explicit StmtCache(std::size_t capacity) : capacity_(capacity) {}
+    ~StmtCache() {
+        clear();
+    }
+    StmtCache(const StmtCache&) = delete;
+    auto operator=(const StmtCache&) -> StmtCache& = delete;
+    StmtCache(StmtCache&&) = delete;
+    auto operator=(StmtCache&&) -> StmtCache& = delete;
+
+    [[nodiscard]] auto enabled() const noexcept -> bool {
+        return capacity_ != 0;
+    }
+    // Drops the idle statements if the schema may have changed since they were prepared.
+    void sync() {
+        const std::uint64_t now = schema_generation().load(std::memory_order_relaxed);
+        if (now == generation_) {
+            return;
+        }
+        generation_ = now;
+        std::erase_if(map_, [](const auto& item) -> bool {
+            const Entry& entry = item.second;
+            if (entry.stmt != nullptr && sqlite3_stmt_busy(entry.stmt) != 0) {
+                return false; // mid-run: it stays until its run ends
+            }
+            sqlite3_finalize(entry.stmt);
+            return true;
+        });
+    }
+    auto find(std::string_view sql) -> Entry* {
+        const auto it = map_.find(sql);
+        if (it == map_.end()) {
+            return nullptr;
+        }
+        it->second.used = ++tick_;
+        return &it->second;
+    }
+    // Keeps stmt and owns it from then on. At capacity the least recently used idle statement
+    // makes room; false, with stmt left to the caller, when every statement is mid-run.
+    [[nodiscard]] auto put(std::string_view sql, sqlite3_stmt* stmt, bool script) -> bool {
+        if (map_.size() >= capacity_) {
+            auto victim = map_.end();
+            for (auto it = map_.begin(); it != map_.end(); ++it) {
+                const bool idle = it->second.stmt == nullptr || sqlite3_stmt_busy(it->second.stmt) == 0;
+                if (idle && (victim == map_.end() || it->second.used < victim->second.used)) {
+                    victim = it;
+                }
+            }
+            if (victim == map_.end()) {
+                return false;
+            }
+            sqlite3_finalize(victim->second.stmt);
+            map_.erase(victim);
+        }
+        map_.emplace(std::string(sql), Entry{.stmt = stmt, .script = script, .used = ++tick_});
+        return true;
+    }
+    void clear() noexcept {
+        for (auto& [sql, entry] : map_) {
+            sqlite3_finalize(entry.stmt);
+        }
+        map_.clear();
+    }
+
+private:
+    struct SqlHash {
+        using is_transparent = void;
+        auto operator()(std::string_view sql) const noexcept -> std::size_t {
+            return std::hash<std::string_view>{}(sql);
+        }
+    };
+    std::unordered_map<std::string, Entry, SqlHash, std::equal_to<>> map_;
+    std::size_t capacity_;
+    std::uint64_t tick_ = 0;
+    std::uint64_t generation_ = schema_generation().load(std::memory_order_relaxed);
+};
+
+// A connection and its statements; the statements are finalized before the connection closes.
+struct Conn {
+    sqlite3* db = nullptr;
+    StmtCache stmts{statement_cache_capacity()};
+
+    Conn() = default;
+    ~Conn() {
+        stmts.clear();
+        if (db != nullptr) {
+            sqlite3_close(db);
+        }
+    }
+    Conn(const Conn&) = delete;
+    auto operator=(const Conn&) -> Conn& = delete;
+    Conn(Conn&&) = delete;
+    auto operator=(Conn&&) -> Conn& = delete;
+};
+
+// A statement for one run: a cached one is reset for its next use, any other is finalized.
+class StmtLease {
+public:
+    StmtLease(sqlite3_stmt* stmt, bool cached) noexcept : stmt_(stmt), cached_(cached) {}
+    ~StmtLease() {
+        if (stmt_ == nullptr) {
+            return;
+        }
+        if (cached_) {
+            // Ends its read transaction and drops the bound values, also after an error.
+            sqlite3_reset(stmt_);
+            sqlite3_clear_bindings(stmt_);
+        } else {
+            sqlite3_finalize(stmt_);
+        }
+    }
+    StmtLease(const StmtLease&) = delete;
+    auto operator=(const StmtLease&) -> StmtLease& = delete;
+    StmtLease(StmtLease&&) = delete;
+    auto operator=(StmtLease&&) -> StmtLease& = delete;
+
+    [[nodiscard]] auto get() const noexcept -> sqlite3_stmt* {
+        return stmt_;
+    }
+
+private:
+    sqlite3_stmt* stmt_;
+    bool cached_;
+};
+
+} // namespace detail
+
 class Pool {
 public:
     Pool(Pool&&) = delete;
@@ -130,7 +358,8 @@ public:
         if (size <= 0) {
             throw std::invalid_argument("db::sqlite: pool size must be positive");
         }
-        conns_.reserve(static_cast<size_t>(size));
+        all_.reserve(static_cast<size_t>(size));
+        idle_.reserve(static_cast<size_t>(size));
         std::string path_str(path); // Convert to null-terminated string
         if (path_str.starts_with("env:")) {
             const char* value = std::getenv(path_str.substr(4).c_str());
@@ -139,48 +368,48 @@ public:
             }
             path_str = value;
         }
-        try {
-            for (int i = 0; i < size; ++i) {
-                sqlite3* c = nullptr;
-                const int rc =
-                    sqlite3_open_v2(path_str.c_str(), &c, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
-                if (rc != SQLITE_OK) {
-                    const char* errmsg = c != nullptr ? sqlite3_errmsg(c) : "unknown";
-                    const std::string full_error =
-                        std::format("db::sqlite: cannot open {} (errno={}, msg={})", path_str, rc, errmsg);
-                    if (c != nullptr) {
-                        sqlite3_close(c);
-                    }
-                    throw std::runtime_error(full_error);
+        // A throw below closes the connections opened so far (all_ owns them).
+        for (int i = 0; i < size; ++i) {
+            sqlite3* c = nullptr;
+            const int rc = sqlite3_open_v2(path_str.c_str(), &c, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+            if (rc != SQLITE_OK) {
+                const char* errmsg = c != nullptr ? sqlite3_errmsg(c) : "unknown";
+                const std::string full_error =
+                    std::format("db::sqlite: cannot open {} (errno={}, msg={})", path_str, rc, errmsg);
+                if (c != nullptr) {
+                    sqlite3_close(c);
                 }
-                conns_.push_back(c);
-                // Readers keep working during a write, a busy database waits rather than
-                // failing at once, and foreign keys are off unless asked for.
-                sqlite3_busy_timeout(c, 5000);
-                char* pragma_err = nullptr;
-                const int prc =
-                    sqlite3_exec(c, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;",
-                                 nullptr, nullptr, &pragma_err);
-                if (prc != SQLITE_OK) {
-                    const std::string msg = pragma_err != nullptr ? pragma_err : sqlite3_errmsg(c);
-                    if (pragma_err != nullptr) {
-                        sqlite3_free(pragma_err);
-                    }
-                    throw std::runtime_error("db::sqlite: pragma failed: " + msg);
-                }
-                for (const auto& hook : connection_hooks()) {
-                    hook(c);
-                }
+                throw std::runtime_error(full_error);
             }
-        } catch (...) {
-            std::ranges::for_each(conns_, sqlite3_close);
-            conns_.clear();
-            throw;
+            all_.push_back(std::make_unique<detail::Conn>());
+            all_.back()->db = c;
+            // Readers keep working during a write, a busy database waits rather than
+            // failing at once, and foreign keys are off unless asked for.
+            sqlite3_busy_timeout(c, 5000);
+            char* pragma_err = nullptr;
+            const int prc =
+                sqlite3_exec(c, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;", nullptr,
+                             nullptr, &pragma_err);
+            if (prc != SQLITE_OK) {
+                const std::string msg = pragma_err != nullptr ? pragma_err : sqlite3_errmsg(c);
+                if (pragma_err != nullptr) {
+                    sqlite3_free(pragma_err);
+                }
+                throw std::runtime_error("db::sqlite: pragma failed: " + msg);
+            }
+            if (const std::int64_t bytes = mmap_size(); bytes > 0) {
+                // Best effort: a build or engine without memory mapping ignores or refuses it.
+                (void)sqlite3_exec(c, std::format("PRAGMA mmap_size={};", bytes).c_str(), nullptr, nullptr, nullptr);
+            }
+            for (const auto& hook : connection_hooks()) {
+                hook(c);
+            }
+        }
+        for (const auto& conn : all_) {
+            idle_.push_back(conn.get());
         }
     }
-    ~Pool() {
-        std::ranges::for_each(conns_, sqlite3_close);
-    }
+    ~Pool() = default;
     Pool(const Pool&) = delete;
     auto operator=(const Pool&) -> Pool& = delete;
 
@@ -188,6 +417,10 @@ public:
     // pool, reuse it instead of blocking on a second slot (prevents pool self-deadlocks when
     // helper functions acquire a handle while the caller still holds one).
     auto acquire() -> sqlite3* {
+        return acquire_conn()->db;
+    }
+    // As acquire(), with the connection's statement cache; release with release(conn->db).
+    auto acquire_conn() -> detail::Conn* {
         auto& leases = thread_leases();
         for (auto& lease : leases) {
             if (lease.pool == this) {
@@ -196,30 +429,39 @@ public:
             }
         }
         std::unique_lock lock(mu_);
-        cv_.wait(lock, [&] -> bool { return !conns_.empty(); });
-        auto* const c = conns_.back();
-        conns_.pop_back();
-        leases.push_back({this, c, 1});
+        cv_.wait(lock, [&] -> bool { return !idle_.empty(); });
+        auto* const c = idle_.back();
+        idle_.pop_back();
+        leases.push_back({.pool = this, .conn = c, .depth = 1});
         return c;
     }
     void release(sqlite3* c) {
         auto& leases = thread_leases();
-        for (size_t i = 0; i < leases.size(); ++i) {
-            if (leases[i].pool == this && leases[i].conn == c) {
-                if (--leases[i].depth > 0) {
-                    return;
-                }
-                leases[i] = leases.back();
-                leases.pop_back();
-                break;
+        detail::Conn* conn = nullptr;
+        const auto lease = std::ranges::find_if(
+            leases, [&](const ThreadLease& l) -> bool { return l.pool == this && l.conn->db == c; });
+        if (lease != leases.end()) {
+            if (--lease->depth > 0) {
+                return;
             }
+            conn = lease->conn;
+            *lease = leases.back();
+            leases.pop_back();
+        }
+        if (conn == nullptr) {
+            // Not leased by this thread: still one of ours, so it goes back.
+            const auto it = std::ranges::find(all_, c, [](const auto& owned) -> sqlite3* { return owned->db; });
+            if (it == all_.end()) {
+                return;
+            }
+            conn = it->get();
         }
         if (sqlite3_get_autocommit(c) == 0) {
             (void)sqlite3_exec(c, "ROLLBACK", nullptr, nullptr, nullptr);
         }
         {
             const std::scoped_lock lock(mu_);
-            conns_.push_back(c);
+            idle_.push_back(conn);
         }
         cv_.notify_one();
     }
@@ -233,7 +475,7 @@ public:
 private:
     struct ThreadLease {
         const Pool* pool = nullptr;
-        sqlite3* conn = nullptr;
+        detail::Conn* conn = nullptr;
         int depth = 0;
     };
     static auto thread_leases() -> std::vector<ThreadLease>& {
@@ -241,7 +483,8 @@ private:
         return leases;
     }
 
-    std::vector<sqlite3*> conns_;
+    std::vector<std::unique_ptr<detail::Conn>> all_; // every connection, for its lifetime
+    std::vector<detail::Conn*> idle_;                // those not leased
     std::mutex mu_;
     std::condition_variable cv_;
     std::binary_semaphore write_sem_{1};
@@ -258,7 +501,8 @@ public:
         if constexpr (std::is_same_v<Intent, Write>) {
             write_lock_.emplace(pool_);
         }
-        conn_ = pool_.acquire();
+        lease_ = pool_.acquire_conn();
+        conn_ = lease_->db;
     }
     // NOLINTNEXTLINE(bugprone-exception-escape): release() only push_backs into capacity reserved for every connection
     ~Handle() {
@@ -274,10 +518,153 @@ public:
         return const_cast<const Handle*>(this)->query(sql);
     }
     [[nodiscard]] auto query(std::string_view sql) const -> Result {
+        // One statement runs prepared and cached; a script needs sqlite3_exec to run all of it.
+        if (single_statement(sql)) {
+            return run<Row>(ErrorText::plain, sql);
+        }
+        return run_script(sql);
+    }
+
+    template<typename... Args>
+    auto query(std::string_view sql, Args&&... args) -> Result {
+        return const_cast<const Handle*>(this)->query(sql, std::forward<Args>(args)...);
+    }
+    template<typename... Args>
+    [[nodiscard]] auto query(std::string_view sql, Args&&... args) const -> Result {
+        return run<Row>(ErrorText::with_sql, sql, std::forward<Args>(args)...);
+    }
+
+    // As query, but a NULL column is std::nullopt rather than an empty string.
+    template<typename... Args>
+    [[nodiscard]] auto query_nullable(std::string_view sql, Args&&... args) const -> NullableResult {
+        return run<NullableRow>(ErrorText::with_sql, sql, std::forward<Args>(args)...);
+    }
+
+    // Typed results. NULL needs std::optional<T>; a bad value throws.
+    //   for (auto [id, total] : h.query_as<std::string, double>("select id, sum(x) from t group by id")) ...
+    //   auto n = h.scalar<int64_t>("select count(*) from t").value_or(0);
+    // NOLINTBEGIN(modernize-use-nodiscard): also called for a statement's effect, result unused
+    template<typename... Cols, typename... Args>
+    auto query_as(std::string_view sql, Args&&... args) const -> std::vector<std::tuple<Cols...>> {
+        std::vector<std::tuple<Cols...>> rows;
+        run_typed<Cols...>(
+            sql, [&](sqlite3_stmt* stmt) -> void { rows.push_back(typed_row<Cols...>(stmt)); },
+            std::forward<Args>(args)...);
+        return rows;
+    }
+    // First column of the first row; nullopt if there are no rows or it is NULL.
+    template<typename T, typename... Args>
+    auto scalar(std::string_view sql, Args&&... args) const -> std::optional<T> {
+        std::optional<T> first;
+        bool seen = false;
+        run_typed<T>(
+            sql,
+            [&](sqlite3_stmt* stmt) -> void {
+                // Later rows are stepped through, as before, so a failure in them still throws.
+                if (!std::exchange(seen, true) && sqlite3_column_type(stmt, 0) != SQLITE_NULL) {
+                    first = column_as<T>(stmt, 0);
+                }
+            },
+            std::forward<Args>(args)...);
+        return first;
+    }
+    // NOLINTEND(modernize-use-nodiscard)
+
+    // Write — only available on Handle<Write>
+    template<typename... Args>
+    void exec(std::string_view sql, Args&&... args)
+        requires std::is_same_v<Intent, Write>
+    {
+        query(sql, std::forward<Args>(args)...);
+    }
+
+    // Runs a statement without parameters and reports failure instead of throwing; for cleanup paths.
+    auto try_exec(const char* sql) noexcept -> bool
+        requires std::is_same_v<Intent, Write>
+    {
+        return sqlite3_exec(conn_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+    }
+
+    // Async variants — run on the I/O pool, free the calling coroutine
+    // NOLINTBEGIN(cppcoreguidelines-missing-std-forward): args are forwarded into the captured tuple
+    template<typename... Args>
+    auto async_query(std::string_view sql, Args&&... args) const {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                return std::apply([&](const auto&... a) -> auto { return query(s, a...); }, t);
+            });
+    }
+
+    template<typename... Args>
+    auto async_query_nullable(std::string_view sql, Args&&... args) const {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                return std::apply([&](const auto&... a) -> auto { return query_nullable(s, a...); }, t);
+            });
+    }
+
+    template<typename... Cols, typename... Args>
+    [[nodiscard]] auto async_query_as(std::string_view sql, Args&&... args) const {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                return std::apply([&](const auto&... a) -> auto { return query_as<Cols...>(s, a...); }, t);
+            });
+    }
+
+    template<typename T, typename... Args>
+    [[nodiscard]] auto async_scalar(std::string_view sql, Args&&... args) const {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                return std::apply([&](const auto&... a) -> auto { return scalar<T>(s, a...); }, t);
+            });
+    }
+
+    template<typename... Args>
+    auto async_exec(std::string_view sql, Args&&... args)
+        requires std::is_same_v<Intent, Write>
+    {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                std::apply([&](const auto&... a) -> auto { exec(s, a...); }, t);
+            });
+    }
+    // NOLINTEND(cppcoreguidelines-missing-std-forward)
+
+    // For a loadable extension or a custom function on this connection.
+    [[nodiscard]] auto native() const -> sqlite3* {
+        return conn_;
+    }
+
+private:
+    struct WriteGuard {
+        Pool* pool = nullptr;
+        explicit WriteGuard(Pool& p) : pool(&p) {
+            pool->acquire_write();
+        }
+        ~WriteGuard() {
+            if (pool != nullptr) {
+                pool->release_write();
+            }
+        }
+        WriteGuard(const WriteGuard&) = delete;
+        auto operator=(const WriteGuard&) -> WriteGuard& = delete;
+        WriteGuard(WriteGuard&&) = delete;
+        auto operator=(WriteGuard&&) -> WriteGuard& = delete;
+    };
+
+    // with_sql names the step and the SQL in an error; plain gives SQLite's message alone,
+    // which is what a statement without parameters has always thrown.
+    enum class ErrorText : std::uint8_t { with_sql, plain };
+    // Tells SQLite the statement will be kept, so it is not carved from short-lived memory.
+    static constexpr unsigned k_persistent = SQLITE_PREPARE_PERSISTENT;
+
+    // The whole of sql through sqlite3_exec: every statement of a script, rows as text.
+    [[nodiscard]] auto run_script(std::string_view sql) const -> Result {
         struct ExecState {
             Result result;
             std::exception_ptr ex;
         };
+        const detail::SchemaWatch watch(true); // a script may hold anything
         ExecState state;
         char* err = nullptr;
         // string_view does not guarantee a terminating NUL.
@@ -314,126 +701,140 @@ public:
         return state.result;
     }
 
-    template<typename... Args>
-    auto query(std::string_view sql, Args&&... args) -> Result {
-        return const_cast<const Handle*>(this)->query(sql, std::forward<Args>(args)...);
-    }
-    template<typename... Args>
-    [[nodiscard]] auto query(std::string_view sql, Args&&... args) const -> Result {
-        return run<Row>(sql, std::forward<Args>(args)...);
-    }
-
-    // As query, but a NULL column is std::nullopt rather than an empty string.
-    template<typename... Args>
-    [[nodiscard]] auto query_nullable(std::string_view sql, Args&&... args) const -> NullableResult {
-        return run<NullableRow>(sql, std::forward<Args>(args)...);
-    }
-
-    // Typed results. NULL needs std::optional<T>; a bad value throws.
-    //   for (auto [id, total] : h.query_as<std::string, double>("select id, sum(x) from t group by id")) ...
-    //   auto n = h.scalar<int64_t>("select count(*) from t").value_or(0);
-    template<typename... Cols, typename... Args>
-    auto query_as(std::string_view sql, Args&&... args) -> std::vector<std::tuple<Cols...>> {
-        return db::typed<Cols...>(query_nullable(sql, std::forward<Args>(args)...));
-    }
-    // First column of the first row; nullopt if there are no rows or it is NULL.
-    template<typename T, typename... Args>
-    auto scalar(std::string_view sql, Args&&... args) -> std::optional<T> {
-        auto raw = query_nullable(sql, std::forward<Args>(args)...);
-        if (raw.empty() || raw.at(0).empty() || !raw.at(0).at(0)) {
-            return std::nullopt;
+    // Whether sql is exactly one statement, so the prepared path runs all of it. The answer
+    // is cached with the statement. Anything that does not prepare counts as a script, and
+    // sqlite3_exec then reports the error as it always has.
+    [[nodiscard]] auto single_statement(std::string_view sql) const -> bool {
+        auto& stmts = lease_->stmts;
+        if (!stmts.enabled()) {
+            return false;
         }
-        return db::detail::convert<T>(raw.at(0).at(0), 0);
-    }
-
-    // Write — only available on Handle<Write>
-    template<typename... Args>
-    void exec(std::string_view sql, Args&&... args)
-        requires std::is_same_v<Intent, Write>
-    {
-        query(sql, std::forward<Args>(args)...);
-    }
-
-    // Runs a statement without parameters and reports failure instead of throwing; for cleanup paths.
-    auto try_exec(const char* sql) noexcept -> bool
-        requires std::is_same_v<Intent, Write>
-    {
-        return sqlite3_exec(conn_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
-    }
-
-    // Async variants — run on the I/O pool, free the calling coroutine
-    // NOLINTBEGIN(cppcoreguidelines-missing-std-forward): args are forwarded into the captured tuple
-    template<typename... Args>
-    auto async_query(std::string_view sql, Args&&... args) const {
-        return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
-                return std::apply([&](const auto&... a) -> auto { return query(s, a...); }, t);
-            });
-    }
-
-    template<typename... Args>
-    auto async_query_nullable(std::string_view sql, Args&&... args) const {
-        return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
-                return std::apply([&](const auto&... a) -> auto { return query_nullable(s, a...); }, t);
-            });
-    }
-
-    template<typename... Args>
-    auto async_exec(std::string_view sql, Args&&... args)
-        requires std::is_same_v<Intent, Write>
-    {
-        return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
-                std::apply([&](const auto&... a) -> auto { exec(s, a...); }, t);
-            });
-    }
-    // NOLINTEND(cppcoreguidelines-missing-std-forward)
-
-    // For a loadable extension or a custom function on this connection.
-    [[nodiscard]] auto native() const -> sqlite3* {
-        return conn_;
-    }
-
-private:
-    struct StmtDeleter {
-        void operator()(sqlite3_stmt* s) const noexcept {
-            sqlite3_finalize(s);
+        stmts.sync();
+        if (const auto* entry = stmts.find(sql)) {
+            return !entry->script;
         }
-    };
-    using StmtPtr = std::unique_ptr<sqlite3_stmt, StmtDeleter>;
-
-    struct WriteGuard {
-        Pool* pool = nullptr;
-        explicit WriteGuard(Pool& p) : pool(&p) {
-            pool->acquire_write();
-        }
-        ~WriteGuard() {
-            if (pool != nullptr) {
-                pool->release_write();
+        sqlite3_stmt* raw = nullptr;
+        const char* tail = nullptr;
+        const int rc = sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), k_persistent, &raw, &tail);
+        const char* const end = std::to_address(sql.end());
+        const bool rest_is_blank = tail != nullptr && std::ranges::all_of(tail, end, [](char ch) -> bool {
+                                       return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';';
+                                   });
+        if (rc != SQLITE_OK || raw == nullptr || !rest_is_blank) {
+            sqlite3_finalize(raw);
+            if (rc == SQLITE_OK) {
+                (void)stmts.put(sql, nullptr, true);
             }
+            return false;
         }
-        WriteGuard(const WriteGuard&) = delete;
-        auto operator=(const WriteGuard&) -> WriteGuard& = delete;
-        WriteGuard(WriteGuard&&) = delete;
-        auto operator=(WriteGuard&&) -> WriteGuard& = delete;
-    };
+        if (!stmts.put(sql, raw, false)) {
+            sqlite3_finalize(raw);
+        }
+        return true;
+    }
 
-    template<typename RowT, typename... Args>
-    [[nodiscard]] auto run(std::string_view sql, Args&&... args) const -> std::vector<RowT> {
-        sqlite3_stmt* raw_stmt = nullptr;
-        // Passing the length: string_view does not guarantee a terminating NUL.
-        if (sqlite3_prepare_v2(conn_, sql.data(), static_cast<int>(sql.size()), &raw_stmt, nullptr) != SQLITE_OK) {
-            const std::string err = sqlite3_errmsg(conn_);
-            throw std::runtime_error("db::sqlite: prepare failed: " + err + " (SQL: " + std::string(sql) + ")");
+    // The statement for sql: the connection's cached one, or a fresh one when the cache is
+    // off or the cached one is mid-run (a query issued from inside a row callback).
+    [[nodiscard]] auto statement(std::string_view sql, ErrorText errors) const -> std::pair<sqlite3_stmt*, bool> {
+        auto& stmts = lease_->stmts;
+        stmts.sync();
+        const auto* entry = stmts.enabled() ? stmts.find(sql) : nullptr;
+        if (entry != nullptr && entry->stmt != nullptr && sqlite3_stmt_busy(entry->stmt) == 0) {
+            return {entry->stmt, true};
         }
-        const StmtPtr stmt(raw_stmt);
+        const bool keep = stmts.enabled() && entry == nullptr;
+        sqlite3_stmt* raw = nullptr;
+        // Passing the length: string_view does not guarantee a terminating NUL.
+        if (sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), keep ? k_persistent : 0U, &raw,
+                               nullptr) != SQLITE_OK) {
+            const std::string err = sqlite3_errmsg(conn_);
+            throw std::runtime_error(errors == ErrorText::plain
+                                         ? err
+                                         : "db::sqlite: prepare failed: " + err + " (SQL: " + std::string(sql) + ")");
+        }
+        // Not kept when every cached statement is mid-run: this one is then finalized after use.
+        const bool kept = keep && raw != nullptr && stmts.put(sql, raw, false);
+        return {raw, kept};
+    }
+
+    // Column i as T. A column stored as the type asked for is read as is; anything else goes
+    // through its text and db::detail::convert, which decides what converts and what throws.
+    template<typename T>
+    [[nodiscard]] static auto column_as(sqlite3_stmt* stmt, int i) -> T {
+        const int type = sqlite3_column_type(stmt, i);
+        if constexpr (db::detail::is_optional<T>::value) {
+            if (type == SQLITE_NULL) {
+                return std::nullopt;
+            }
+            return column_as<typename T::value_type>(stmt, i);
+        } else {
+            if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+                if (type == SQLITE_INTEGER) {
+                    const sqlite3_int64 v = sqlite3_column_int64(stmt, i);
+                    if (std::in_range<T>(v)) {
+                        return static_cast<T>(v);
+                    }
+                }
+            } else if constexpr (std::is_same_v<T, double>) {
+                if (type == SQLITE_FLOAT) {
+                    return sqlite3_column_double(stmt, i);
+                }
+            }
+            const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt, i));
+            if constexpr (std::is_same_v<T, std::string>) {
+                if (txt != nullptr) {
+                    return std::string(txt);
+                }
+            }
+            return db::detail::convert<T>(txt != nullptr ? std::optional<std::string>(txt) : std::nullopt,
+                                          static_cast<size_t>(i));
+        }
+    }
+
+    template<typename... Cols>
+    [[nodiscard]] static auto typed_row(sqlite3_stmt* stmt) -> std::tuple<Cols...> {
+        int i = 0; // NOLINT(misc-const-correctness): incremented by the pack expansion
+        // Braces evaluate left to right, so each column is read once, in order.
+        return std::tuple<Cols...>{column_as<Cols>(stmt, i++)...};
+    }
+
+    // Steps sql and hands each row's statement to on_row, for reading columns in place.
+    template<typename... Cols, typename OnRow, typename... Args>
+    void run_typed(std::string_view sql, const OnRow& on_row, Args&&... args) const {
+        const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
+        const auto [raw_stmt, cached] = statement(sql, ErrorText::with_sql);
+        const detail::StmtLease stmt(raw_stmt, cached);
         int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
         (bind_arg(stmt.get(), idx++, std::forward<Args>(args)), ...);
-        const int cols = sqlite3_column_count(stmt.get());
+        int rc = SQLITE_OK;
+        while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+            // Counted after the step: a reused statement is re-prepared there if the schema changed.
+            const int cols = sqlite3_column_count(stmt.get());
+            if (std::cmp_less(cols, sizeof...(Cols))) {
+                throw std::runtime_error(
+                    std::format("db: query returned {} columns, expected {}", cols, sizeof...(Cols)));
+            }
+            on_row(stmt.get());
+        }
+        if (rc != SQLITE_DONE) {
+            // Snapshot errmsg before the statement is reset or finalized.
+            const std::string err = sqlite3_errmsg(conn_);
+            throw std::runtime_error("db::sqlite: step failed: " + err + " (SQL: " + std::string(sql) + ")");
+        }
+    }
+
+    template<typename RowT, typename... Args>
+    [[nodiscard]] auto run(ErrorText errors, std::string_view sql, Args&&... args) const -> std::vector<RowT> {
+        const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
+        const auto [raw_stmt, cached] = statement(sql, errors);
+        const detail::StmtLease stmt(raw_stmt, cached);
+        int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
+        (bind_arg(stmt.get(), idx++, std::forward<Args>(args)), ...);
         std::vector<RowT> result;
         int rc = SQLITE_OK;
         while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+            // Counted after the step: a reused statement is re-prepared there if the schema changed.
+            const int cols = sqlite3_column_count(stmt.get());
             RowT row;
             row.reserve(static_cast<size_t>(cols));
             for (const auto i : std::views::iota(0, cols)) {
@@ -447,15 +848,18 @@ private:
             result.push_back(std::move(row));
         }
         if (rc != SQLITE_DONE) {
-            // Snapshot errmsg before stmt's destructor calls sqlite3_finalize.
+            // Snapshot errmsg before the statement is reset or finalized.
             const std::string err = sqlite3_errmsg(conn_);
-            throw std::runtime_error("db::sqlite: step failed: " + err + " (SQL: " + std::string(sql) + ")");
+            throw std::runtime_error(errors == ErrorText::plain
+                                         ? err
+                                         : "db::sqlite: step failed: " + err + " (SQL: " + std::string(sql) + ")");
         }
         return result;
     }
 
     Pool& pool_;
     std::optional<WriteGuard> write_lock_;
+    detail::Conn* lease_ = nullptr;
     sqlite3* conn_ = nullptr;
 };
 

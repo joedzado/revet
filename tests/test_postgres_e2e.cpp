@@ -228,6 +228,8 @@ TEST_CASE("postgres: async variants run and propagate errors", "[postgres]") {
     std::string value;
     std::optional<std::string> nullable = "unset";
     std::string count;
+    int typed = 0;
+    std::optional<long long> scalar;
     bool threw = false; // NOLINT(misc-const-correctness): set inside the coroutine
 
     // run_task waits for the coroutine, so the captured locals outlive it.
@@ -240,6 +242,8 @@ TEST_CASE("postgres: async variants run and propagate errors", "[postgres]") {
         value = (co_await h.async_query("select x from e2e_async where x = ?", 5))[0][0];
         nullable = (co_await h.async_query_nullable("select null::text"))[0][0];
         count = (co_await h.async_query("select count(*) from e2e_async"))[0][0];
+        typed = std::get<0>((co_await h.async_query_as<int>("select x from e2e_async where x = ?", 5)).at(0));
+        scalar = co_await h.async_scalar<long long>("select count(*) from e2e_async");
         try {
             co_await h.async_query("select * from e2e_no_such_table");
         } catch (const std::runtime_error&) {
@@ -251,6 +255,8 @@ TEST_CASE("postgres: async variants run and propagate errors", "[postgres]") {
     CHECK(value == "5");
     CHECK_FALSE(nullable.has_value());
     CHECK(count == "1");
+    CHECK(typed == 5);
+    CHECK(scalar == 1);
     CHECK(threw);
 }
 

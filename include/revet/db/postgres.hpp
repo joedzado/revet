@@ -218,6 +218,22 @@ public:
             });
     }
 
+    template<typename... Cols, typename... Args>
+    auto async_query_as(std::string_view sql, Args&&... args) {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+                return std::apply([this, &s](const auto&... a) { return query_as<Cols...>(s, a...); }, t);
+            });
+    }
+
+    template<typename T, typename... Args>
+    auto async_scalar(std::string_view sql, Args&&... args) {
+        return web::run_on_io(
+            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+                return std::apply([this, &s](const auto&... a) { return scalar<T>(s, a...); }, t);
+            });
+    }
+
     template<typename... Args>
     auto async_exec(std::string_view sql, Args&&... args)
         requires std::is_same_v<Intent, Write>
