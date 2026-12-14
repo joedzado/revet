@@ -39,6 +39,21 @@ using Result = std::vector<Row>;
 using NullableRow = std::vector<std::optional<std::string>>;
 using NullableResult = std::vector<NullableRow>;
 
+// The library this binary links behind db::sqlite: "sqlite", "libsql" or "turso".
+// Chosen at build time (`engine` on the resource in revet.toml, or -DREVET_SQLITE_ENGINE).
+[[nodiscard]] constexpr auto engine() noexcept -> std::string_view {
+#ifdef REVET_SQLITE_ENGINE
+    return REVET_SQLITE_ENGINE;
+#else
+    return "sqlite";
+#endif
+}
+// The linked library's own version string.
+[[nodiscard]] inline auto engine_version() -> std::string {
+    const char* v = sqlite3_libversion();
+    return v != nullptr ? v : "";
+}
+
 inline void check_bind(sqlite3_stmt* stmt, int rc) {
     // SQLITE_RANGE is allowed so existing callers that pass a dummy arg to a 0-placeholder query keep working.
     if (rc != SQLITE_OK && rc != SQLITE_RANGE) {

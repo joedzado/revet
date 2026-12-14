@@ -1,0 +1,8 @@
+name = "bad"
+
+[resources.main]
+type = "sqlite"
+engine = "turso"
+
+[resources.cache]
+type = "sqlite"

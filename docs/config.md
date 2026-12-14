@@ -28,6 +28,7 @@ level    = "info"        # debug | info | warn | error  (overridden by LOG_LEVEL
 # Databases — declare one [resources.<name>] block per pool
 [resources.users_db]
 type      = "sqlite"     # "sqlite" or "postgres"
+# engine  = "sqlite"     # sqlite only: "sqlite" (default), "libsql" or "turso"; see SQLite engine
 path      = "build/data/users.db"   # sqlite only
 pool_size = 4
 
@@ -60,6 +61,31 @@ url  = "env:DATABASE_URL"   # `env:NAME` reads the value from environment
 | `LOG_LEVEL` | `log.hpp` | Overrides `revet.toml [logging].level`. Values: `debug`, `info`, `warn`, `error`. | No |
 | `DATABASE_URL` (or any name you reference) | `db/postgres.hpp` via `url = "env:DATABASE_URL"` | Resolves the postgres connection string at startup. | If using postgres |
 | `API_KEY` (or any name) | User code via `bearer_static(std::getenv("API_KEY") ?: "")` | Whatever your API guard reads. | If using API auth |
+
+## SQLite engine
+
+`db::sqlite` runs on any library that exports the SQLite C API. `engine` on a sqlite resource picks it:
+
+| `engine` | Library | Where it comes from |
+|---|---|---|
+| `sqlite` (default) | SQLite | the system library |
+| `libsql` | [libSQL](https://github.com/tursodatabase/libsql), a fork of SQLite | `scripts/build_sqlite_engine.sh libsql` |
+| `turso` | [Turso](https://github.com/tursodatabase/turso), a rewrite of SQLite | `scripts/build_sqlite_engine.sh turso` (needs `cargo`) |
+
+```toml
+[resources.users_db]
+type   = "sqlite"
+engine = "turso"
+path   = "build/data/users.db"
+```
+
+- The engines export the same symbols, so a binary links one of them: every sqlite resource in an app names the same engine. `gen_resources` rejects a mix, an unknown name, and `engine` on a postgres resource.
+- `scripts/build_sqlite_engine.sh <engine> [prefix]` fetches and builds an engine into `~/.revet/engines/<engine>` (`lib/`, and `include/sqlite3.h` for libsql). Builds look there; `REVET_SQLITE_ENGINE_DIR` (environment or `-D`) names another prefix, and `-DREVET_SQLITE_ENGINE_LINK=...` adds libraries a custom build needs.
+- `-DREVET_SQLITE_ENGINE=<engine>` overrides `revet.toml` for one build tree, to build the same app once per engine.
+- Code is the same on every engine. `db::sqlite::engine()` and `db::sqlite::engine_version()` report what the binary linked.
+- Turso covers part of SQLite's SQL and C API. Run the app's tests on it before switching, and keep a file written by one engine with that engine until a round trip has been tested.
+
+`scripts/sqlite_ab.sh` in the framework checkout builds the sqlite tests and `sqlite_torture` once per engine and prints the results side by side; see [contributing.md](contributing.md#tests).
 
 ## CLI flags and `web::config`
 

@@ -1,0 +1,6 @@
+name = "bad"
+
+[resources.main]
+type = "postgres"
+url = "postgres://localhost/x"
+engine = "turso"

@@ -168,9 +168,13 @@ add_test(NAME cli
             -DWORK=${CMAKE_BINARY_DIR}/cli_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/run.cmake)
 set_tests_properties(cli PROPERTIES TIMEOUT 120) # a step that wrongly starts `revet dev` must not hang the suite
 
+# The engine behind the sqlite tests and benchmarks: -DREVET_SQLITE_ENGINE=sqlite|libsql|turso.
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite_engine.cmake)
+
 find_package(Catch2 3 QUIET)
 if(Catch2_FOUND)
     include(CTest)
+    revet_sqlite_engine("")
     file(GLOB test_sources "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
 
     # libpq is optional: without it the Postgres e2e test is not built.
@@ -204,7 +208,7 @@ if(Catch2_FOUND)
         endif()
         if(${test_name} MATCHES "sqlite")
             target_compile_definitions(${test_name} PRIVATE REVET_DB_SQLITE)
-            target_link_libraries(${test_name} PRIVATE sqlite3)
+            target_link_libraries(${test_name} PRIVATE revet_sqlite)
         endif()
         add_test(NAME ${test_name} COMMAND ${test_name})
         if(${test_name} STREQUAL "test_postgres_e2e" OR ${test_name} MATCHES "_postgres$")
@@ -219,10 +223,18 @@ endif()
 # ── Benchmarks ────────────────────────────────────────────────────────────────
 option(BUILD_BENCHMARKS "Build benchmark suites and revet_perf A/B runner" OFF)
 if(BUILD_BENCHMARKS)
+    revet_sqlite_engine("")
     add_executable(revet_perf ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/revet_perf.cpp)
-    target_link_libraries(revet_perf PRIVATE revet_core sqlite3)
+    target_link_libraries(revet_perf PRIVATE revet_core revet_sqlite)
     target_compile_options(revet_perf PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
     target_compile_definitions(revet_perf PRIVATE REVET_PERF_DEFAULT_DIR="${CMAKE_BINARY_DIR}/perf" REVET_DB_SQLITE)
+
+    # Concurrent load, invariant checks and kill-and-reopen rounds against the linked engine
+    # (scripts/sqlite_ab.sh builds and runs it once per engine).
+    add_executable(sqlite_torture ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/sqlite_torture.cpp)
+    target_link_libraries(sqlite_torture PRIVATE revet_core revet_sqlite)
+    target_compile_options(sqlite_torture PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
+    target_compile_definitions(sqlite_torture PRIVATE REVET_DB_SQLITE)
 
     if(Catch2_FOUND)
         file(GLOB bench_sources "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/bench_*.cpp")
