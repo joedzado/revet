@@ -1385,7 +1385,16 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
     if (v.size() <= 1) {
         return;
     }
-    std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+    if (v.size() <= 32) {
+        // A request's headers, cookies or query: an insertion sort is stable and needs no
+        // scratch allocation, which stable_sort makes.
+        const auto before = [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; };
+        for (auto it = std::next(v.begin()); it != v.end(); ++it) {
+            std::rotate(std::upper_bound(v.begin(), it, *it, before), it, std::next(it));
+        }
+    } else {
+        std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+    }
     std::size_t w = 0;
     for (std::size_t i = 0; i < v.size(); ++i) {
         if (i + 1 < v.size() && v[i].first == v[i + 1].first) {
@@ -1681,24 +1690,33 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         raw.reserve(4096);
     }
 
+    // Receives up to `room` more bytes straight onto the end of `into`: no zeroed scratch
+    // buffer and no second copy.
+    const auto recv_onto = [fd](std::string& into, std::size_t room) -> ssize_t {
+        const std::size_t had = into.size();
+        ssize_t n = 0;
+        into.resize_and_overwrite(had + room, [&](char* buf, std::size_t /*cap*/) noexcept -> std::size_t {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            n = recv(fd, buf + had, room, 0);
+            return had + (n > 0 ? static_cast<std::size_t>(n) : 0);
+        });
+        return n;
+    };
+
     std::size_t header_end = raw.find("\r\n\r\n");
-    {
-        std::array<char, 4096> hbuf{};
-        while (header_end == std::string::npos) {
-            if (raw.size() > 64UL * 1024UL) {
-                break;
-            }
-            const ssize_t n = recv(fd, hbuf.data(), hbuf.size(), 0);
-            if (n < 0 && errno == EINTR) {
-                continue;
-            }
-            if (n <= 0) {
-                break;
-            }
-            const std::size_t scan_from = raw.size() >= 3 ? raw.size() - 3 : 0;
-            raw.append(hbuf.data(), static_cast<size_t>(n));
-            header_end = raw.find("\r\n\r\n", scan_from);
+    while (header_end == std::string::npos) {
+        if (raw.size() > 64UL * 1024UL) {
+            break;
         }
+        const std::size_t scan_from = raw.size() >= 3 ? raw.size() - 3 : 0;
+        const ssize_t n = recv_onto(raw, 4096);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        header_end = raw.find("\r\n\r\n", scan_from);
     }
     if (raw.empty() || header_end == std::string::npos) {
         return {};
@@ -1881,17 +1899,13 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         std::string body;
         body.reserve(std::max(content_length, initial_body.size()));
         body.append(initial_body);
-        {
-            std::array<char, 8192> bbuf{};
-            while (body.size() < content_length) {
-                const ssize_t n = recv(fd, bbuf.data(), bbuf.size(), 0);
-                if (n < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (n <= 0) {
-                    break;
-                }
-                body.append(bbuf.data(), static_cast<size_t>(n));
+        while (body.size() < content_length) {
+            const ssize_t n = recv_onto(body, 8192);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                break;
             }
         }
         if (body.size() < content_length) {
@@ -2205,8 +2219,8 @@ inline void clear_middlewares() {
     middlewares().clear();
 }
 
-inline auto dispatch(const Request& req, const Handler& handler,
-                     const std::vector<Middleware>& guards = {}) -> Response {
+inline auto dispatch(const Request& req, const Handler& handler, const std::vector<Middleware>& guards = {})
+    -> Response {
     const auto& global = middlewares();
     if (guards.empty() && global.empty()) {
         return handler(req);
@@ -2238,8 +2252,8 @@ inline auto internal_error_response(const Request& req) -> Response {
 }
 
 // Parameters are held in the coroutine frame, so req outlives every suspension.
-inline auto run_async_handler(std::shared_ptr<const Request> req, AsyncHandler handler,
-                              Response from_pipeline) -> Task<Response> {
+inline auto run_async_handler(std::shared_ptr<const Request> req, AsyncHandler handler, Response from_pipeline)
+    -> Task<Response> {
     Response resp;
     try {
         resp = co_await handler(*req);
@@ -2402,8 +2416,8 @@ public:
         return routes.size() == count_ && signature_of(routes) == sig_;
     }
 
-    [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path,
-                            ParamMap& out_params) const -> const Route* {
+    [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params) const
+        -> const Route* {
         if (const auto it = static_map_.find(path); it != static_map_.end()) {
             out_params.data.clear();
             return &routes[it->second];
@@ -2499,8 +2513,8 @@ private:
 } // namespace detail
 
 // Fast O(1) static / zero-alloc parameterized route lookup over `all_routes`.
-inline auto find_route(const std::vector<Route>& all_routes, std::string_view path,
-                       ParamMap& out_params) -> const Route* {
+inline auto find_route(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params)
+    -> const Route* {
     struct Slot {
         const std::vector<Route>* vec = nullptr;
         std::shared_ptr<const detail::RouteIndex> idx;
