@@ -76,3 +76,44 @@ TEST_CASE("Base64 Encoding/Decoding", "[sanitize]") {
         REQUIRE(sanitize::base64_decode(encoded) == binary);
     }
 }
+
+// ── Scanner ───────────────────────────────────────────────────────────────────
+
+TEST_CASE("the HTML special scanner agrees with a byte loop at every length and offset", "[sanitize]") {
+    const std::string_view specials = "&<>\"'";
+    const auto reference = [&](std::string_view s, size_t pos) -> size_t {
+        for (size_t i = pos; i < s.size(); ++i) {
+            if (specials.contains(s.at(i))) {
+                return i;
+            }
+        }
+        return std::string_view::npos;
+    };
+    size_t mismatches = 0;
+    for (size_t len = 0; len <= 70; ++len) {
+        std::string s(len, 'a');
+        for (size_t pos = 0; pos <= len; ++pos) {
+            mismatches +=
+                static_cast<size_t>(sanitize::detail::find_first_html_special_simd(s, pos) != reference(s, pos));
+        }
+        for (size_t at = 0; at < len; ++at) {
+            for (const char special : specials) {
+                s.at(at) = special;
+                // A second special earlier or later must not change which one is first.
+                for (const size_t other : {size_t{0}, len / 2, len - 1}) {
+                    const char saved = s.at(other);
+                    s.at(other) = '<';
+                    for (size_t pos = 0; pos <= len; ++pos) {
+                        mismatches += static_cast<size_t>(sanitize::detail::find_first_html_special_simd(s, pos) !=
+                                                          reference(s, pos));
+                    }
+                    s.at(other) = saved;
+                }
+                s.at(at) = 'a';
+            }
+        }
+    }
+    CHECK(mismatches == 0);
+    // Bytes that only look close to a special are not one.
+    CHECK(sanitize::detail::find_first_html_special_simd("%;=!#(\x7f\xa6\xbc", 0) == std::string_view::npos);
+}
