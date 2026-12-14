@@ -1395,47 +1395,36 @@ static auto render_get(const auto& req) {
 
 namespace routes {
 void setup(std::vector<web::Route>& out) {
+    web::detail::register_static_css_route(out);
     {
         web::Route r; r.path = "/_revet/htmx.js";
-        r.get = [](const web::Request&) -> web::Response {
-            web::Response resp;
-            resp.body = std::string(revet::detail::htmx_js);
-            resp.content_type = "application/javascript; charset=utf-8";
-            resp.headers["Cache-Control"] = "public, max-age=86400";
-            return resp;
+        r.get = [](const web::Request& req) -> web::Response {
+            return web::serve_static_asset(req, revet::detail::htmx_js, "application/javascript; charset=utf-8",
+                                           "public, max-age=86400");
         };
         out.push_back(r);
     }
     {
         web::Route r; r.path = "/_revet/optimistic.js";
-        r.get = [](const web::Request&) -> web::Response {
-            web::Response resp;
-            resp.body = std::string(revet::detail::optimistic_js);
-            resp.content_type = "application/javascript; charset=utf-8";
-            resp.headers["Cache-Control"] = "public, max-age=86400";
-            return resp;
+        r.get = [](const web::Request& req) -> web::Response {
+            return web::serve_static_asset(req, revet::detail::optimistic_js, "application/javascript; charset=utf-8",
+                                           "public, max-age=86400");
         };
         out.push_back(r);
     }
     {
         web::Route r; r.path = "/_app/9-lives.min.f2acf862b5.js";
-        r.get = [](const web::Request&) -> web::Response {
-            web::Response resp;
-            resp.body = std::string(scripts::_9_lives_min_js);
-            resp.content_type = "application/javascript; charset=utf-8";
-            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable";
-            return resp;
+        r.get = [](const web::Request& req) -> web::Response {
+            return web::serve_static_asset(req, scripts::_9_lives_min_js, "application/javascript; charset=utf-8",
+                                           "public, max-age=31536000, immutable");
         };
         out.push_back(r);
     }
     {
         web::Route r; r.path = "/_app/chart.85c991bf8f.js";
-        r.get = [](const web::Request&) -> web::Response {
-            web::Response resp;
-            resp.body = std::string(scripts::chart_js);
-            resp.content_type = "application/javascript; charset=utf-8";
-            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable";
-            return resp;
+        r.get = [](const web::Request& req) -> web::Response {
+            return web::serve_static_asset(req, scripts::chart_js, "application/javascript; charset=utf-8",
+                                           "public, max-age=31536000, immutable");
         };
         out.push_back(r);
     }
@@ -1726,7 +1715,7 @@ void setup(std::vector<web::Route>& out) {
                 state_Cart.data = web::states::unpack_Cart(c);
             ctx.states[typeid(Cart)] = state_Cart;
             auto resp = web::to_response(route_items__id__edit_form::render_get(req, state_Notice, state_Cart));
-            if (req.cookies.get("_cw_Notice") != "") resp.cookies["_cw_Notice"] = "";
+            if (!req.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
             return resp;
         };
         r.async_post = [](const web::Request& req) -> web::Task<web::Response> {

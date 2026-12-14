@@ -1,6 +1,8 @@
 // CSS class/id constants and locale strings.
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <format>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -183,11 +185,73 @@ auto gen_styles(const Ctx& ctx) -> int {
         out.emplace_back("");
         out.emplace_back("} // namespace ids");
     }
+    auto minify_css = [](std::string_view src) -> std::string {
+        std::string out;
+        out.reserve(src.size());
+        char quote_ch = '\0';
+        bool pending_space = false;
+        for (std::size_t i = 0; i < src.size(); ++i) {
+            const char c = src[i];
+            if (quote_ch != '\0') {
+                out.push_back(c);
+                if (c == '\\' && i + 1 < src.size()) {
+                    out.push_back(src[++i]);
+                } else if (c == quote_ch) {
+                    quote_ch = '\0';
+                }
+                continue;
+            }
+            if (c == '\'' || c == '"') {
+                if (pending_space && !out.empty() && out.back() != '{' && out.back() != '}' && out.back() != ';') {
+                    out.push_back(' ');
+                }
+                pending_space = false;
+                quote_ch = c;
+                out.push_back(c);
+                continue;
+            }
+            if (c == '/' && i + 1 < src.size() && src[i + 1] == '*') {
+                i += 2;
+                while (i + 1 < src.size() && !(src[i] == '*' && src[i + 1] == '/')) {
+                    ++i;
+                }
+                ++i;
+                pending_space = true;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                pending_space = true;
+                continue;
+            }
+            if (c == '{' || c == '}' || c == ';') {
+                pending_space = false;
+                out.push_back(c);
+                continue;
+            }
+            if (pending_space && !out.empty() && out.back() != '{' && out.back() != '}' && out.back() != ';') {
+                out.push_back(' ');
+            }
+            pending_space = false;
+            out.push_back(c);
+        }
+        return out;
+    };
+
+    const std::string minified_css = minify_css(join(all_css, "\n"));
+    std::uint64_t css_hash = 14695981039346656037ULL;
+    for (const char c : minified_css) {
+        css_hash ^= static_cast<unsigned char>(c);
+        css_hash *= 1099511628211ULL;
+    }
+    const std::string css_url =
+        minified_css.empty() ? std::string{} : std::format("/_app/styles.{:010x}.css", css_hash & 0xFFFFFFFFFFULL);
+
     out.emplace_back("");
     out.emplace_back("namespace html::detail {");
-    out.push_back(cat("inline const std::string _all_css_str = \"", escape_str(join(all_css, "\n")), "\";"));
-    // Emitted verbatim.
-    out.emplace_back("inline const bool _all_css_init = ([]{{ all_css_block() = _all_css_str; return true; }})();");
+    out.push_back(cat("inline constexpr std::string_view _all_css_sv = \"", escape_str(minified_css), "\";"));
+    out.push_back(cat("inline constexpr std::string_view _all_css_url = \"", css_url, "\";"));
+    out.emplace_back(
+        "inline const bool _all_css_init = ([]{{ set_static_css(_all_css_sv, _all_css_url); return true; }})();");
     out.emplace_back("} // namespace html::detail");
     out.emplace_back("");
 

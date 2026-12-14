@@ -1,10 +1,12 @@
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <curl/curl.h>
 #include <format>
 #include <limits>
 #include <mutex>
 #include <revet/http_client.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -112,16 +114,66 @@ void init_curl_global() {
     std::call_once(flag, [] -> void { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
 
+class CurlPool {
+public:
+    CurlPool() = default;
+    CurlPool(const CurlPool&) = delete;
+    auto operator=(const CurlPool&) -> CurlPool& = delete;
+    CurlPool(CurlPool&&) = delete;
+    auto operator=(CurlPool&&) -> CurlPool& = delete;
+    ~CurlPool() {
+        for (CURL* h : std::span(idle_.data(), count_)) {
+            curl_easy_cleanup(h);
+        }
+    }
+
+    auto acquire() -> CURL* {
+        {
+            const std::scoped_lock lk(mu_);
+            if (count_ > 0) {
+                return idle_.at(--count_);
+            }
+        }
+        return curl_easy_init();
+    }
+
+    void release(CURL* h) noexcept {
+        if (h == nullptr) {
+            return;
+        }
+        curl_easy_reset(h);
+        {
+            const std::scoped_lock lk(mu_);
+            if (count_ < idle_.size()) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+                idle_[count_++] = h;
+                return;
+            }
+        }
+        curl_easy_cleanup(h);
+    }
+
+private:
+    std::mutex mu_;
+    std::array<CURL*, 16> idle_{};
+    std::size_t count_ = 0;
+};
+
+auto curl_pool() -> CurlPool& {
+    static CurlPool pool;
+    return pool;
+}
+
 struct CurlHandle {
     CurlHandle() = default;
     CurlHandle(const CurlHandle&) = delete;
     auto operator=(const CurlHandle&) -> CurlHandle& = delete;
     CurlHandle(CurlHandle&&) = delete;
     auto operator=(CurlHandle&&) -> CurlHandle& = delete;
-    CURL* h = curl_easy_init();
+    CURL* h = curl_pool().acquire();
     ~CurlHandle() {
         if (h != nullptr) {
-            curl_easy_cleanup(h);
+            curl_pool().release(h);
         }
     }
     explicit operator bool() const {

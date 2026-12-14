@@ -170,7 +170,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
             endif()
             set(_codegen_cpp ${CODEGEN_SOURCES})
             list(FILTER _codegen_cpp INCLUDE REGEX "\\.cpp$")
-            execute_process(COMMAND ${_codegen_cxx} ${_sysroot_args} -std=c++23 -O0 -I${FRAMEWORK_DIR}/vendor/ctre/include ${_codegen_cpp} -o ${REVET_CODEGEN_BIN}
+            execute_process(COMMAND ${_codegen_cxx} ${_sysroot_args} -std=c++23 -O2 -I${FRAMEWORK_DIR}/vendor/ctre/include ${_codegen_cpp} -o ${REVET_CODEGEN_BIN}
                             RESULT_VARIABLE _codegen_build_rc)
             if(NOT _codegen_build_rc EQUAL 0)
                 message(FATAL_ERROR "revet_codegen_tool failed to build (${_codegen_build_rc})")
@@ -178,37 +178,60 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         endif()
     endif()
 
-    # Codegen helpers (from framework)
+    # Scoped codegen dependency globs (computed once so single-file edits don't rerun all 14 generators)
+    file(GLOB_RECURSE _DEPS_ALL CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/**"
+        "${CMAKE_SOURCE_DIR}/models/**"
+        "${CMAKE_SOURCE_DIR}/types/**"
+        "${CMAKE_SOURCE_DIR}/revet.toml"
+    )
+    file(GLOB_RECURSE _DEPS_MODELS CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/models/**"
+        "${CMAKE_SOURCE_DIR}/types/**"
+        "${CMAKE_SOURCE_DIR}/app/apis/**"
+    )
+    file(GLOB_RECURSE _DEPS_STYLES CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/styles/**"
+    )
+    file(GLOB_RECURSE _DEPS_QUERIES CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/queries/**"
+        "${CMAKE_SOURCE_DIR}/models/**"
+    )
+    file(GLOB_RECURSE _DEPS_LOCALE CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/locale/**"
+    )
+    set(_DEPS_TOML "${CMAKE_SOURCE_DIR}/revet.toml")
+
     function(add_codegen NAME GENERATOR OUTPUTS)
-        file(GLOB_RECURSE DEPS CONFIGURE_DEPENDS
-            "${CMAKE_SOURCE_DIR}/app/**"
-            "${CMAKE_SOURCE_DIR}/revet.toml"
-        )
+        set(_extra_deps ${ARGN})
+        if(NOT _extra_deps)
+            set(_extra_deps ${_DEPS_ALL})
+        endif()
         add_custom_command(
             OUTPUT ${OUTPUTS}
             COMMAND ${REVET_CODEGEN_BIN} ${GENERATOR} ${CMAKE_SOURCE_DIR} ${FRAMEWORK_DIR}
-            DEPENDS ${REVET_CODEGEN_BIN} ${DEPS}
+            DEPENDS ${REVET_CODEGEN_BIN} ${_extra_deps}
             COMMENT "Running codegen: ${NAME}"
             VERBATIM
         )
     endfunction()
 
-    add_codegen(JsonModels gen_json_models "${GEN_DIR}/models.hpp")
+    add_codegen(JsonModels gen_json_models "${GEN_DIR}/models.hpp" ${_DEPS_MODELS} ${_DEPS_TOML})
     add_codegen(States    gen_states    "${GEN_DIR}/states.hpp")
     add_codegen(Forms     gen_forms     "${GEN_DIR}/forms.hpp")
     add_codegen(Components gen_components "${GEN_DIR}/components.hpp")
     add_codegen(Routes    gen_routes    "${GEN_DIR}/routes.cpp;${GEN_DIR}/routes.hpp;${GEN_DIR}/scripts.hpp")
-    add_codegen(Resources gen_resources "${GEN_DIR}/resources.hpp;${GEN_DIR}/db_backends.cmake")
-    add_codegen(Queries   gen_queries   "${GEN_DIR}/queries.hpp")
+    add_codegen(Resources gen_resources "${GEN_DIR}/resources.hpp;${GEN_DIR}/db_backends.cmake" ${_DEPS_TOML})
+    add_codegen(Queries   gen_queries   "${GEN_DIR}/queries.hpp" ${_DEPS_QUERIES} ${_DEPS_TOML})
     add_codegen(API       gen_api       "${GEN_DIR}/apis.hpp")
-    add_codegen(Styles    gen_styles    "${GEN_DIR}/styles.hpp")
+    add_codegen(Styles    gen_styles    "${GEN_DIR}/styles.hpp" ${_DEPS_STYLES} ${_DEPS_TOML})
     add_codegen(Toggles   gen_toggles   "${GEN_DIR}/toggles.hpp")
-    add_codegen(Uploads   gen_uploads   "${GEN_DIR}/uploads.hpp")
-    add_codegen(Server    gen_server    "${GEN_DIR}/server.hpp")
-    add_codegen(Dependencies gen_dependencies "${GEN_DIR}/dependencies.cmake")
+    add_codegen(Uploads   gen_uploads   "${GEN_DIR}/uploads.hpp" ${_DEPS_TOML})
+    add_codegen(Server    gen_server    "${GEN_DIR}/server.hpp" ${_DEPS_TOML})
+    add_codegen(Dependencies gen_dependencies "${GEN_DIR}/dependencies.cmake" ${_DEPS_TOML})
 
     # I18n — always runs; produces empty namespace if no locale/strings.csv
-    add_codegen(I18n gen_i18n "${GEN_DIR}/i18n.hpp")
+    add_codegen(I18n gen_i18n "${GEN_DIR}/i18n.hpp" ${_DEPS_LOCALE} ${_DEPS_TOML})
 
     set(GENERATED_SOURCES
         ${GEN_DIR}/models.hpp
@@ -282,6 +305,12 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         target_compile_options(revet PRIVATE -Xclang -fno-pch-timestamp)
     endif()
     target_compile_options(revet PRIVATE -Wno-unknown-attributes)
+    if(APPLE)
+        target_link_options(revet PRIVATE -Wl,-dead_strip)
+    elseif(UNIX)
+        target_compile_options(revet PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(revet PRIVATE -Wl,--gc-sections)
+    endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
         if(NOT CMAKE_CROSSCOMPILING)
             target_compile_options(revet PRIVATE -march=native)
@@ -309,20 +338,26 @@ endif()
 find_package(Catch2 3 QUIET)
 if(Catch2_FOUND)
     include(CTest)
-    # Match the app: prebuilt librevet_core.a when present, else compile framework src/*.cpp.
+    # Match the app: prebuilt librevet_core.a when present, else compile framework src/*.cpp once.
     set(_test_fw_lib ${FRAMEWORK_DIR}/prebuilt/lib/librevet_core.a)
-    set(_test_fw_sources "")
     if(CMAKE_CROSSCOMPILING OR REVET_ASAN OR REVET_TSAN OR NOT EXISTS ${_test_fw_lib})
-        set(_test_fw_lib "")
         file(GLOB _test_fw_sources "${FRAMEWORK_DIR}/src/*.cpp")
         list(FILTER _test_fw_sources EXCLUDE REGEX "/main\\.cpp$")
+        add_library(_revet_test_fw OBJECT ${_test_fw_sources})
+        target_link_libraries(_revet_test_fw PUBLIC revet_core)
+        set(_test_fw_lib _revet_test_fw)
     endif()
     file(GLOB test_sources "${CMAKE_SOURCE_DIR}/tests/*.cpp")
     foreach(test_src ${test_sources})
         get_filename_component(test_name ${test_src} NAME_WE)
-        add_executable(${test_name} ${test_src} ${_test_fw_sources})
+        add_executable(${test_name} ${test_src})
         target_include_directories(${test_name} PRIVATE ${CMAKE_SOURCE_DIR}/src ${GEN_DIR})
         target_link_libraries(${test_name} PRIVATE revet_core Catch2::Catch2WithMain ${_test_fw_lib} Threads::Threads)
+        if(APPLE)
+            target_link_options(${test_name} PRIVATE -Wl,-dead_strip)
+        elseif(UNIX)
+            target_link_options(${test_name} PRIVATE -Wl,--gc-sections)
+        endif()
         if("sqlite" IN_LIST REVET_DB_BACKENDS)
             target_compile_definitions(${test_name} PRIVATE REVET_DB_SQLITE)
             target_link_libraries(${test_name} PRIVATE revet_sqlite)

@@ -449,6 +449,7 @@ auto gen_routes(const Ctx& ctx) -> int {
 
     cpp.emplace_back("namespace routes {");
     cpp.emplace_back("void setup(std::vector<web::Route>& out) {");
+    cpp.emplace_back("    web::detail::register_static_css_route(out);");
     const auto emit = [&](const std::string& t, const char* path_key, const char* name_key) -> auto {
         return [&t, path_key, name_key](const std::pair<std::string, std::string>& r) -> std::string {
             return subst(t, {{path_key, r.first}, {name_key, r.second}});
@@ -510,8 +511,8 @@ auto gen_routes(const Ctx& ctx) -> int {
                     st.flashes | std::views::filter([](const auto& f) -> bool { return std::get<0>(f) == "Flash"; }),
                     std::back_inserter(cpp), [](const auto& f) -> std::string {
                         const auto& type = std::get<1>(f);
-                        return cat("            if (req.cookies.get(\"_cw_", type, R"(") != "") resp.cookies["_cw_)",
-                                   type, R"("] = "";)");
+                        return cat("            if (!req.cookies.get_view(\"_cw_", type,
+                                   R"(").empty()) resp.cookies["_cw_)", type, R"("] = "";)");
                     });
                 cpp.emplace_back("            return resp;");
                 cpp.emplace_back("        };");

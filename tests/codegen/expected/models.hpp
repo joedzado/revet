@@ -1,6 +1,7 @@
 // Auto-generated — do not edit
 #pragma once
 #include <revet/json.hpp>
+#include <charconv>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -47,6 +48,15 @@ template<typename C> bool col_bool(const C& c, std::size_t i) {
     const auto t = c.text(i);
     return t == "1" || t == "true";
 }
+
+template<typename T>
+inline void append_int(std::string& out, T v) {
+    char buf[32]{};
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+    }
+}
 } // namespace detail
 
 template<typename T> T from_json_value(Value& v);
@@ -61,7 +71,7 @@ template<> inline CreateUser from_json_value<CreateUser>([[maybe_unused]] Value&
     CreateUser out{};
     out.name = static_cast<std::string>(v.at("name"));
     out.email = static_cast<std::string>(v.at("email"));
-    out.role = v.has("role") ? std::optional<std::string>(static_cast<std::string>(v.at("role"))) : std::nullopt;
+    out.role = ([&]() -> std::optional<std::string> { revet::json::Value _f; return (v.try_at("role", _f) && !_f.is_null()) ? std::optional<std::string>(static_cast<std::string>(_f)) : std::nullopt; })();
     return out;
 }
 
@@ -92,12 +102,12 @@ template<> struct from_columns<CreateUser> {
 template<> inline std::string to_json<CreateUser>([[maybe_unused]] const CreateUser& val) {
     std::string out = "{";
     out += "\"name\":";
-    out += revet::json::detail::quote(val.name);
+    revet::json::append_quoted(out, val.name);
     out += ",\"email\":";
-    out += revet::json::detail::quote(val.email);
+    revet::json::append_quoted(out, val.email);
     out += ",\"role\":";
     if (val.role.has_value()) {
-        out += revet::json::detail::quote((*val.role));
+        revet::json::append_quoted(out, (*val.role));
     } else {
         out += "null";
     }
@@ -110,7 +120,7 @@ template<> inline shop::catalog::Item from_json_value<shop::catalog::Item>([[may
     shop::catalog::Item out{};
     out.id = static_cast<int64_t>(v.at("id"));
     out.title = static_cast<std::string>(v.at("title"));
-    out.price = v.has("price") ? std::optional<double>(static_cast<double>(v.at("price"))) : std::nullopt;
+    out.price = ([&]() -> std::optional<double> { revet::json::Value _f; return (v.try_at("price", _f) && !_f.is_null()) ? std::optional<double>(static_cast<double>(_f)) : std::nullopt; })();
     out.tags = (v.at("tags")).operator std::vector<std::string>();
     return out;
 }
@@ -144,12 +154,12 @@ template<> struct from_columns<shop::catalog::Item> {
 template<> inline std::string to_json<shop::catalog::Item>([[maybe_unused]] const shop::catalog::Item& val) {
     std::string out = "{";
     out += "\"id\":";
-    out += std::to_string(val.id);
+    revet::json::detail::append_int(out, val.id);
     out += ",\"title\":";
-    out += revet::json::detail::quote(val.title);
+    revet::json::append_quoted(out, val.title);
     out += ",\"price\":";
     if (val.price.has_value()) {
-        out += std::to_string((*val.price));
+        revet::json::append_number(out, static_cast<double>((*val.price)));
     } else {
         out += "null";
     }
@@ -160,7 +170,7 @@ template<> inline std::string to_json<shop::catalog::Item>([[maybe_unused]] cons
         for (auto const& _elem : val.tags) {
             if (!first) out += ",";
             first = false;
-        out += revet::json::detail::quote(_elem);
+        revet::json::append_quoted(out, _elem);
         }
     }
     out += "]";
@@ -201,9 +211,9 @@ template<> struct from_columns<shop::catalog::inner::LineItem> {
 template<> inline std::string to_json<shop::catalog::inner::LineItem>([[maybe_unused]] const shop::catalog::inner::LineItem& val) {
     std::string out = "{";
     out += "\"item\":";
-    out += std::to_string(val.item);
+    revet::json::detail::append_int(out, val.item);
     out += ",\"qty\":";
-    out += std::to_string(val.qty);
+    revet::json::detail::append_int(out, val.qty);
     out += "}";
     return out;
 }
@@ -214,7 +224,7 @@ template<> inline User from_json_value<User>([[maybe_unused]] Value& v) {
     out.id = static_cast<std::string>(v.at("id"));
     out.name = static_cast<std::string>(v.at("name"));
     out.email = static_cast<std::string>(v.at("email"));
-    out.role = v.has("role") ? std::optional<std::string>(static_cast<std::string>(v.at("role"))) : std::nullopt;
+    out.role = ([&]() -> std::optional<std::string> { revet::json::Value _f; return (v.try_at("role", _f) && !_f.is_null()) ? std::optional<std::string>(static_cast<std::string>(_f)) : std::nullopt; })();
     return out;
 }
 
@@ -247,14 +257,14 @@ template<> struct from_columns<User> {
 template<> inline std::string to_json<User>([[maybe_unused]] const User& val) {
     std::string out = "{";
     out += "\"id\":";
-    out += revet::json::detail::quote(val.id);
+    revet::json::append_quoted(out, val.id);
     out += ",\"name\":";
-    out += revet::json::detail::quote(val.name);
+    revet::json::append_quoted(out, val.name);
     out += ",\"email\":";
-    out += revet::json::detail::quote(val.email);
+    revet::json::append_quoted(out, val.email);
     out += ",\"role\":";
     if (val.role.has_value()) {
-        out += revet::json::detail::quote((*val.role));
+        revet::json::append_quoted(out, (*val.role));
     } else {
         out += "null";
     }
@@ -295,9 +305,9 @@ template<> struct from_columns<usgs_gov::CountResponse> {
 template<> inline std::string to_json<usgs_gov::CountResponse>([[maybe_unused]] const usgs_gov::CountResponse& val) {
     std::string out = "{";
     out += "\"count\":";
-    out += std::to_string(val.count);
+    revet::json::detail::append_int(out, val.count);
     out += ",\"maxAllowed\":";
-    out += std::to_string(val.maxAllowed);
+    revet::json::detail::append_int(out, val.maxAllowed);
     out += "}";
     return out;
 }

@@ -34,6 +34,8 @@ TEST_CASE("query_as and scalar return typed values", "[sqlite]") {
     CHECK(h.scalar<int64_t>("select n from t where name = ?", "zzz") == std::nullopt);
     CHECK(h.scalar<double>("select amount from t where name = ?", "b") == std::nullopt);
     CHECK(h.scalar<int64_t>("with x(v) as (select sum(n) from t) select v from x") == 5);
+    h.exec("VACUUM");
+    CHECK(h.scalar<int64_t>("select count(*) from t") == 2);
     std::filesystem::remove(path);
 }
 

@@ -112,8 +112,9 @@ auto deser_expr(const std::string& ftype, const std::string& value_expr) -> std:
         if (const auto km = ctre::search<R"RE(\.at\("([^"]+)"\)$)RE">(value_expr)) {
             const std::string key = km.get<1>().to_string();
             const std::string base = value_expr.substr(0, value_expr.rfind(".at("));
-            return cat(base, ".has(\"", key, "\") ? std::optional<", inner, ">(static_cast<", inner, ">(", base,
-                       ".at(\"", key, "\"))) : std::nullopt");
+            return cat("([&]() -> std::optional<", inner, "> { revet::json::Value _f; return (", base, ".try_at(\"",
+                       key, "\", _f) && !_f.is_null()) ? std::optional<", inner, ">(static_cast<", inner,
+                       ">(_f)) : std::nullopt; })()");
         }
     }
     if (is_vector(ftype)) {
@@ -215,14 +216,18 @@ auto ser_lines(const std::string& ftype, const std::string& expr, const std::str
         return lines;
     }
     if (ftype == "std::string" || ftype == "std::string_view") {
-        lines.push_back(cat("    ", out_var, " += revet::json::detail::quote(", expr, ");"));
+        lines.push_back(cat("    revet::json::append_quoted(", out_var, ", ", expr, ");"));
         return lines;
     }
     if (ftype == "bool") {
         lines.push_back(cat("    ", out_var, " += (", expr, R"() ? "true" : "false";)"));
         return lines;
     }
-    lines.push_back(cat("    ", out_var, " += std::to_string(", expr, ");"));
+    if (ftype == "float" || ftype == "double") {
+        lines.push_back(cat("    revet::json::append_number(", out_var, ", static_cast<double>(", expr, "));"));
+        return lines;
+    }
+    lines.push_back(cat("    revet::json::detail::append_int(", out_var, ", ", expr, ");"));
     return lines;
 }
 
@@ -251,9 +256,10 @@ auto gen_json_models(const Ctx& ctx) -> int {
             });
     }
 
-    Lines lines = file_header({"#include <revet/json.hpp>", "#include <string>", "#include <string_view>",
-                               "#include <vector>", "#include <optional>", "#include <cstdio>", "#include <cstddef>",
-                               "#include <stdexcept>", "#include <utility>"});
+    Lines lines =
+        file_header({"#include <revet/json.hpp>", "#include <charconv>", "#include <string>", "#include <string_view>",
+                     "#include <vector>", "#include <optional>", "#include <cstdio>", "#include <cstddef>",
+                     "#include <stdexcept>", "#include <utility>"});
     std::ranges::transform(sources, std::back_inserter(lines),
                            [&](const fs::path& hpp) -> std::string { return rel_include(hpp, ctx.proj); });
 
