@@ -1,5 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
 #include <revet/json.hpp>
+#include <revet/json_write.hpp>
+#include <string>
+#include <string_view>
 
 using revet::json::Document;
 using revet::json::ParseError;
@@ -185,4 +188,88 @@ TEST_CASE("JSON wrapper: complex realistic response") {
     REQUIRE((rating > 4.7 && rating < 4.9));
     REQUIRE(is_verified == true);
     REQUIRE(doc.root().at("bio").is_null());
+}
+
+namespace {
+// What quoting must produce, one byte at a time.
+auto quote_reference(std::string_view s) -> std::string {
+    constexpr std::string_view hex = "0123456789abcdef";
+    std::string out = "\"";
+    for (const char ch : s) {
+        const auto u = static_cast<unsigned char>(ch);
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
+            case '<':
+                out += "\\u003c";
+                break;
+            default:
+                if (u < 0x20U) {
+                    out += "\\u00";
+                    out += hex.at(u >> 4U);
+                    out += hex.at(u & 0x0FU);
+                } else {
+                    out += ch;
+                }
+        }
+    }
+    out += '"';
+    return out;
+}
+} // namespace
+
+TEST_CASE("json: quoting matches a byte loop at every short length and escape position", "[json]") {
+    size_t mismatches = 0;
+    for (size_t len = 0; len <= 40; ++len) {
+        std::string s(len, 'a');
+        mismatches += static_cast<size_t>(revet::json::quote(s) != quote_reference(s));
+        for (size_t at = 0; at < len; ++at) {
+            for (const char special : {'"', '\\', '<', '\n', '\x01', '\x1f', ' ', '\x7f', '\xc3'}) {
+                s.at(at) = special;
+                mismatches += static_cast<size_t>(revet::json::quote(s) != quote_reference(s));
+                s.at(at) = 'a';
+            }
+        }
+    }
+    CHECK(mismatches == 0);
+    // Appending keeps what is already there.
+    std::string out = "{\"k\":";
+    revet::json::append_quoted(out, "va\"lue");
+    CHECK(out == "{\"k\":\"va\\\"lue\"");
+}
+
+TEST_CASE("json: long strings quote the same as short ones", "[json]") {
+    for (const size_t len : {size_t{8191}, size_t{8192}, size_t{8193}, size_t{16384}, size_t{16391}, size_t{70000}}) {
+        std::string s(len, 'x');
+        CHECK(revet::json::quote(s) == quote_reference(s));
+        // Escapes at the ends and on both sides of each piece boundary.
+        for (const size_t at : {size_t{0}, size_t{8191}, size_t{8192}, len - 1}) {
+            if (at < len) {
+                s.at(at) = '"';
+            }
+        }
+        CHECK(revet::json::quote(s) == quote_reference(s));
+        // The worst case, every byte growing sixfold.
+        const std::string all(len, '\x02');
+        CHECK(revet::json::quote(all) == quote_reference(all));
+    }
 }

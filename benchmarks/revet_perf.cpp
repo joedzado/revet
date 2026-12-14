@@ -400,6 +400,8 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
 
     cases.push_back({"json_quote clean 4KB", [&] { do_not_optimize(revet::json::quote(fx.clean_4k)); }});
     cases.push_back({"json_quote dirty 4KB", [&] { do_not_optimize(revet::json::quote(fx.json_str_4k)); }});
+    cases.push_back({"json_quote clean 64KB", [&] { do_not_optimize(revet::json::quote(fx.clean_64k)); }});
+    cases.push_back({"json_quote short 12B", [&] { do_not_optimize(revet::json::quote("item-name-12")); }});
     cases.push_back({"json_parse 4KB", [&] {
                          revet::json::Document doc(fx.json_doc_4k);
                          auto root = doc.root();
@@ -871,8 +873,8 @@ auto print_compare(std::string_view base_name, const std::vector<Stats>& base, s
     return 0;
 }
 
-auto run_benchmarks(std::span<const BenchCase> suite, std::string_view filter,
-                    std::size_t samples) -> std::vector<Stats> {
+auto run_benchmarks(std::span<const BenchCase> suite, std::string_view filter, std::size_t samples)
+    -> std::vector<Stats> {
     std::vector<Stats> out;
     for (const auto& bc : suite) {
         if (!filter.empty() && !bc.name.contains(filter)) {
