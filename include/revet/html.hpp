@@ -1327,6 +1327,8 @@ auto list(Range&& range, Fn fn) -> Node {
         decltype(auto) rendered = std::invoke(fn, item); // called once per item, so never forwarded
         if constexpr (std::same_as<std::remove_cvref_t<decltype(rendered)>, Node>) {
             result.append(rendered.str);
+        } else if constexpr (std::convertible_to<decltype(rendered), std::string_view>) {
+            result.append(std::string_view(rendered)); // a string the callback built is its markup
         } else {
             const Node n(std::forward<decltype(rendered)>(rendered));
             result.append(n.str);
