@@ -18,7 +18,7 @@ Codegen turns `app/` and `revet.toml` into C++ headers in `build/generated/`. It
 | `gen_forms` | `app/forms/*.hpp` | `forms.hpp` | Render helpers and POST decoders for `[[revet::form]]` |
 | `gen_components` | `app/components/*.cpp`, `app/layouts/*.cpp` | `components.hpp` | Declarations for `[[revet::export]]` functions |
 | `gen_routes` | `app/routes/**/*.cpp` | `routes.cpp`, `routes.hpp` | Routes from file paths; sync/async and SSE detection; `urls::`; patches `build/compile_commands.json` |
-| `gen_resources` | `revet.toml [resources.*]` | `resources.hpp`, `db_backends.cmake` | Static SQLite/Postgres pool per resource |
+| `gen_resources` | `revet.toml [resources.*]` | `resources.hpp`, `db_backends.cmake` | Static SQLite/Postgres pool per resource; checks `engine` |
 | `gen_queries` | `app/queries/*.sql` | `queries.hpp` | Typed `queries::<file>::<name>()` from `-- @revet:name:` blocks |
 | `gen_api` | `app/apis/*.hpp` | `apis.hpp` | Coroutines for `[[revet::external("METHOD URL")]]` |
 | `gen_styles` | `app/styles/*.css` | `styles.hpp` | Class and id constants; embedded CSS |

@@ -362,6 +362,8 @@ path = "data/myapp.db"  # postgres: url = "env:DATABASE_URL"
 pool_size = 4
 ```
 
+A sqlite resource runs on the system SQLite by default; `engine = "libsql"` or `engine = "turso"` links that library instead, with the same code ([docs/config.md](docs/config.md#sqlite-engine)).
+
 Generates a `resources::mydb<Intent>()` factory:
 
 ```cpp

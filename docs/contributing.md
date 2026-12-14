@@ -61,6 +61,17 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+The sqlite tests and a torture benchmark against each SQLite engine ([config.md](config.md#sqlite-engine)):
+
+```bash
+scripts/build_sqlite_engine.sh libsql    # once per engine; turso needs cargo
+scripts/build_sqlite_engine.sh turso
+scripts/sqlite_ab.sh                     # sqlite plus every engine built; or name them
+TORTURE_ARGS="--seconds 30 --threads 16" scripts/sqlite_ab.sh sqlite turso
+```
+
+`sqlite_torture` (`benchmarks/sqlite_torture.cpp`) runs transfers between accounts from many threads, checks that no reader sees money in flight and that every balance matches the ledger, then kills a writing process and checks the database again. Each engine builds in `build/ab-<engine>`.
+
 ## Conventions
 
 There's no formal style guide — the `.clang-format` and `.clang-tidy` files are the source of truth. Highlights:

@@ -75,6 +75,7 @@ auto gen_resources(const Ctx& ctx) -> int {
         std::string path;
         long long pool = 0;
         bool is_default = false;
+        std::string engine; // sqlite resources only
     };
     auto resource_of = [&](const Pair& item) -> Resource {
         const auto& [name, rnode] = item;
@@ -93,6 +94,18 @@ auto gen_resources(const Ctx& ctx) -> int {
         r.pool = (pool != nullptr) ? py_int(*pool) : thread_count;
         const Node* def = rnode->find("default");
         r.is_default = (def != nullptr) ? py_bool(*def) : false;
+        if (const Node* e = rnode->find("engine")) {
+            if (r.type != "sqlite") {
+                throw GenError("gen_resources: resource '" + name + "': engine applies to sqlite resources only");
+            }
+            r.engine = py_str(*e);
+            if (r.engine != "sqlite" && r.engine != "libsql" && r.engine != "turso") {
+                throw GenError("gen_resources: resource '" + name + "': unknown sqlite engine '" + r.engine +
+                               "' (sqlite, libsql or turso)");
+            }
+        } else if (r.type == "sqlite") {
+            r.engine = "sqlite";
+        }
         return r;
     };
     auto resources = items_of(*table_or_empty(data, "resources")) | std::views::transform(resource_of) |
@@ -100,6 +113,17 @@ auto gen_resources(const Ctx& ctx) -> int {
 
     if (resources.empty()) {
         return exit_empty("// no [resources.*] in revet.toml");
+    }
+
+    // The engines export the same sqlite3_* symbols, so one binary links one of them.
+    const auto is_sqlite = [](const Resource& r) -> bool { return r.type == "sqlite"; };
+    if (const auto first = std::ranges::find_if(resources, is_sqlite); first != resources.end()) {
+        const auto other = std::ranges::find_if(
+            resources, [&](const Resource& r) -> bool { return is_sqlite(r) && r.engine != first->engine; });
+        if (other != resources.end()) {
+            throw GenError("gen_resources: sqlite resources must share one engine: '" + first->name + "' uses " +
+                           first->engine + ", '" + other->name + "' uses " + other->engine);
+        }
     }
 
     auto ns_for = [](const std::string& type) -> std::string {

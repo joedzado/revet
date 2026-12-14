@@ -1,0 +1,5 @@
+name = "bad"
+
+[resources.main]
+type = "sqlite"
+engine = "duckdb"
