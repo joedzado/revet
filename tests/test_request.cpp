@@ -234,3 +234,53 @@ TEST_CASE("parse_request handles Cookie header > 8192 bytes", "[request]") {
     close(fds.at(0));
     CHECK(r.cookies.get("session") == big_value);
 }
+
+TEST_CASE("parse_request — a repeated header keeps its last value, few headers or many", "[request]") {
+    for (const int extra : {0, 3, 40}) {
+        std::string raw = "GET /x?b=1&a=2&b=3 HTTP/1.1\r\nX-Dup: first\r\nZeta: z\r\n";
+        for (int i = extra; i > 0; --i) {
+            raw += "X-Fill-" + std::to_string(i) + ": v" + std::to_string(i) + "\r\n";
+        }
+        raw += "Alpha: a\r\nX-Dup: second\r\nCookie: k=1; j=2; k=3\r\nx-dup: last\r\n\r\n";
+        const auto r = parse(raw.c_str());
+        CHECK(r.path.path == "/x");
+        CHECK(r.headers.get_view("x-dup") == "last");
+        CHECK(r.headers.get_view("alpha") == "a");
+        CHECK(r.headers.get_view("zeta") == "z");
+        CHECK(r.headers.get_view("missing").empty());
+        CHECK(r.query.get_view("b") == "3");
+        CHECK(r.query.get_view("a") == "2");
+        CHECK(r.cookies.get_view("k") == "3");
+        CHECK(r.cookies.get_view("j") == "2");
+        if (extra > 0) {
+            CHECK(r.headers.get_view("x-fill-" + std::to_string(extra)) == "v" + std::to_string(extra));
+            CHECK(r.headers.get_view("x-fill-1") == "v1");
+        }
+    }
+}
+
+TEST_CASE("parse_request — headers and a body that arrive in many pieces", "[request]") {
+    std::array<int, 2> fds{};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    const std::string body(20000, 'b');
+    const std::string raw =
+        "POST /in HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nX-Pad: " + std::string(6000, 'p') +
+        "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body + "NEXT";
+    std::thread writer([&] -> void {
+        for (std::size_t off = 0; off < raw.size(); off += 1500) {
+            const std::size_t len = std::min<std::size_t>(1500, raw.size() - off);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            (void)::send(fds.at(1), raw.data() + off, len, 0);
+        }
+        ::shutdown(fds.at(1), SHUT_WR);
+    });
+    std::string leftover;
+    const auto r = web::parse_request(fds.at(0), &leftover);
+    writer.join();
+    ::close(fds.at(0));
+    ::close(fds.at(1));
+    CHECK(r.method == web::Method::POST);
+    CHECK(r.headers.get_view("x-pad").size() == 6000);
+    CHECK(r.raw_body == body);
+    CHECK(leftover == "NEXT");
+}
