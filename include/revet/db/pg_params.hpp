@@ -33,7 +33,8 @@ inline auto to_pg_param(T&& arg) -> std::string {
         return std::format("{:.17g}", v);
     } else if constexpr (std::is_integral_v<U>) {
         std::string out;
-        out.resize_and_overwrite(24, [arg](char* buf, std::size_t cap) noexcept -> std::size_t {
+        // 22 holds any 64-bit integer and is the most a string keeps without allocating.
+        out.resize_and_overwrite(22, [arg](char* buf, std::size_t cap) noexcept -> std::size_t {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
             const auto [ptr, ec] = [&] {
                 if constexpr (std::is_unsigned_v<U>) {
