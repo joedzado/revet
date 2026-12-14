@@ -43,7 +43,7 @@ public:
         if (exception_) {
             std::rethrow_exception(exception_);
         }
-        return response_;
+        return std::move(response_);
     }
 
 private:

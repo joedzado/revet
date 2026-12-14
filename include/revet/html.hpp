@@ -1386,6 +1386,28 @@ public:
         cur_ = out_.data();
         end_ = cur_ + out_.size();
     }
+    Buf(const Buf&) = delete;
+    auto operator=(const Buf&) -> Buf& = delete;
+    Buf(Buf&& o) noexcept {
+        const std::size_t used = o.size();
+        out_ = std::move(o.out_);
+        cur_ = out_.data() + used;
+        end_ = out_.data() + out_.size();
+        o.cur_ = nullptr;
+        o.end_ = nullptr;
+    }
+    auto operator=(Buf&& o) noexcept -> Buf& {
+        if (this != &o) {
+            const std::size_t used = o.size();
+            out_ = std::move(o.out_);
+            cur_ = out_.data() + used;
+            end_ = out_.data() + out_.size();
+            o.cur_ = nullptr;
+            o.end_ = nullptr;
+        }
+        return *this;
+    }
+    ~Buf() = default;
 
     auto reserve(std::size_t n) -> Buf& {
         const std::size_t used = size();
@@ -1454,7 +1476,7 @@ public:
 
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
-                    (!std::is_same_v<T, unsigned char>)
+                (!std::is_same_v<T, unsigned char>)
     auto attr_unchecked(std::string_view name, T val) -> Buf& {
         ensure(name.size() + 28);
         *cur_++ = ' ';
@@ -1490,7 +1512,7 @@ public:
 
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
-                    (!std::is_same_v<T, unsigned char>)
+                (!std::is_same_v<T, unsigned char>)
     auto attr(std::string_view name, T val) -> Buf& {
         if (detail::is_valid_attr_name(name)) {
             return attr_unchecked(name, val);
@@ -1512,7 +1534,7 @@ public:
 
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
-                    (!std::is_same_v<T, unsigned char>)
+                (!std::is_same_v<T, unsigned char>)
     auto text(T val) -> Buf& {
         ensure(24);
         const auto [ptr, ec] = std::to_chars(cur_, cur_ + 24, val);

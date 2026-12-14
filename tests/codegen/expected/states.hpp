@@ -115,6 +115,12 @@ inline Notice get_Notice_from_cookies(const web::ParamMap& cookies) {
 // has<T>: check if a state cookie is present (for use in route_guards before state injection)
 template<typename T>
 [[nodiscard]] inline bool has(const web::ParamMap& cookies) {
-    return !cookies.get(std::string(cookie_prefix).append(Traits<T>::name)).empty();
+    char key_buf[128] = "_cw_";
+    const std::string_view nm = Traits<T>::name;
+    if (4 + nm.size() < sizeof(key_buf)) {
+        std::char_traits<char>::copy(key_buf + 4, nm.data(), nm.size());
+        return !cookies.get_view(std::string_view(key_buf, 4 + nm.size())).empty();
+    }
+    return !cookies.get_view(std::string(cookie_prefix).append(nm)).empty();
 }
 } // namespace web::states

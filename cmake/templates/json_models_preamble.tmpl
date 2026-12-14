@@ -30,6 +30,15 @@ template<typename C> bool col_bool(const C& c, std::size_t i) {
     const auto t = c.text(i);
     return t == "1" || t == "true";
 }
+
+template<typename T>
+inline void append_int(std::string& out, T v) {
+    char buf[32]{};
+    const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    if (ec == std::errc{}) {
+        out.append(buf, static_cast<std::size_t>(ptr - buf));
+    }
+}
 } // namespace detail
 
 template<typename T> T from_json_value(Value& v);

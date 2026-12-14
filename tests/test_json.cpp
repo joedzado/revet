@@ -273,3 +273,33 @@ TEST_CASE("json: long strings quote the same as short ones", "[json]") {
         CHECK(revet::json::quote(all) == quote_reference(all));
     }
 }
+
+TEST_CASE("JSON wrapper: default-constructed Value is safe") {
+    revet::json::Value empty;
+    REQUIRE(empty.is_null());
+    REQUIRE(!empty.has("x"));
+    revet::json::Value out;
+    REQUIRE(!empty.try_at("x", out));
+    int64_t n = 0;
+    std::string s;
+    REQUIRE(!empty.try_convert(n));
+    REQUIRE(!empty.try_convert(s));
+    REQUIRE_THROWS_AS(empty.at("x"), ParseError);
+    REQUIRE_THROWS_AS(empty.at(0), ParseError);
+    REQUIRE_THROWS_AS(static_cast<int32_t>(empty), ParseError);
+    REQUIRE_THROWS_AS(static_cast<std::vector<int32_t>>(empty), ParseError);
+}
+
+TEST_CASE("JSON writer: append_quoted handles >8192 bytes with escapes") {
+    std::string big(9000, 'a');
+    big[100] = '"';
+    big[5000] = '<';
+    big[8999] = '\n';
+    std::string out;
+    revet::json::append_quoted(out, big);
+    REQUIRE(out.front() == '"');
+    REQUIRE(out.back() == '"');
+    REQUIRE(out.contains("\\u003c"));
+    REQUIRE(out.contains("\\\""));
+    REQUIRE(out.contains("\\n"));
+}

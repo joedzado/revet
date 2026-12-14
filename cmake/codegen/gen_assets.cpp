@@ -77,34 +77,46 @@ auto gen_htmx(const Ctx& ctx) -> int {
 auto gen_optimistic(const Ctx& ctx) -> int {
     const fs::path out_path = setup(ctx, "optimistic_asset.hpp");
     const fs::path ts_file = ctx.framework / "static" / "optimistic.ts";
-    if (!file_exists(ts_file)) {
-        throw GenError("gen_optimistic: " + ts_file.string() + " not found");
+    const fs::path prebuilt_js = ctx.framework / "static" / "optimistic.js";
+
+    std::string js;
+    std::error_code ec;
+    if (file_exists(prebuilt_js) &&
+        (!file_exists(ts_file) || fs::last_write_time(prebuilt_js, ec) >= fs::last_write_time(ts_file, ec)) && !ec) {
+        js = read_text(prebuilt_js);
+    } else {
+        if (!file_exists(ts_file)) {
+            throw GenError("gen_optimistic: " + ts_file.string() + " not found");
+        }
+        const fs::path bun = find_bun();
+        if (bun.empty() || !file_exists(bun)) {
+            if (file_exists(prebuilt_js)) {
+                js = read_text(prebuilt_js);
+            } else {
+                throw GenError("gen_optimistic: bun not found");
+            }
+        } else {
+            const fs::path tmp_dir =
+                fs::temp_directory_path() /
+                ("revet-codegen-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            fs::create_directories(tmp_dir);
+            const fs::path js_tmp = tmp_dir / "optimistic.js";
+            const fs::path err_tmp = tmp_dir / "bun.err";
+
+            const std::string cmd =
+                cat(shell_quote(bun.string()), " build --minify ", shell_quote(ts_file.string()), " --outfile ",
+                    shell_quote(js_tmp.string()), " 2>", shell_quote(err_tmp.string()));
+            // NOLINTNEXTLINE(cert-env33-c,bugprone-command-processor): every argument is shell-quoted
+            const int rc = std::system(cmd.c_str());
+            if (rc != 0) {
+                const std::string err = file_exists(err_tmp) ? read_text(err_tmp) : "";
+                fs::remove_all(tmp_dir);
+                throw GenError("gen_optimistic: bun build failed:\n" + err);
+            }
+            js = read_text(js_tmp);
+            fs::remove_all(tmp_dir);
+        }
     }
-
-    const fs::path bun = find_bun();
-    if (bun.empty() || !file_exists(bun)) {
-        throw GenError("gen_optimistic: bun not found");
-    }
-
-    const fs::path tmp_dir =
-        fs::temp_directory_path() /
-        ("revet-codegen-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(tmp_dir);
-    const fs::path js_tmp = tmp_dir / "optimistic.js";
-    const fs::path err_tmp = tmp_dir / "bun.err";
-
-    const std::string cmd = cat(shell_quote(bun.string()), " build --minify ", shell_quote(ts_file.string()),
-                                " --outfile ", shell_quote(js_tmp.string()), " 2>", shell_quote(err_tmp.string()));
-    // NOLINTNEXTLINE(cert-env33-c,bugprone-command-processor): every argument is shell-quoted
-    const int rc = std::system(cmd.c_str());
-    if (rc != 0) {
-        const std::string err = file_exists(err_tmp) ? read_text(err_tmp) : "";
-        fs::remove_all(tmp_dir);
-        throw GenError("gen_optimistic: bun build failed:\n" + err);
-    }
-
-    const std::string js = read_text(js_tmp);
-    fs::remove_all(tmp_dir);
 
     Lines out = file_header({"#include <string_view>"});
     out.emplace_back("namespace revet::detail {");

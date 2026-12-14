@@ -10,9 +10,9 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <array>
 #include <cctype>
 #include <cstdint>
-#include <array>
 #include <format>
 #include <sodium.h>
 #include <string>
@@ -46,9 +46,7 @@ inline auto generate_nonce() -> std::string {
 }
 
 inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
-    const std::string want = ws::detail::lower(key);
-    return std::ranges::any_of(headers.data,
-                               [&want](const auto& kv) -> bool { return ws::detail::lower(kv.first) == want; });
+    return web::detail::has_header_ci(headers, key);
 }
 
 inline void set_if_missing(ParamMap& headers, std::string_view key, std::string_view value) {

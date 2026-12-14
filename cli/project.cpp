@@ -569,7 +569,9 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
     fs::create_directories(conan_dir, ec);
 
     const Deps deps = fs::exists("revet.toml") ? deps_from_toml(read_toml()) : Deps{};
+    bool ran_conan = false;
     if (conan_needs_update(deps, conan_dir)) {
+        ran_conan = true;
         if (!which("conan")) {
             err("conan not found. Run: bash " + install_deps_script().string());
             return {.rc = 1, .out = "", .err = "conan not found", .started = true};
@@ -611,23 +613,54 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
         }
     }
 
-    std::vector<std::string> configure = {"cmake"};
-    if (ninja) {
-        configure.insert(configure.end(), {"-G", "Ninja"});
-    }
-    configure.insert(configure.end(), {"-B", build_dir.string(), "-S", ".", "-DCMAKE_BUILD_TYPE=" + build_type});
-    if (profile) {
-        configure.push_back("-DCMAKE_TOOLCHAIN_FILE=" + fs::absolute(conan_dir / "conan_toolchain.cmake").string());
-    }
-    if (asan) {
-        configure.emplace_back("-DREVET_ASAN=ON");
-    }
-    Result cfg = run(configure);
-    if (cfg.rc != 0) {
-        return cfg;
+    const auto build_cmd =
+        std::vector<std::string>{"cmake", "--build", build_dir.string(), "--", "-j" + std::to_string(cpu_count())};
+    const auto make_configure_cmd = [&] -> std::vector<std::string> {
+        std::vector<std::string> configure = {"cmake"};
+        if (ninja) {
+            configure.insert(configure.end(), {"-G", "Ninja"});
+        }
+        configure.insert(configure.end(), {"-B", build_dir.string(), "-S", ".", "-DCMAKE_BUILD_TYPE=" + build_type});
+        if (profile) {
+            configure.push_back("-DCMAKE_TOOLCHAIN_FILE=" + fs::absolute(conan_dir / "conan_toolchain.cmake").string());
+        }
+        configure.emplace_back(std::string("-DREVET_ASAN=") + (asan ? "ON" : "OFF"));
+        return configure;
+    };
+
+    // Skip spawning a redundant full `cmake -B` reconfigure on incremental builds when the
+    // existing build directory already matches the requested generator, build type, and ASan mode.
+    // Ninja/Make automatically re-runs CMake whenever CMakeLists.txt or CONFIGURE_DEPENDS globs change.
+    bool need_configure = ran_conan || profile.has_value();
+    if (!need_configure) {
+        const fs::path cache_file = build_dir / "CMakeCache.txt";
+        const fs::path rules_file = build_dir / (ninja ? "build.ninja" : "Makefile");
+        if (!fs::exists(cache_file, ec) || !fs::exists(rules_file, ec)) {
+            need_configure = true;
+        } else {
+            const std::string cache_txt = read_file(cache_file).value_or("");
+            const std::string want_bt = "CMAKE_BUILD_TYPE:STRING=" + build_type;
+            const bool cache_asan = cache_txt.contains("REVET_ASAN:BOOL=ON");
+            if (!cache_txt.contains(want_bt) || cache_asan != asan) {
+                need_configure = true;
+            }
+        }
     }
 
-    Result result = run({"cmake", "--build", build_dir.string(), "--", "-j" + std::to_string(cpu_count())});
+    if (need_configure) {
+        Result cfg = run(make_configure_cmd());
+        if (cfg.rc != 0) {
+            return cfg;
+        }
+    }
+
+    Result result = run(build_cmd);
+    if (result.rc != 0 && !need_configure) {
+        // Fallback: if the cached build graph was stale (e.g. framework path moved), reconfigure once and retry.
+        if (const Result cfg = run(make_configure_cmd()); cfg.rc == 0) {
+            result = run(build_cmd);
+        }
+    }
     if (result.rc != 0) {
         std::string lower = result.err;
         std::ranges::transform(lower, lower.begin(), [](unsigned char c) -> int { return std::tolower(c); });

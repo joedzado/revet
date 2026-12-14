@@ -118,4 +118,19 @@ TEST_CASE("Route Dispatching", "[router]") {
         // POST to a GET-only route — no handler, empty body
         REQUIRE(dispatch_and_read(all_routes, make_req(web::Method::POST, "/resource")).empty());
     }
+
+    SECTION("16-segment path does not OOB-index RouteIndex") {
+        all_routes.push_back({
+            .path = "/users/:id",
+            .get = [](const auto& req) -> auto { return web::to_response(req.params.get("id")); },
+        });
+        web::ParamMap params;
+        REQUIRE(web::find_route(all_routes, "/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o", params) == nullptr);
+    }
+
+    SECTION("Literal colon mid-segment is not treated as param") {
+        web::ParamMap params;
+        REQUIRE(web::match_route("/api/v1:custom", "/api/v1:custom", params));
+        REQUIRE_FALSE(web::match_route("/api/v1:custom", "/api/v1anything", params));
+    }
 }

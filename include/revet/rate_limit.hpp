@@ -278,10 +278,10 @@ inline auto client_ip(const Request& req, const TrustedProxies& trusted) -> std:
     if (req.peer_ip.empty()) {
         return {};
     }
-    if (!trusted.contains(req.peer_ip)) {
+    if (trusted.empty() || !trusted.contains(req.peer_ip)) {
         return detail::normalize_ip(req.peer_ip);
     }
-    const auto header = req.headers.get("x-forwarded-for");
+    const auto header = req.headers.get_view("x-forwarded-for");
     std::string_view rest = header;
     std::string result = req.peer_ip;
     while (!rest.empty()) {

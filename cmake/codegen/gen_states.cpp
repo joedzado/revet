@@ -204,7 +204,13 @@ auto gen_states(const Ctx& ctx) -> int {
     hpp.emplace_back("// has<T>: check if a state cookie is present (for use in route_guards before state injection)");
     hpp.emplace_back("template<typename T>");
     hpp.emplace_back("[[nodiscard]] inline bool has(const web::ParamMap& cookies) {");
-    hpp.emplace_back("    return !cookies.get(std::string(cookie_prefix).append(Traits<T>::name)).empty();");
+    hpp.emplace_back("    char key_buf[128] = \"_cw_\";");
+    hpp.emplace_back("    const std::string_view nm = Traits<T>::name;");
+    hpp.emplace_back("    if (4 + nm.size() < sizeof(key_buf)) {");
+    hpp.emplace_back("        std::char_traits<char>::copy(key_buf + 4, nm.data(), nm.size());");
+    hpp.emplace_back("        return !cookies.get_view(std::string_view(key_buf, 4 + nm.size())).empty();");
+    hpp.emplace_back("    }");
+    hpp.emplace_back("    return !cookies.get_view(std::string(cookie_prefix).append(nm)).empty();");
     hpp.emplace_back("}");
     hpp.emplace_back("} // namespace web::states");
     write_lines(out_path, hpp);

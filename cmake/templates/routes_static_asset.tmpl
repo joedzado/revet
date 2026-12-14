@@ -1,11 +1,8 @@
     {
         web::Route r; r.path = "$path";
-        r.get = [](const web::Request&) -> web::Response {
-            web::Response resp;
-            resp.body = std::string(revet::detail::$symbol);
-            resp.content_type = "application/javascript; charset=utf-8";
-            resp.headers["Cache-Control"] = "public, max-age=86400";
-            return resp;
+        r.get = [](const web::Request& req) -> web::Response {
+            return web::serve_static_asset(req, revet::detail::$symbol, "application/javascript; charset=utf-8",
+                                           "public, max-age=86400");
         };
         out.push_back(r);
     }

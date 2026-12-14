@@ -414,6 +414,12 @@ struct ParamMap {
     }
     // NOTE: inserts a default-constructed string if key is absent
     auto operator[](std::string_view key) -> std::string& {
+        if (const auto it = data.find(key); it != data.end()) {
+            return it->second;
+        }
+        if (const auto v = find_view(key)) {
+            return data.emplace(std::string(key), std::string(*v)).first->second;
+        }
         return data[std::string(key)];
     }
 };
@@ -1128,11 +1134,25 @@ inline auto get_cached_embedded_asset(std::string_view raw) -> const CachedEmbed
         return *tls.asset;
     }
 
+    struct AssetKey {
+        const char* ptr = nullptr;
+        std::size_t len = 0;
+        auto operator==(const AssetKey&) const noexcept -> bool = default;
+    };
+    struct AssetKeyHash {
+        auto operator()(const AssetKey& k) const noexcept -> std::size_t {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+            return std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(k.ptr)) ^
+                   (std::hash<std::size_t>{}(k.len) * 1099511628211ULL);
+        }
+    };
+    const AssetKey key{.ptr = raw.data(), .len = raw.size()};
+
     static std::shared_mutex mu;
-    static std::unordered_map<const char*, std::unique_ptr<CachedEmbeddedAsset>> cache;
+    static std::unordered_map<AssetKey, std::unique_ptr<CachedEmbeddedAsset>, AssetKeyHash> cache;
     {
         const std::shared_lock rlk(mu);
-        if (const auto it = cache.find(raw.data()); it != cache.end() && it->second->raw_size == raw.size()) {
+        if (const auto it = cache.find(key); it != cache.end()) {
             tls = {.ptr = raw.data(), .len = raw.size(), .asset = it->second.get()};
             return *it->second;
         }
@@ -1146,8 +1166,8 @@ inline auto get_cached_embedded_asset(std::string_view raw) -> const CachedEmbed
         }
     }
     const std::unique_lock wlk(mu);
-    auto& slot = cache[raw.data()];
-    if (!slot || slot->raw_size != raw.size()) {
+    auto& slot = cache[key];
+    if (!slot) {
         slot = std::move(entry);
     }
     tls = {.ptr = raw.data(), .len = raw.size(), .asset = slot.get()};
@@ -1480,7 +1500,10 @@ inline auto to_response(T&& val) -> Response {
 
 // Zero-allocation single-pass route matcher (only allocates ParamMap entries when all segments match).
 inline auto match_route(std::string_view pattern, std::string_view path, ParamMap& out) -> bool {
-    const std::size_t first_colon = pattern.find(':');
+    std::size_t first_colon = pattern.find(':');
+    while (first_colon != std::string_view::npos && first_colon > 0 && pattern[first_colon - 1] != '/') {
+        first_colon = pattern.find(':', first_colon + 1);
+    }
     if (first_colon == std::string_view::npos) {
         if (pattern != path) {
             return false;
@@ -2078,7 +2101,8 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
                                                            req.method == Method::PATCH || req.method == Method::DEL);
 
     if (!expects_body) {
-        if (leftover != nullptr && backing.size() > body_offset) {
+        // Never interpret an unexpected request body on GET/HEAD as the next pipelined keep-alive request.
+        if (content_length == 0 && leftover != nullptr && backing.size() > body_offset) {
             leftover->assign(backing, body_offset);
         }
         return req;
@@ -2636,7 +2660,7 @@ public:
             }
             pos = slash + 1;
         }
-        if (overflow) {
+        if (overflow || n_segs >= kMaxInlineSegs) {
             for (const auto& cr : overflow_routes_) {
                 if (match_route(routes[cr.route_index].path, path, out_params)) {
                     return &routes[cr.route_index];
@@ -2680,15 +2704,32 @@ public:
 
     static auto signature_of(const std::vector<Route>& routes) noexcept -> std::uint64_t {
         std::uint64_t h = 14695981039346656037ULL ^ routes.size();
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
         for (const auto& r : routes) {
-            // Mix pointer address and size of each route path string for fast O(R) coherence check.
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            const auto ptr_val = reinterpret_cast<std::uintptr_t>(r.path.data());
-            h ^= static_cast<std::uint64_t>(ptr_val);
+            // Mix pointer address, length, and path bytes (8 bytes at a time) so in-place SSO mutations invalidate.
+            const char* p = r.path.data();
+            std::size_t n = r.path.size();
+            h ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p)) ^
+                 (static_cast<std::uint64_t>(n) << 48U);
             h *= 1099511628211ULL;
-            h ^= static_cast<std::uint64_t>(r.path.size());
-            h *= 1099511628211ULL;
+            while (n >= 8) {
+                std::uint64_t w = 0;
+                std::memcpy(&w, p, 8);
+                h ^= w;
+                h *= 1099511628211ULL;
+                p += 8;
+                n -= 8;
+            }
+            if (n > 0) {
+                std::uint64_t tail = 0;
+                for (std::size_t k = 0; k < n; ++k) {
+                    tail = (tail << 8U) | static_cast<unsigned char>(p[k]);
+                }
+                h ^= tail;
+                h *= 1099511628211ULL;
+            }
         }
+        // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
         return h;
     }
 
@@ -2862,6 +2903,12 @@ inline auto token_list_contains_ci(std::string_view header_val, std::string_view
 }
 
 inline auto request_wants_keep_alive(const Request& req) noexcept -> bool {
+    if (req.method != Method::POST && req.method != Method::PUT && req.method != Method::PATCH &&
+        req.method != Method::DEL) {
+        if (const auto cl = req.headers.find_view("content-length"); cl && *cl != "0") {
+            return false;
+        }
+    }
     const std::string_view conn = req.headers.get_view("connection");
     if (req.http_version == "HTTP/1.1") {
         return !token_list_contains_ci(conn, "close");
@@ -3263,19 +3310,21 @@ public:
     // Thread-safe: called from worker threads after finishing a keep-alive request.
     void park(ParkedConn conn) {
         const int fd = conn.fd;
+        bool should_close = false;
         {
             const std::scoped_lock lk(mu_);
             if (parked_.size() >= kMaxParkedConns && !parked_.contains(fd)) {
-                ::close(fd);
-                return;
+                should_close = true;
+            } else {
+                parked_.insert_or_assign(fd, std::move(conn));
+                if (!reactor_arm_oneshot(ev_fd_, fd)) {
+                    parked_.erase(fd);
+                    should_close = true;
+                }
             }
-            parked_.insert_or_assign(fd, std::move(conn));
         }
-        if (!reactor_arm_oneshot(ev_fd_, fd)) {
-            const std::scoped_lock lk(mu_);
-            if (parked_.erase(fd) > 0) {
-                ::close(fd);
-            }
+        if (should_close) {
+            ::close(fd);
         }
     }
 

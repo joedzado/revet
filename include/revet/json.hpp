@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -21,24 +23,38 @@ public:
 
 // Forward declarations - simdjson types not exposed in public API
 namespace simdjson_types {
-struct ValueImpl;
 struct DocumentImpl;
 } // namespace simdjson_types
 
-// Wrapper around simdjson::ondemand for clean API
+// Lightweight value handle storing the 16-byte simdjson::dom::element inline (zero per-Value heap allocation).
 class Value {
 public:
-    Value(const Value& other);
-    auto operator=(const Value& other) -> Value&;
-    Value(Value&& other) noexcept;
-    auto operator=(Value&& other) noexcept -> Value&;
-    ~Value();
+    Value() = default;
+    Value(const Value& other) = default;
+    auto operator=(const Value& other) -> Value& = default;
+    Value(Value&& other) noexcept = default;
+    auto operator=(Value&& other) noexcept -> Value& = default;
+    ~Value() = default;
 
     // Field access by key
     auto at(std::string_view key) -> Value;
 
     // Array access by index
     auto at(size_t index) -> Value;
+
+    // Non-throwing single-pass field lookup (returns false if not an object or key absent).
+    auto try_at(std::string_view key, Value& out) noexcept -> bool;
+
+    // Non-throwing conversions for fast fallback paths.
+    auto try_convert(std::string& out) -> bool;
+    auto try_convert(std::string_view& out) noexcept -> bool;
+    auto try_convert(int32_t& out) noexcept -> bool;
+    auto try_convert(int64_t& out) noexcept -> bool;
+    auto try_convert(uint32_t& out) noexcept -> bool;
+    auto try_convert(uint64_t& out) noexcept -> bool;
+    auto try_convert(float& out) noexcept -> bool;
+    auto try_convert(double& out) noexcept -> bool;
+    auto try_convert(bool& out) noexcept -> bool;
 
     // Type conversions
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, json values convert to the type they are read into
@@ -56,15 +72,21 @@ public:
     // Optional conversions
     template<typename T>
     operator std::optional<T>() {
-        // into
-        try {
-            if (is_null()) {
+        if (is_null()) {
+            return std::nullopt;
+        }
+        if constexpr (requires(T& v) { this->try_convert(v); }) {
+            T out{};
+            if (try_convert(out)) {
+                return std::optional<T>(std::move(out));
+            }
+            return std::nullopt;
+        } else {
+            try {
+                return std::optional<T>(static_cast<T>(*this));
+            } catch (...) {
                 return std::nullopt;
             }
-            auto val = static_cast<T>(*this);
-            return std::optional<T>(val);
-        } catch (...) {
-            return std::nullopt;
         }
     }
 
@@ -72,10 +94,12 @@ public:
     template<typename T>
     operator std::vector<T>() {
         // NOLINTEND(*-explicit-constructor)
-        // into
-        std::vector<T> result;
         auto elems = get_array_elements();
-        std::ranges::transform(elems, std::back_inserter(result), [](auto& e) -> auto { return static_cast<T>(e); });
+        std::vector<T> result;
+        result.reserve(elems.size());
+        for (auto& e : elems) {
+            result.push_back(static_cast<T>(e));
+        }
         return result;
     }
 
@@ -83,23 +107,37 @@ public:
     auto has(std::string_view key) -> bool;
 
     // The field converted to T, or `fallback` if it is missing, null, or the wrong type.
+    // Performs a single DOM lookup and zero exception throws for primitive types.
     template<typename T>
     auto get(std::string_view key, T fallback = T{}) -> T {
-        try {
-            if (!has(key)) {
-                return fallback;
-            }
-            Value v = at(key);
-            if (v.is_null()) {
-                return fallback;
-            }
-            return static_cast<T>(v);
-        } catch (...) {
+        Value v;
+        if (!try_at(key, v) || v.is_null()) {
             return fallback;
+        }
+        if constexpr (requires(T& out) { v.try_convert(out); }) {
+            T out{};
+            if (v.try_convert(out)) {
+                return out;
+            }
+            return fallback;
+        } else {
+            try {
+                return static_cast<T>(v);
+            } catch (...) {
+                return fallback;
+            }
         }
     }
     auto get(std::string_view key, const char* fallback) -> std::string {
-        return get<std::string>(key, std::string(fallback));
+        Value v;
+        if (!try_at(key, v) || v.is_null()) {
+            return fallback != nullptr ? std::string(fallback) : std::string{};
+        }
+        std::string out;
+        if (v.try_convert(out)) {
+            return out;
+        }
+        return fallback != nullptr ? std::string(fallback) : std::string{};
     }
 
     // Check if null
@@ -108,14 +146,15 @@ public:
 private:
     friend class Document;
 
-    std::shared_ptr<simdjson_types::ValueImpl> impl_;
+    std::array<std::uint64_t, 2> elem_{};
+    std::shared_ptr<simdjson_types::DocumentImpl> doc_;
 
-    explicit Value(std::shared_ptr<simdjson_types::ValueImpl> impl);
+    Value(std::array<std::uint64_t, 2> elem, std::shared_ptr<simdjson_types::DocumentImpl> doc) noexcept;
 
     auto get_array_elements() -> std::vector<Value>;
 };
 
-// Parse JSON string — move-only (not copyable; the underlying parser is uniquely owned)
+// Parse JSON string — move-only
 class Document {
 public:
     explicit Document(std::string_view json_str);
@@ -131,7 +170,7 @@ public:
     auto operator[](std::string_view key) -> Value;
 
 private:
-    std::unique_ptr<simdjson_types::DocumentImpl> impl_;
+    std::shared_ptr<simdjson_types::DocumentImpl> impl_;
 };
 
 } // namespace revet::json

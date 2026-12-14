@@ -225,7 +225,7 @@ public:
         if (raw.empty() || raw[0].empty() || !raw[0][0]) {
             return std::nullopt;
         }
-        return db::detail::convert<T>(raw[0][0], 0);
+        return db::detail::convert<T>(std::move(raw[0][0]), 0);
     }
 
     // Each row is handed to fn as a Columns, and what fn returns is collected.
@@ -249,7 +249,7 @@ public:
     void exec(std::string_view sql, Args&&... args)
         requires std::is_same_v<Intent, Write>
     {
-        query(sql, std::forward<Args>(args)...);
+        (void)run(sql, std::forward<Args>(args)...);
     }
 
     // Async variants — run on the I/O pool, free the calling coroutine

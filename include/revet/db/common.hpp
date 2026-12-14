@@ -14,6 +14,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -78,6 +79,59 @@ struct is_optional<std::optional<T>> : std::true_type {};
     return (shift >= 0 ? digits / scale : digits * scale) == mag;
 }
 
+template<typename T>
+auto convert_sv(std::string_view s, size_t col) -> T {
+    if constexpr (std::is_same_v<T, std::string>) {
+        return std::string(s);
+    } else if constexpr (std::is_same_v<T, bool>) {
+        // SQLite stores 0/1, Postgres prints t/f.
+        return !(s.empty() || s == "0" || s == "f" || s == "false");
+    } else if constexpr (std::is_arithmetic_v<T>) {
+        T out{};
+        const char* const begin = s.data();
+        const char* const end = begin + s.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, out);
+        if (ec != std::errc{} || ptr != end) {
+            // SQLite may print an integer-valued REAL as "3.0".
+            if constexpr (std::is_integral_v<T>) {
+                double d = 0;
+                const auto [p2, e2] = std::from_chars(begin, end, d);
+                const auto in_range = [](double v) -> bool {
+                    if (!std::isfinite(v) || std::trunc(v) != v) {
+                        return false;
+                    }
+                    if (v < static_cast<double>(std::numeric_limits<T>::lowest())) {
+                        return false;
+                    }
+                    // For 64-bit integers, static_cast<double>(max()) rounds up to 2^63 or 2^64,
+                    // which is strictly greater than max(), so require strict <.
+                    if constexpr (sizeof(T) >= 8) {
+                        return v < static_cast<double>(std::numeric_limits<T>::max());
+                    } else {
+                        return v <= static_cast<double>(std::numeric_limits<T>::max());
+                    }
+                };
+                if (e2 == std::errc{} && p2 == end && in_range(d) && d == static_cast<double>(static_cast<T>(d))) {
+                    return static_cast<T>(d);
+                }
+            }
+            throw std::runtime_error(std::format("db: column {} holds \"{}\", not a number", col, s));
+        }
+        return out;
+    } else {
+        // Any type constructible from text, such as revet::Decimal via its parse().
+        if constexpr (requires { T::parse(s); }) {
+            return T::parse(s);
+        } else if constexpr (requires { T::parse(std::string(s)); }) {
+            return T::parse(std::string(s));
+        } else if constexpr (std::is_constructible_v<T, std::string_view>) {
+            return T(s);
+        } else {
+            return T(std::string(s));
+        }
+    }
+}
+
 // Column text -> T. std::optional<T> takes NULL; any other T throws on NULL or bad text.
 template<typename T>
 auto convert(const std::optional<std::string>& cell, size_t col) -> T {
@@ -90,50 +144,25 @@ auto convert(const std::optional<std::string>& cell, size_t col) -> T {
         if (!cell) {
             throw std::runtime_error(std::format("db: column {} is NULL; read it as std::optional", col));
         }
-        const std::string& s = *cell;
+        return convert_sv<T>(*cell, col);
+    }
+}
+
+template<typename T>
+auto convert(std::optional<std::string>&& cell, size_t col) -> T {
+    if constexpr (is_optional<T>::value) {
+        if (!cell) {
+            return std::nullopt;
+        }
+        return convert<typename T::value_type>(std::move(cell), col);
+    } else {
+        if (!cell) {
+            throw std::runtime_error(std::format("db: column {} is NULL; read it as std::optional", col));
+        }
         if constexpr (std::is_same_v<T, std::string>) {
-            return s;
-        } else if constexpr (std::is_same_v<T, bool>) {
-            // SQLite stores 0/1, Postgres prints t/f.
-            return !(s.empty() || s == "0" || s == "f" || s == "false");
-        } else if constexpr (std::is_arithmetic_v<T>) {
-            T out{};
-            const auto [ptr, ec] = std::from_chars(s.data(), std::to_address(s.end()), out);
-            if (ec != std::errc{} || ptr != std::to_address(s.end())) {
-                // SQLite may print an integer-valued REAL as "3.0".
-                if constexpr (std::is_integral_v<T>) {
-                    double d = 0;
-                    const auto [p2, e2] = std::from_chars(s.data(), std::to_address(s.end()), d);
-                    const auto in_range = [](double v) -> bool {
-                        if (!std::isfinite(v) || std::trunc(v) != v) {
-                            return false;
-                        }
-                        if (v < static_cast<double>(std::numeric_limits<T>::lowest())) {
-                            return false;
-                        }
-                        // For 64-bit integers, static_cast<double>(max()) rounds up to 2^63 or 2^64,
-                        // which is strictly greater than max(), so require strict <.
-                        if constexpr (sizeof(T) >= 8) {
-                            return v < static_cast<double>(std::numeric_limits<T>::max());
-                        } else {
-                            return v <= static_cast<double>(std::numeric_limits<T>::max());
-                        }
-                    };
-                    if (e2 == std::errc{} && p2 == std::to_address(s.end()) && in_range(d) &&
-                        d == static_cast<double>(static_cast<T>(d))) {
-                        return static_cast<T>(d);
-                    }
-                }
-                throw std::runtime_error(std::format("db: column {} holds \"{}\", not a number", col, s));
-            }
-            return out;
+            return std::move(*cell);
         } else {
-            // Any type constructible from text, such as revet::Decimal via its parse().
-            if constexpr (requires { T::parse(s); }) {
-                return T::parse(s);
-            } else {
-                return T(s);
-            }
+            return convert_sv<T>(*cell, col);
         }
     }
 }
@@ -144,7 +173,16 @@ auto typed_row(const RowT& row, std::index_sequence<I...> /*unused*/) -> std::tu
         throw std::runtime_error(
             std::format("db: query returned {} columns, expected {}", row.size(), sizeof...(Cols)));
     }
-    return std::tuple<Cols...>{convert<Cols>(std::optional<std::string>(row.at(I)), I)...};
+    return std::tuple<Cols...>{convert<Cols>(row.at(I), I)...};
+}
+
+template<typename... Cols, typename RowT, size_t... I>
+auto typed_row_move(RowT& row, std::index_sequence<I...> /*unused*/) -> std::tuple<Cols...> {
+    if (row.size() < sizeof...(Cols)) {
+        throw std::runtime_error(
+            std::format("db: query returned {} columns, expected {}", row.size(), sizeof...(Cols)));
+    }
+    return std::tuple<Cols...>{convert<Cols>(std::move(row.at(I)), I)...};
 }
 } // namespace detail
 
@@ -152,10 +190,22 @@ auto typed_row(const RowT& row, std::index_sequence<I...> /*unused*/) -> std::tu
 // for (auto [name, total, count] : rows) ...
 template<typename... Cols, typename ResultT>
 auto typed(const ResultT& raw) -> std::vector<std::tuple<Cols...>> {
-    return raw | std::views::transform([](const auto& row) -> std::tuple<Cols...> {
-               return detail::typed_row<Cols...>(row, std::index_sequence_for<Cols...>{});
-           }) |
-           std::ranges::to<std::vector<std::tuple<Cols...>>>();
+    std::vector<std::tuple<Cols...>> out;
+    out.reserve(raw.size());
+    for (const auto& row : raw) {
+        out.push_back(detail::typed_row<Cols...>(row, std::index_sequence_for<Cols...>{}));
+    }
+    return out;
+}
+
+template<typename... Cols>
+auto typed(std::vector<std::vector<std::optional<std::string>>>&& raw) -> std::vector<std::tuple<Cols...>> {
+    std::vector<std::tuple<Cols...>> out;
+    out.reserve(raw.size());
+    for (auto& row : raw) {
+        out.push_back(detail::typed_row_move<Cols...>(row, std::index_sequence_for<Cols...>{}));
+    }
+    return out;
 }
 } // namespace db
 
