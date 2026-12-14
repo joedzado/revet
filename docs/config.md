@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
 | `--data-dir DIR` | `web::config::data_dir(path)` | `data` (or `revet.toml` / env) | Where the app keeps its files: `web::data_dir()`. |
 | `--max-body SIZE` | `web::config::max_body_bytes(size_t)` | 64 MiB (or `revet.toml` / env) | Request bodies are buffered in memory, so this bounds memory per request. Over the limit → 413. |
 | — | `web::config::secure_cookies(bool)` | `false` (or env) | See above. |
+| — | `web::config::file_cache_bytes(size_t)` | 64 MiB | Memory `serve_file` may use to keep compressible files (1 KiB to 1 MiB each) with their gzip form, so a repeat request skips the read and the compression. A file is read again when its size or modification time changes. `0` turns it off. |
 
 ## Precedence
 
