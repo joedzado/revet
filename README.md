@@ -430,6 +430,8 @@ For SQL built at runtime, handles have the same typed reads:
 ```cpp
 for (auto [name, total] : h.query_as<std::string, double>("select name, sum(x) from t group by name")) { ... }
 const auto n = h.scalar<int64_t>("select count(*) from t where kind = ?", kind).value_or(0);
+const auto users = h.query_map("select id, name, email, score, created_at from users",
+                               revet::json::from_columns<User>{});   // one User per row, read in place
 db::sqlite::backup(h, {.dir = web::data_dir() / "backups", .prefix = "app", .keep = 14});  // VACUUM INTO, daily
 ```
 
@@ -444,7 +446,7 @@ Mapping speeds up reads over a large file on a quiet database and slows them whe
 
 #### 3. Define model structs
 
-Place structs annotated with `[[revet::model]]` in `models/`. The framework generates `from_json<T>`, `to_json<T>`, and `from_row<T>` for each.
+Place structs annotated with `[[revet::model]]` in `models/`. The framework generates `from_json<T>`, `to_json<T>`, `from_row<T>` and `from_columns<T>` for each.
 
 ```cpp
 // models/user.hpp
@@ -457,7 +459,7 @@ struct [[revet::model]] User {
 };
 ```
 
-Add `-- @revet:model: TypeName` to any SQL block and the generated function returns `std::vector<TypeName>` directly. Column order in `SELECT` must match field declaration order in the struct.
+Add `-- @revet:model: TypeName` to any SQL block and the generated function returns `std::vector<TypeName>` directly. Column order in `SELECT` must match field declaration order in the struct. Each struct is read from its row in place (`query_map` with `from_columns<T>`), and gets the values `from_row<T>` gives for the same row as text.
 
 #### 4. JSON serialization
 

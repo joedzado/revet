@@ -710,6 +710,30 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                              h.query("SELECT id, name, score, active FROM items WHERE id >= ? ORDER BY id", 0);
                          do_not_optimize(rows.size());
                      }});
+    cases.push_back({"db_sqlite_model 50-row", [&] {
+                         // What a generated @revet:model query does: one struct per row, read in place.
+                         struct Item {
+                             std::int64_t id = 0;
+                             std::string name;
+                             double score = 0;
+                             int active = 0;
+                         };
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto out = h.query_map(
+                             "SELECT id, name, score, active FROM items WHERE id >= ? ORDER BY id",
+                             [](const db::sqlite::Columns& c) -> Item {
+                                 const auto id = c.integer(0);
+                                 const auto score = c.real(2);
+                                 const auto active = c.integer(3);
+                                 return {.id = id ? *id : std::stoll(std::string(c.text(0))),
+                                         .name = std::string(c.text(1)),
+                                         .score = score ? *score : std::stod(std::string(c.text(2))),
+                                         .active =
+                                             static_cast<int>(active ? *active : std::stol(std::string(c.text(3))))};
+                             },
+                             0);
+                         do_not_optimize(out.size());
+                     }});
     cases.push_back({"db_sqlite_point select", [&, n = 0]() mutable {
                          db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
                          const auto active = h.scalar<std::int64_t>("SELECT active FROM items WHERE id = ?", n++ % 50);

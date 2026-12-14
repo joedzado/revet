@@ -90,7 +90,7 @@ Wraps a `Client::execute` call. `await_suspend` posts the call to the IO pool; `
 
 ### Pools (`db::sqlite::Pool` / `db::postgres::Pool`)
 
-Live as `static` inside generated `resources::_pools::_pool_<name>()`. Created at first use, never destroyed (process-lifetime). `Handle<Intent>` is a RAII acquire from the pool (acquired in the constructor, released in the destructor — when the variable goes out of scope, the connection returns to the pool automatically); `Handle<Write>` additionally takes a serializing mutex so writers don't race. A SQLite connection keeps its prepared statements, keyed by SQL text, so a query is parsed and planned once per connection; typed reads (`query_as`, `scalar`, generated `@revet:returns` and `@revet:scalar` queries) take integers, doubles and text straight from the row.
+Live as `static` inside generated `resources::_pools::_pool_<name>()`. Created at first use, never destroyed (process-lifetime). `Handle<Intent>` is a RAII acquire from the pool (acquired in the constructor, released in the destructor — when the variable goes out of scope, the connection returns to the pool automatically); `Handle<Write>` additionally takes a serializing mutex so writers don't race. A SQLite connection keeps its prepared statements, keyed by SQL text, so a query is parsed and planned once per connection; typed reads (`query_as`, `scalar`, `query_map`, and generated `@revet:returns`, `@revet:scalar` and `@revet:model` queries) take integers, doubles and text straight from the row. A double is taken that way only when 15 digits carry it exactly, the fewest any engine prints, so a typed read and a text read of one column agree under every engine.
 
 ## File layout
 
