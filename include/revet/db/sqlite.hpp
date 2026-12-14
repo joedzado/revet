@@ -492,6 +492,52 @@ private:
 
 // ── Handle<Intent> ────────────────────────────────────────────────────────────
 
+// One result row, read in place by the function given to query_map. It is valid only during
+// that call. text(i) is what query() would have put in the row; integer(i) and real(i) give the
+// stored value when reading it is the same as parsing that text, so nothing is rendered or parsed.
+class Columns {
+public:
+    Columns(sqlite3_stmt* stmt, int count) : stmt_(stmt), count_(count) {}
+
+    [[nodiscard]] auto size() const -> size_t {
+        return static_cast<size_t>(count_);
+    }
+    // "" for NULL and for a column the row does not have.
+    [[nodiscard]] auto text(size_t i) const -> std::string_view {
+        const auto* txt = in_row(i) ? web::c_api::c_str(sqlite3_column_text(stmt_, static_cast<int>(i))) : nullptr;
+        return txt != nullptr ? std::string_view(txt) : std::string_view();
+    }
+    // Whether text(i) is empty. A stored number never is, and is not rendered to find out.
+    [[nodiscard]] auto empty(size_t i) const -> bool {
+        const int type = type_of(i);
+        return type == SQLITE_NULL || ((type == SQLITE_TEXT || type == SQLITE_BLOB) && text(i).empty());
+    }
+    [[nodiscard]] auto integer(size_t i) const -> std::optional<std::int64_t> {
+        if (type_of(i) != SQLITE_INTEGER) {
+            return std::nullopt;
+        }
+        return sqlite3_column_int64(stmt_, static_cast<int>(i));
+    }
+    [[nodiscard]] auto real(size_t i) const -> std::optional<double> {
+        if (type_of(i) != SQLITE_FLOAT) {
+            return std::nullopt;
+        }
+        const double v = sqlite3_column_double(stmt_, static_cast<int>(i));
+        return db::detail::reads_back_from_15_digits(v) ? std::optional<double>(v) : std::nullopt;
+    }
+
+private:
+    [[nodiscard]] auto in_row(size_t i) const -> bool {
+        return std::cmp_less(i, count_);
+    }
+    [[nodiscard]] auto type_of(size_t i) const -> int {
+        return in_row(i) ? sqlite3_column_type(stmt_, static_cast<int>(i)) : SQLITE_NULL;
+    }
+
+    sqlite3_stmt* stmt_;
+    int count_;
+};
+
 template<typename Intent = Read>
 class Handle {
 public:
@@ -568,6 +614,22 @@ public:
             std::forward<Args>(args)...);
         return first;
     }
+    // Each row is handed to fn as a Columns, and what fn returns is collected: rows become
+    // values without a text copy of every cell in between.
+    //   auto names = h.query_map("select name from t", [](const auto& c) { return std::string(c.text(0)); });
+    template<typename Fn, typename... Args>
+    auto query_map(std::string_view sql, Fn fn, Args&&... args) const
+        -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
+        std::vector<std::invoke_result_t<Fn&, const Columns&>> out;
+        run_typed<>(
+            sql,
+            [&](sqlite3_stmt* stmt) -> void {
+                const Columns row(stmt, sqlite3_column_count(stmt));
+                out.push_back(std::invoke(fn, row));
+            },
+            std::forward<Args>(args)...);
+        return out;
+    }
     // NOLINTEND(modernize-use-nodiscard)
 
     // Write — only available on Handle<Write>
@@ -609,6 +671,14 @@ public:
             [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
                 return std::apply([&](const auto&... a) -> auto { return query_as<Cols...>(s, a...); }, t);
             });
+    }
+
+    template<typename Fn, typename... Args>
+    [[nodiscard]] auto async_query_map(std::string_view sql, Fn fn, Args&&... args) const {
+        return web::run_on_io([this, s = std::string(sql), f = std::move(fn),
+                               t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            return std::apply([&](const auto&... a) -> auto { return query_map(s, f, a...); }, t);
+        });
     }
 
     template<typename T, typename... Args>
@@ -777,7 +847,10 @@ private:
                 }
             } else if constexpr (std::is_same_v<T, double>) {
                 if (type == SQLITE_FLOAT) {
-                    return sqlite3_column_double(stmt, i);
+                    const double v = sqlite3_column_double(stmt, i);
+                    if (db::detail::reads_back_from_15_digits(v)) {
+                        return v;
+                    }
                 }
             }
             const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt, i));

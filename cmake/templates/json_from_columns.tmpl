@@ -1,0 +1,8 @@
+template<> struct from_columns<$name> {
+    template<typename C> $name operator()([[maybe_unused]] const C& c) const {
+        detail::need_columns(c, $count, "$name");
+        $name out{};
+$body
+        return out;
+    }
+};

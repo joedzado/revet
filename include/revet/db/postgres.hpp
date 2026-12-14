@@ -5,8 +5,10 @@
 #ifdef REVET_DB_POSTGRES
 #include <algorithm>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdlib>
 #include <format>
+#include <functional>
 #include <libpq-fe.h>
 #include <memory>
 #include <mutex>
@@ -19,6 +21,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "common.hpp"
@@ -141,6 +144,37 @@ private:
 
 // ── Handle<Intent> ────────────────────────────────────────────────────────────
 
+// One result row, read in place by the function given to query_map; valid only during that
+// call. The same interface as db::sqlite::Columns. Postgres sends every value as text, so
+// integer(i) and real(i) never hold a value and the reader parses text(i).
+class Columns {
+public:
+    Columns(const PGresult* res, int row) : res_(res), row_(row), count_(PQnfields(res)) {}
+
+    [[nodiscard]] auto size() const -> size_t {
+        return static_cast<size_t>(count_);
+    }
+    // "" for NULL and for a column the row does not have.
+    [[nodiscard]] auto text(size_t i) const -> std::string_view {
+        return std::cmp_less(i, count_) ? std::string_view(PQgetvalue(res_, row_, static_cast<int>(i)))
+                                        : std::string_view();
+    }
+    [[nodiscard]] auto empty(size_t i) const -> bool {
+        return text(i).empty();
+    }
+    [[nodiscard]] static auto integer(size_t /*i*/) -> std::optional<std::int64_t> {
+        return std::nullopt;
+    }
+    [[nodiscard]] static auto real(size_t /*i*/) -> std::optional<double> {
+        return std::nullopt;
+    }
+
+private:
+    const PGresult* res_;
+    int row_;
+    int count_;
+};
+
 template<typename Intent = Read>
 class Handle {
 public:
@@ -194,6 +228,23 @@ public:
         return db::detail::convert<T>(raw[0][0], 0);
     }
 
+    // Each row is handed to fn as a Columns, and what fn returns is collected.
+    //   auto names = h.query_map("select name from t", [](const auto& c) { return std::string(c.text(0)); });
+    template<typename Fn, typename... Args>
+    auto query_map(std::string_view sql, Fn fn, Args&&... args)
+        -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
+        const ResultPtr res = run(sql, std::forward<Args>(args)...);
+        check(res);
+        const int rows = PQntuples(res.get());
+        std::vector<std::invoke_result_t<Fn&, const Columns&>> out;
+        out.reserve(static_cast<size_t>(rows));
+        for (auto r : std::views::iota(0, rows)) {
+            const Columns row(res.get(), r);
+            out.push_back(std::invoke(fn, row));
+        }
+        return out;
+    }
+
     template<typename... Args>
     void exec(std::string_view sql, Args&&... args)
         requires std::is_same_v<Intent, Write>
@@ -224,6 +275,14 @@ public:
             [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
                 return std::apply([this, &s](const auto&... a) { return query_as<Cols...>(s, a...); }, t);
             });
+    }
+
+    template<typename Fn, typename... Args>
+    auto async_query_map(std::string_view sql, Fn fn, Args&&... args) {
+        return web::run_on_io([this, s = std::string(sql), f = std::move(fn),
+                               t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            return std::apply([this, &s, &f](const auto&... a) { return query_map(s, f, a...); }, t);
+        });
     }
 
     template<typename T, typename... Args>
@@ -268,8 +327,8 @@ private:
                                       nullptr, nullptr, 0));
     }
 
-    template<typename RowT>
-    std::vector<RowT> extract(const ResultPtr& res) const {
+    // Throws the server's message unless res is a finished command or a set of rows.
+    void check(const ResultPtr& res) const {
         const auto status = PQresultStatus(res.get());
         if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK) {
             // A lost connection can give a null result, which has no message of its own.
@@ -279,6 +338,11 @@ private:
             }
             throw std::runtime_error(msg);
         }
+    }
+
+    template<typename RowT>
+    std::vector<RowT> extract(const ResultPtr& res) const {
+        check(res);
         const int rows = PQntuples(res.get()), cols = PQnfields(res.get());
         std::vector<RowT> result;
         result.reserve(static_cast<size_t>(rows));

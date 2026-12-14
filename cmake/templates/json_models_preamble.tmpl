@@ -3,9 +3,38 @@ namespace revet::json {
 
 namespace detail {
 inline std::string quote(std::string_view s) { return ::revet::json::quote(s); }
+
+// Readers for one column of a result row (db::sqlite::Columns or db::postgres::Columns). Each
+// gives what the conversion in from_row gives for the same cell, and takes a stored number
+// directly when that is the same value.
+template<typename C> void need_columns(const C& c, std::size_t needed, const char* model) {
+    if (c.size() < needed) {
+        throw std::runtime_error("db: query returned " + std::to_string(c.size()) + " columns, " + model +
+                                 " reads " + std::to_string(needed));
+    }
+}
+template<typename C> long col_long(const C& c, std::size_t i) {
+    if (const auto v = c.integer(i); v && std::in_range<long>(*v)) return static_cast<long>(*v);
+    return std::stol(std::string(c.text(i)));
+}
+template<typename C> long long col_llong(const C& c, std::size_t i) {
+    if (const auto v = c.integer(i)) return *v;
+    return std::stoll(std::string(c.text(i)));
+}
+template<typename C> double col_double(const C& c, std::size_t i) {
+    if (const auto v = c.real(i)) return *v;
+    return std::stod(std::string(c.text(i)));
+}
+template<typename C> bool col_bool(const C& c, std::size_t i) {
+    if (const auto v = c.integer(i)) return *v == 1;
+    const auto t = c.text(i);
+    return t == "1" || t == "true";
+}
 } // namespace detail
 
 template<typename T> T from_json_value(Value& v);
 template<typename T> T from_json(Document& doc);
 template<typename T> std::string to_json(const T& val);
 template<typename T> T from_row(const std::vector<std::string>& r);
+// from_columns<T>{}(row) reads a T from a result row in place; db.query_map takes it as its function.
+template<typename T> struct from_columns;

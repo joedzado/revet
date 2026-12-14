@@ -240,7 +240,10 @@ TEST_CASE("sqlite: typed reads convert as text reads do", "[sqlite][typed]") {
 
     // Stored as the type asked for.
     CHECK(h.scalar<std::int64_t>("select 9007199254740993") == 9007199254740993LL);
-    CHECK(h.scalar<double>("select 0.1 + 0.2") == 0.1 + 0.2);
+    CHECK(h.scalar<double>("select 1.5") == 1.5);
+    // A float is the value its text gives: all of it where the engine prints 17 digits, and
+    // rounded to 15 where it prints 15.
+    CHECK(h.scalar<double>("select 0.1 + 0.2") == std::stod(h.query("select 0.1 + 0.2").at(0).at(0)));
     CHECK(h.scalar<std::string>("select 'text'") == "text");
     CHECK(h.scalar<bool>("select 1") == true);
     CHECK(h.scalar<bool>("select 0") == false);

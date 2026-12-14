@@ -2,9 +2,12 @@
 #define REVET_DB_COMMON_HPP
 
 #pragma once
+#include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <limits>
 #include <optional>
@@ -28,6 +31,52 @@ template<typename T>
 struct is_optional : std::false_type {};
 template<typename T>
 struct is_optional<std::optional<T>> : std::true_type {};
+
+// Whether v is the double nearest some decimal of at most 15 significant digits. An engine
+// renders a float column as text with 15 digits or more, so for such a value that text parses
+// back to v itself, and a reader that would have parsed the text may take the stored double
+// instead. Any other value (one carrying rounding noise in its last digits, say) parses to a
+// different double under an engine that prints 15, and goes through the text so a typed read
+// and a text read of one column always agree. False is always a safe answer.
+[[nodiscard]] inline auto reads_back_from_15_digits(double v) -> bool {
+    static constexpr std::array<double, 23> k_pow10 = {1e0,  1e1,  1e2,  1e3,  1e4,  1e5,  1e6,  1e7,
+                                                       1e8,  1e9,  1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+                                                       1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    if (v == 0.0) {
+        return !std::signbit(v);
+    }
+    const auto bits = std::bit_cast<std::uint64_t>(v);
+    const auto biased = static_cast<int>((bits >> 52U) & 0x7FFU);
+    if (biased == 0 || biased == 0x7FF) {
+        return false; // subnormal, infinite or not a number
+    }
+    const double mag = std::fabs(v);
+    // mag is in [2^e2, 2^(e2+1)), so its decimal exponent is this estimate or one more
+    // (1233/4096 is log10 of 2, rounded down). The scale that makes mag a 15-digit integer
+    // follows; every power of ten up to 22 is exact in a double.
+    const int e2 = biased - 1023;
+    const int product = e2 * 1233;
+    int shift = 14 - ((product >= 0 ? product : product - 4095) / 4096); // the division floors
+    const auto scaled = [mag](int by) -> double {
+        const double scale = k_pow10.at(static_cast<size_t>(by < 0 ? -by : by));
+        return std::nearbyint(by >= 0 ? mag * scale : mag / scale);
+    };
+    if (shift < -21 || shift > 22) {
+        return false;
+    }
+    double digits = scaled(shift);
+    if (digits >= 1e15) {
+        --shift;
+        digits = scaled(shift);
+    }
+    if (!(digits < 1e15)) {
+        return false;
+    }
+    // digits and the scale are exact, so this one operation rounds once: it is the double nearest
+    // the decimal, which is what parsing that decimal gives.
+    const double scale = k_pow10.at(static_cast<size_t>(shift < 0 ? -shift : shift));
+    return (shift >= 0 ? digits / scale : digits * scale) == mag;
+}
 
 // Column text -> T. std::optional<T> takes NULL; any other T throws on NULL or bad text.
 template<typename T>

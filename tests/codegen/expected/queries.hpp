@@ -28,19 +28,11 @@ struct ByOwnerParams {
 };
 
 inline auto by_owner(auto& db, const ByOwnerParams& p) -> web::Task<std::vector<User>> {
-    auto raw = co_await db.async_query("SELECT * FROM items WHERE owner = ? OR alt = ? LIMIT ?;", p.owner, p.owner, p.lim);
-    std::vector<User> out;
-    out.reserve(raw.size());
-    for (auto& r : raw) out.push_back(revet::json::from_row<User>(r));
-    co_return out;
+    co_return co_await db.async_query_map("SELECT * FROM items WHERE owner = ? OR alt = ? LIMIT ?;", revet::json::from_columns<User>{}, p.owner, p.owner, p.lim);
 }
 
 inline auto sync_by_owner(auto& db, const ByOwnerParams& p) -> std::vector<User> {
-    auto raw = db.query("SELECT * FROM items WHERE owner = ? OR alt = ? LIMIT ?;", p.owner, p.owner, p.lim);
-    std::vector<User> out;
-    out.reserve(raw.size());
-    for (auto& r : raw) out.push_back(revet::json::from_row<User>(r));
-    return out;
+    return db.query_map("SELECT * FROM items WHERE owner = ? OR alt = ? LIMIT ?;", revet::json::from_columns<User>{}, p.owner, p.owner, p.lim);
 }
 
 struct TouchParams {
@@ -93,19 +85,11 @@ inline auto sync_upsert(auto& db, const UpsertParams& p) -> void {
 }
 
 inline auto cte_rows(auto& db) -> web::Task<std::vector<User>> {
-    auto raw = co_await db.async_query("WITH a AS (SELECT 1) SELECT * FROM a;");
-    std::vector<User> out;
-    out.reserve(raw.size());
-    for (auto& r : raw) out.push_back(revet::json::from_row<User>(r));
-    co_return out;
+    co_return co_await db.async_query_map("WITH a AS (SELECT 1) SELECT * FROM a;", revet::json::from_columns<User>{});
 }
 
 inline auto sync_cte_rows(auto& db) -> std::vector<User> {
-    auto raw = db.query("WITH a AS (SELECT 1) SELECT * FROM a;");
-    std::vector<User> out;
-    out.reserve(raw.size());
-    for (auto& r : raw) out.push_back(revet::json::from_row<User>(r));
-    return out;
+    return db.query_map("WITH a AS (SELECT 1) SELECT * FROM a;", revet::json::from_columns<User>{});
 }
 
 } // namespace users

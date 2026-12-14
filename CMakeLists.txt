@@ -184,6 +184,20 @@ if(Catch2_FOUND)
         HINTS /opt/homebrew/opt/libpq/include /opt/homebrew/include/postgresql@17 /usr/local/opt/libpq/include
         PATH_SUFFIXES postgresql)
 
+    # models.hpp and queries.hpp for tests/models_fixture, generated at build time.
+    set(models_proj ${CMAKE_BINARY_DIR}/models_fixture)
+    file(GLOB_RECURSE models_fixture_files CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/models_fixture/*)
+    file(GLOB codegen_templates CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/templates/*.tmpl)
+    add_custom_command(
+        OUTPUT ${models_proj}/build/generated/models.hpp ${models_proj}/build/generated/queries.hpp
+        COMMAND ${CMAKE_COMMAND} -E copy_directory ${CMAKE_CURRENT_SOURCE_DIR}/tests/models_fixture ${models_proj}
+        COMMAND revet_codegen_tool gen_json_models ${models_proj} ${CMAKE_CURRENT_SOURCE_DIR}
+        COMMAND revet_codegen_tool gen_queries ${models_proj} ${CMAKE_CURRENT_SOURCE_DIR}
+        DEPENDS revet_codegen_tool ${models_fixture_files} ${codegen_templates}
+        VERBATIM)
+    add_custom_target(models_fixture_generated
+        DEPENDS ${models_proj}/build/generated/models.hpp ${models_proj}/build/generated/queries.hpp)
+
     foreach(test_src ${test_sources})
         get_filename_component(test_name ${test_src} NAME_WE)
 
@@ -209,6 +223,11 @@ if(Catch2_FOUND)
         if(${test_name} MATCHES "sqlite")
             target_compile_definitions(${test_name} PRIVATE REVET_DB_SQLITE)
             target_link_libraries(${test_name} PRIVATE revet_sqlite)
+        endif()
+        if(${test_name} STREQUAL "test_sqlite_models" OR ${test_name} STREQUAL "test_models_postgres")
+            # These compile what the generator writes for tests/models_fixture.
+            add_dependencies(${test_name} models_fixture_generated)
+            target_include_directories(${test_name} PRIVATE ${models_proj}/build/generated)
         endif()
         add_test(NAME ${test_name} COMMAND ${test_name})
         if(${test_name} STREQUAL "test_postgres_e2e" OR ${test_name} MATCHES "_postgres$")

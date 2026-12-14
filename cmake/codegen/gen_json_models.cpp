@@ -150,6 +150,39 @@ auto row_expr(const std::string& ftype, const std::string& cell) -> std::string 
     return cat(ftype, "{}");
 }
 
+// As row_expr, reading column `idx` of the row `c` in place instead of its text copy.
+auto column_expr(const std::string& ftype, const std::string& idx) -> std::string {
+    std::string text = cat("c.text(", idx, ")");
+    if (ftype == "std::string") {
+        return cat("std::string(", text, ")");
+    }
+    if (ftype == "std::string_view") {
+        return text;
+    }
+    if (ftype == "bool") {
+        return cat("detail::col_bool(c, ", idx, ")");
+    }
+    if (ftype == "float") {
+        return cat("std::stof(std::string(", text, "))");
+    }
+    if (ftype == "double") {
+        return cat("detail::col_double(c, ", idx, ")");
+    }
+    if (ftype == "int" || ftype == "int32_t" || ftype == "uint32_t" || ftype == "short") {
+        return cat("static_cast<", ftype, ">(detail::col_long(c, ", idx, "))");
+    }
+    if (ftype == "int64_t" || ftype == "long" || ftype == "long long" || ftype == "uint64_t" || ftype == "size_t" ||
+        ftype == "std::size_t") {
+        return cat("static_cast<", ftype, ">(detail::col_llong(c, ", idx, "))");
+    }
+    if (is_optional(ftype)) {
+        const std::string inner = inner_type(ftype);
+        return cat("(c.empty(", idx, ") ? std::optional<", inner, ">{} : std::optional<", inner, ">(",
+                   column_expr(inner, idx), "))");
+    }
+    return cat(ftype, "{}");
+}
+
 // Lines that append the JSON encoding of `expr` to `out_var` .
 auto indented(const Lines& lines) -> Lines {
     return lines | std::views::transform([](const std::string& ln) -> std::string { return "    " + ln; }) |
@@ -219,7 +252,8 @@ auto gen_json_models(const Ctx& ctx) -> int {
     }
 
     Lines lines = file_header({"#include <revet/json.hpp>", "#include <string>", "#include <string_view>",
-                               "#include <vector>", "#include <optional>", "#include <cstdio>"});
+                               "#include <vector>", "#include <optional>", "#include <cstdio>", "#include <cstddef>",
+                               "#include <stdexcept>", "#include <utility>"});
     std::ranges::transform(sources, std::back_inserter(lines),
                            [&](const fs::path& hpp) -> std::string { return rel_include(hpp, ctx.proj); });
 
@@ -231,6 +265,7 @@ auto gen_json_models(const Ctx& ctx) -> int {
     const std::string from_json_value_t = tmpl(ctx, "json_from_json_value.tmpl");
     const std::string from_json_t = tmpl(ctx, "json_from_json.tmpl");
     const std::string from_row_t = tmpl(ctx, "json_from_row.tmpl");
+    const std::string from_columns_t = tmpl(ctx, "json_from_columns.tmpl");
     const std::string to_json_t = tmpl(ctx, "json_to_json.tmpl");
 
     for (const auto& model : models) {
@@ -254,6 +289,23 @@ auto gen_json_models(const Ctx& ctx) -> int {
                  }) | std::ranges::to<Lines>(),
                  "\n");
         lines.push_back(subst(from_row_t, {{"name", name}, {"body", fr_body}}));
+        lines.emplace_back("");
+
+        std::string fc_body =
+            join(indexed_fields | std::views::transform([](const auto& indexed) -> std::string {
+                     const auto& [i, fd] = indexed;
+                     return cat("        out.", fd.name, " = ", column_expr(fd.type, std::to_string(i)), ";");
+                 }) | std::ranges::to<Lines>(),
+                 "\n");
+        // from_row reads only the cells of fields it can convert, so a row may be shorter than the
+        // struct when the fields past its end are of other types. The same columns are required here.
+        size_t needed = 0;
+        for (const auto& [i, fd] : indexed_fields) {
+            if (column_expr(fd.type, "0") != cat(fd.type, "{}")) {
+                needed = i + 1;
+            }
+        }
+        lines.push_back(subst(from_columns_t, {{"name", name}, {"count", std::to_string(needed)}, {"body", fc_body}}));
         lines.emplace_back("");
 
         // Per field: its key (comma-separated after the first), then its value.

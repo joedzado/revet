@@ -211,17 +211,10 @@ auto emit_query_scalar(const std::string& fn, const std::string& sql, const std:
 auto emit_query_model(const std::string& fn, const std::string& sql, const std::string& args_decl,
                       const std::string& call_args, const std::string& mdl) -> Lines {
     const std::string opts = args_decl.empty() ? "" : ", " + args_decl;
-    const Lines map_rows = {
-        cat("    std::vector<", mdl, "> out;"),
-        "    out.reserve(raw.size());",
-        cat("    for (auto& r : raw) out.push_back(revet::json::from_row<", mdl, ">(r));"),
-    };
-    Lines async_body = {cat("    auto raw = co_await db.async_query(\"", sql, "\"", call_args, ");")};
-    append(async_body, map_rows);
-    async_body.emplace_back("    co_return out;");
-    Lines sync_body = {cat("    auto raw = db.query(\"", sql, "\"", call_args, ");")};
-    append(sync_body, map_rows);
-    sync_body.emplace_back("    return out;");
+    // The model is read from each row in place: no text copy of the result in between.
+    const std::string call = cat("query_map(\"", sql, "\", revet::json::from_columns<", mdl, ">{}", call_args, ");");
+    const Lines async_body = {cat("    co_return co_await db.async_", call)};
+    const Lines sync_body = {cat("    return db.", call)};
     return emit_pair(fn, opts, cat("web::Task<std::vector<", mdl, ">>"), cat("std::vector<", mdl, ">"), async_body,
                      sync_body);
 }
