@@ -84,7 +84,7 @@ TEST_CASE("css benchmarks", "[bench][css]") {
 
     BENCHMARK("html_doc::render() with 10 registered classes") {
         register_n_classes(10);
-        html::detail::all_css_block = "body{margin:0;font-family:sans-serif;}";
+        html::detail::all_css_block() = "body{margin:0;font-family:sans-serif;}";
         html::html_doc doc({html::raw("<head><title>Test</title>"), html::collect_styles(),
                             html::raw("</head><body><h1>Hello</h1></body>")});
         return std::string(doc);
@@ -92,7 +92,7 @@ TEST_CASE("css benchmarks", "[bench][css]") {
 
     BENCHMARK("html_doc::render() with 50 registered classes") {
         register_n_classes(50);
-        html::detail::all_css_block = "body{margin:0;font-family:sans-serif;}";
+        html::detail::all_css_block() = "body{margin:0;font-family:sans-serif;}";
         html::html_doc doc({html::raw("<head><title>Test</title>"), html::collect_styles(),
                             html::raw("</head><body><h1>Hello</h1></body>")});
         return std::string(doc);
