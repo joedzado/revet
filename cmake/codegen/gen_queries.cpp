@@ -188,10 +188,10 @@ auto emit_query_typed(const std::string& fn, const std::string& sql, const std::
     const std::string opts = args_decl.empty() ? "" : ", " + args_decl;
     const std::string types = join(cols, ", ");
     const std::string ret = "std::vector<std::tuple<" + types + ">>";
-    return emit_pair(fn, opts, "web::Task<" + ret + ">", ret,
-                     {cat("    auto raw = co_await db.async_query_nullable(\"", sql, "\"", call_args, ");"),
-                      cat("    co_return db::typed<", types, ">(raw);")},
-                     {cat("    return db::typed<", types, ">(db.query_nullable(\"", sql, "\"", call_args, "));")});
+    return emit_pair(
+        fn, opts, "web::Task<" + ret + ">", ret,
+        {cat("    co_return co_await db.template async_query_as<", types, ">(\"", sql, "\"", call_args, ");")},
+        {cat("    return db.template query_as<", types, ">(\"", sql, "\"", call_args, ");")});
 }
 
 auto emit_query_scalar(const std::string& fn, const std::string& sql, const std::string& args_decl,
@@ -202,13 +202,10 @@ auto emit_query_scalar(const std::string& fn, const std::string& sql, const std:
     const bool already = col.starts_with(prefix);
     const std::string ret = already ? col : prefix + col + ">";
     const std::string inner = already ? col.substr(prefix.size(), col.size() - prefix.size() - 1) : col;
-    return emit_pair(fn, opts, "web::Task<" + ret + ">", ret,
-                     {cat("    auto raw = co_await db.async_query_nullable(\"", sql, "\"", call_args, ");"),
-                      "    if (raw.empty() || raw[0].empty() || !raw[0][0]) co_return std::nullopt;",
-                      cat("    co_return db::detail::convert<", inner, ">(raw[0][0], 0);")},
-                     {cat("    auto raw = db.query_nullable(\"", sql, "\"", call_args, ");"),
-                      "    if (raw.empty() || raw[0].empty() || !raw[0][0]) return std::nullopt;",
-                      cat("    return db::detail::convert<", inner, ">(raw[0][0], 0);")});
+    return emit_pair(
+        fn, opts, "web::Task<" + ret + ">", ret,
+        {cat("    co_return co_await db.template async_scalar<", inner, ">(\"", sql, "\"", call_args, ");")},
+        {cat("    return db.template scalar<", inner, ">(\"", sql, "\"", call_args, ");")});
 }
 
 auto emit_query_model(const std::string& fn, const std::string& sql, const std::string& args_decl,

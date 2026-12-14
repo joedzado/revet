@@ -43,6 +43,8 @@ struct Options {
     int accounts = 1000;
     int write_pct = 20;
     int crash_rounds = 5;
+    int stmt_cache = -1; // statements kept per connection; -1 leaves db::sqlite's default
+    int mmap_mb = -1;    // MiB of the file mapped for reads; -1 leaves db::sqlite's default
     std::string path;
     bool crash_child = false;
 };
@@ -105,7 +107,7 @@ auto transfer(db::sqlite::Pool& pool, const Options& o, Rng& rng, Tally& t) -> v
 }
 
 auto read(db::sqlite::Pool& pool, const Options& o, Rng& rng, Tally& t) -> void {
-    db::sqlite::Handle<db::Read> h(pool);
+    const db::sqlite::Handle<db::Read> h(pool);
     const std::int64_t kind = rng.below(100);
     if (kind < 70) {
         const std::int64_t id = 1 + rng.below(static_cast<std::uint64_t>(o.accounts));
@@ -277,6 +279,9 @@ auto crash_rounds(const Options& o, const char* self, std::int64_t rows_before) 
         ++res.rounds;
         const std::string threads = std::to_string(o.threads);
         const std::string accounts = std::to_string(o.accounts);
+        // The child runs with the same cache and mapping settings as the load did.
+        const std::string stmt_cache = std::to_string(db::sqlite::statement_cache_capacity());
+        const std::string mmap_mb = std::to_string(db::sqlite::mmap_size() / (std::int64_t{1024} * 1024));
         const ::pid_t pid = ::fork();
         if (pid < 0) {
             res.first_failure = "fork failed";
@@ -284,9 +289,10 @@ auto crash_rounds(const Options& o, const char* self, std::int64_t rows_before) 
         }
         if (pid == 0) {
             // A fresh process image: nothing of the parent's engine state is inherited.
-            std::array<const char*, 9> argv = {self,           "--crash-child",  "--path",
-                                               o.path.c_str(), "--threads",      threads.c_str(),
-                                               "--accounts",   accounts.c_str(), nullptr};
+            std::array<const char*, 13> argv = {self,           "--crash-child",    "--path",     o.path.c_str(),
+                                                "--threads",    threads.c_str(),    "--accounts", accounts.c_str(),
+                                                "--stmt-cache", stmt_cache.c_str(), "--mmap-mb",  mmap_mb.c_str(),
+                                                nullptr};
             ::execv(self, const_cast<char* const*>(argv.data())); // NOLINT(cppcoreguidelines-pro-type-const-cast)
             std::_Exit(127);
         }
@@ -333,7 +339,8 @@ auto parse_int(std::string_view text, int min, int max) -> std::optional<int> {
 
 auto usage() -> int {
     std::println(stderr, "usage: sqlite_torture [--seconds N] [--threads N] [--accounts N] [--write-pct N]\n"
-                         "                      [--crash-rounds N] [--path <db file>]");
+                         "                      [--crash-rounds N] [--path <db file>]\n"
+                         "                      [--stmt-cache N] [--mmap-mb N]   (0 turns either off)");
     return 2;
 }
 
@@ -343,12 +350,14 @@ struct IntOption {
     int min;
     int max;
 };
-constexpr std::array<IntOption, 5> k_int_options = {{
+constexpr std::array<IntOption, 7> k_int_options = {{
     {.flag = "--seconds", .field = &Options::seconds, .min = 1, .max = 3600},
     {.flag = "--threads", .field = &Options::threads, .min = 1, .max = 256},
     {.flag = "--accounts", .field = &Options::accounts, .min = 2, .max = 1'000'000},
     {.flag = "--write-pct", .field = &Options::write_pct, .min = 0, .max = 100},
     {.flag = "--crash-rounds", .field = &Options::crash_rounds, .min = 0, .max = 1000},
+    {.flag = "--stmt-cache", .field = &Options::stmt_cache, .min = 0, .max = 1'000'000},
+    {.flag = "--mmap-mb", .field = &Options::mmap_mb, .min = 0, .max = 1'000'000},
 }};
 
 auto parse_args(const std::vector<std::string_view>& args) -> std::optional<Options> {
@@ -456,6 +465,12 @@ auto main(int argc, char** argv) -> int {
         const auto options = parse_args(args);
         if (!options) {
             return usage();
+        }
+        if (options->stmt_cache >= 0) {
+            db::sqlite::statement_cache_capacity() = static_cast<std::size_t>(options->stmt_cache);
+        }
+        if (options->mmap_mb >= 0) {
+            db::sqlite::mmap_size() = std::int64_t{options->mmap_mb} * 1024 * 1024;
         }
         if (options->crash_child) {
             if (options->path.empty()) {

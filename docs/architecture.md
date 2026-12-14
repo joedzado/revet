@@ -90,7 +90,7 @@ Wraps a `Client::execute` call. `await_suspend` posts the call to the IO pool; `
 
 ### Pools (`db::sqlite::Pool` / `db::postgres::Pool`)
 
-Live as `static` inside generated `resources::_pools::_pool_<name>()`. Created at first use, never destroyed (process-lifetime). `Handle<Intent>` is a RAII acquire from the pool (acquired in the constructor, released in the destructor — when the variable goes out of scope, the connection returns to the pool automatically); `Handle<Write>` additionally takes a serializing mutex so writers don't race.
+Live as `static` inside generated `resources::_pools::_pool_<name>()`. Created at first use, never destroyed (process-lifetime). `Handle<Intent>` is a RAII acquire from the pool (acquired in the constructor, released in the destructor — when the variable goes out of scope, the connection returns to the pool automatically); `Handle<Write>` additionally takes a serializing mutex so writers don't race. A SQLite connection keeps its prepared statements, keyed by SQL text, so a query is parsed and planned once per connection; typed reads (`query_as`, `scalar`, generated `@revet:returns` and `@revet:scalar` queries) take integers, doubles and text straight from the row.
 
 ## File layout
 

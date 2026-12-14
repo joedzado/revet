@@ -433,6 +433,15 @@ const auto n = h.scalar<int64_t>("select count(*) from t where kind = ?", kind).
 db::sqlite::backup(h, {.dir = web::data_dir() / "backups", .prefix = "app", .keep = 14});  // VACUUM INTO, daily
 ```
 
+Each SQLite connection keeps its prepared statements and reuses them by SQL text. Two settings, read when a pool opens:
+
+```cpp
+db::sqlite::statement_cache_capacity() = 256;       // statements kept per connection (default 128; 0 = prepare every time)
+db::sqlite::mmap_size() = 256LL * 1024 * 1024;      // bytes of the file mapped for reads (default 0 = off)
+```
+
+Mapping speeds up reads over a large file on a quiet database and slows them when many threads read while others write; `sqlite_torture --mmap-mb N` measures it. With mapping on, a disk I/O error while reading raises a signal instead of an error return.
+
 #### 3. Define model structs
 
 Place structs annotated with `[[revet::model]]` in `models/`. The framework generates `from_json<T>`, `to_json<T>`, and `from_row<T>` for each.

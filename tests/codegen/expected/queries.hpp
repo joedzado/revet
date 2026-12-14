@@ -65,24 +65,19 @@ struct FindUserParams {
 };
 
 inline auto find_user(auto& db, const FindUserParams& p) -> web::Task<std::vector<std::tuple<int64_t, std::optional<std::string>, revet::Decimal>>> {
-    auto raw = co_await db.async_query_nullable("SELECT id, nick, amt FROM users WHERE id = ?;", p.id);
-    co_return db::typed<int64_t, std::optional<std::string>, revet::Decimal>(raw);
+    co_return co_await db.template async_query_as<int64_t, std::optional<std::string>, revet::Decimal>("SELECT id, nick, amt FROM users WHERE id = ?;", p.id);
 }
 
 inline auto sync_find_user(auto& db, const FindUserParams& p) -> std::vector<std::tuple<int64_t, std::optional<std::string>, revet::Decimal>> {
-    return db::typed<int64_t, std::optional<std::string>, revet::Decimal>(db.query_nullable("SELECT id, nick, amt FROM users WHERE id = ?;", p.id));
+    return db.template query_as<int64_t, std::optional<std::string>, revet::Decimal>("SELECT id, nick, amt FROM users WHERE id = ?;", p.id);
 }
 
 inline auto count_users(auto& db) -> web::Task<std::optional<int64_t>> {
-    auto raw = co_await db.async_query_nullable("SELECT count(*) FROM users;");
-    if (raw.empty() || raw[0].empty() || !raw[0][0]) co_return std::nullopt;
-    co_return db::detail::convert<int64_t>(raw[0][0], 0);
+    co_return co_await db.template async_scalar<int64_t>("SELECT count(*) FROM users;");
 }
 
 inline auto sync_count_users(auto& db) -> std::optional<int64_t> {
-    auto raw = db.query_nullable("SELECT count(*) FROM users;");
-    if (raw.empty() || raw[0].empty() || !raw[0][0]) return std::nullopt;
-    return db::detail::convert<int64_t>(raw[0][0], 0);
+    return db.template scalar<int64_t>("SELECT count(*) FROM users;");
 }
 
 struct UpsertParams {
