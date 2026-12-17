@@ -273,6 +273,91 @@ The mail's link is `https://app.example.com/auth/magic?token=...`. Register that
 
 **Before you launch:** set up SPF, DKIM and DMARC for the sender's domain (or use a mail provider that does), or sign-in mail lands in spam. Send a test to Gmail and iCloud. Check the sender address can receive replies or bounces.
 
+## API keys (`<revet/auth/api_keys.hpp>`, namespace `web::auth::api_keys`)
+
+Long-lived keys for scripts, agents, Shortcuts and devices that call an app's `/api` routes. A person
+creates a key on a page in the app, copies it once, and pastes it into the client. The server stores
+only a SHA-256 of the secret. A key belongs to the app (`owner` empty, no user table needed) or to one
+user (`owner` = a user id, e.g. from `web::auth`).
+
+Keys look like `rvk_<12 hex id>_<43-char secret><8 hex CRC32>`. The id is public (shown in the list
+and logs). The CRC32 covers everything before it, so a typo or a string that only looks like a key is
+refused without a database lookup, and secret scanners can check a match with `well_formed()`. Clients
+send `Authorization: Bearer <key>`.
+
+```cpp
+#include <revet/auth/api_keys.hpp>
+namespace ak = web::auth::api_keys;
+
+// site_init: once
+auto h = resources::db<db::Write>();
+ak::create_schema(h);
+
+// any route under app/routes/api/: needs a key with scope "mail:read"
+auto api_guards() -> std::vector<web::Middleware> {
+    return {ak::require([] { return resources::db<db::Write>(); }, "mail:read")};
+}
+// in the handler: ak::principal().name, .id, .owner
+
+// app/routes/settings/api-keys.cpp: the page to create and revoke keys. Keep it behind sign-in.
+const ak::Page page{.action = "/settings/api-keys", .scopes = {{"mail:read", "Search and read mail"}}};
+auto render_get(const web::Request& req) {
+    auto h = resources::db<db::Write>();
+    return ak::no_store(layout(req, ak::manage(req, h, page)));
+}
+auto render_post(const web::Request& req) {
+    auto h = resources::db<db::Write>();
+    const auto done = ak::handle(req, h, page);
+    return ak::no_store(layout(req, ak::manage(req, h, page, done)));
+}
+```
+
+In a multi-user app, give each user their own page and keys: copy `page` per request, set
+`.owner = <signed-in user id>`, and check `ak::principal().owner` in handlers. The page then lists,
+creates and revokes only that user's keys.
+
+| Function | Does |
+|---|---|
+| `create_schema(h)` | table `revet_api_keys` (id, name, owner, secret_hash, scopes, created/expires/last-used/revoked); idempotent, adds `owner` to older tables |
+| `issue(h, {.name, .scopes, .expires_at, .owner})` | new key; `Issued::key` is the only copy of the secret |
+| `verify(h, key, ip)` | `optional<Key>`; refuses tampered, unknown, revoked, expired; records last use (once a minute) |
+| `authenticate(open, req, opts)` | the request's key, for code that checks inline instead of with a guard |
+| `require(open, scope or scopes, opts)` | guard: 401 no/invalid key, 403 missing scope, 429 too many bad keys |
+| `list(h)`, `list(h, owner)` | every key, or one owner's (`""` = the app's) |
+| `revoke(h, id)`, `revoke(h, id, owner)` | revoke any key, or only if it belongs to `owner` |
+| `well_formed(key)` | shape and checksum only, no database |
+| `manage(req, h, page, done)`, `handle(req, h, page)` | the create/revoke page for `page.owner` (CSRF field included; classes `ak-*`) |
+
+Scopes are single words. `*` grants every scope.
+
+`Options`:
+
+- `legacy_env = "OLD_TOKEN"`: also accept a shared token from that env var (all scopes). Each use
+  logs a warning naming the variable, at most once a minute. Remove the variable to turn it off.
+- `query_param = "key"`: also read `?key=` for clients that cannot send headers (Shortcuts URL
+  actions). Query strings end up in logs; prefer the header.
+- `max_failures = 10`: bad keys allowed per client address within a minute. Past that, the client gets
+  429 (with `Retry-After`) for every key the cache cannot accept, so a flood of guesses costs no
+  database access, while keys it used recently keep working. The address comes from
+  `web::rate_limit::client_ip()`: behind a reverse proxy, set `REVET_TRUSTED_PROXIES` (e.g.
+  `127.0.0.1`), or every client shares the proxy's address. `0` turns the limit off.
+- `cache_ttl = 10`: seconds a checked key is trusted from memory (see below). `0` reads the database
+  on every request.
+
+Checks are cached in the process: a key checked in the last `cache_ttl` seconds is accepted with no
+database access (about 2.5 µs per request with the guard). `open()` runs only on a cache miss or when
+the once-a-minute last-used write is due, and the handle is released before the handler runs.
+`revoke()` drops the cached entry at once; a key revoked by another process (a second instance, a CLI)
+stops working within `cache_ttl` seconds. Unknown key ids are not cached.
+
+Keys issued before the checksum was added (`rvk_<id>_<secret>`, 60 characters) are still accepted.
+
+The secret is shown once, on the response to the create form, with `Cache-Control: no-store` (use
+`no_store()`). Nothing else ever returns it; a lost key is revoked and replaced.
+
+Tested on SQLite and Postgres (`tests/test_auth_api_keys_sqlite.cpp`,
+`tests/test_auth_api_keys_postgres.cpp`; the Postgres one runs when `REVET_TEST_PG_URL` is set).
+
 ## Putting it together
 
 1. In `site_init.cpp`: `web::auth::create_schema`, `tokens::create_schema`, `passkeys::create_schema` (the template does this), and set the passkey config.
