@@ -53,18 +53,16 @@ list(APPEND CMAKE_PREFIX_PATH "${CMAKE_BINARY_DIR}/conan" "${CMAKE_CURRENT_SOURC
 find_package(OpenSSL REQUIRED CONFIG)
 find_package(CURL REQUIRED)
 find_package(ZLIB REQUIRED)
-find_library(REVET_ZLIB_NG_LIB NAMES z-ng HINTS /opt/homebrew/opt/zlib-ng/lib /usr/local/opt/zlib-ng/lib)
-find_path(REVET_ZLIB_NG_INCLUDE NAMES zlib-ng.h HINTS /opt/homebrew/opt/zlib-ng/include /usr/local/opt/zlib-ng/include)
 
 # ── Target: revet_core (Framework library) ──────────────────────────────────
 add_library(revet_core src/http_client.cpp src/json.cpp src/rails_encryption.cpp src/webauthn.cpp src/mail.cpp src/compression.cpp src/reactor.cpp)
 target_include_directories(revet_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(revet_core PUBLIC libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre ZLIB::ZLIB OpenSSL::Crypto)
-if(REVET_ZLIB_NG_LIB AND REVET_ZLIB_NG_INCLUDE)
-    message(STATUS "Revet: using zlib-ng for gzip compression (${REVET_ZLIB_NG_LIB})")
-    target_compile_definitions(revet_core PRIVATE REVET_HAS_ZLIB_NG=1)
-    target_include_directories(revet_core PRIVATE ${REVET_ZLIB_NG_INCLUDE})
-    target_link_libraries(revet_core PUBLIC ${REVET_ZLIB_NG_LIB})
+if(TARGET zlibng::zlibng)
+    message(STATUS "Revet: using vendored zlib-ng for gzip compression")
+    target_link_libraries(revet_core PUBLIC zlibng::zlibng)
+    install(FILES ${REVET_ZLIBNG_PREFIX}/lib/libz-ng.a DESTINATION lib)
+    install(DIRECTORY ${REVET_ZLIBNG_PREFIX}/include/ DESTINATION include)
 endif()
 target_compile_options(revet_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 install(TARGETS revet_core ARCHIVE DESTINATION lib)  # prebuilt/lib: apps link it instead of compiling src/*.cpp
@@ -170,6 +168,13 @@ set_tests_properties(cli PROPERTIES TIMEOUT 120) # a step that wrongly starts `r
 
 # The engine behind the sqlite tests and benchmarks: -DREVET_SQLITE_ENGINE=sqlite|libsql|turso.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite_engine.cmake)
+# The bundled SQLite goes to prebuilt/ with the other vendored libs, for app builds to link.
+if(NOT REVET_SQLITE_SYSTEM AND NOT REVET_SQLITE_PGO_GENERATE)
+    revet_sqlite_bundled()
+    add_dependencies(revet_core sqlite3_revet_static) # built whenever revet_core is (scripts/install_local.sh)
+    install(TARGETS sqlite3_revet_static ARCHIVE DESTINATION lib)
+    install(FILES ${REVET_SQLITE_BUNDLED_HEADER} DESTINATION include/sqlite3-revet)
+endif()
 
 find_package(Catch2 3 QUIET)
 if(Catch2_FOUND)

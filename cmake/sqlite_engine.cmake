@@ -1,6 +1,7 @@
 # The library behind db::sqlite. Each engine exports the sqlite3_* C API under the same
 # symbol names, so one binary links exactly one of them:
-#   sqlite  the system SQLite (default)
+#   sqlite  SQLite (default): the bundled build in cmake/sqlite_bundled.cmake, or with
+#           -DREVET_SQLITE_SYSTEM=ON the system library
 #   libsql  libSQL, a fork of SQLite
 #   turso   Turso, a rewrite of SQLite
 #
@@ -20,6 +21,8 @@ set(REVET_SQLITE_ENGINE "" CACHE STRING "SQLite engine: sqlite, libsql or turso 
 set(REVET_SQLITE_ENGINE_DIR "" CACHE PATH "Prefix of the libsql or turso build (lib/, include/)")
 set(REVET_SQLITE_ENGINE_LINK "" CACHE STRING "Extra libraries the SQLite engine needs")
 set(REVET_SQLITE_ENGINES sqlite libsql turso)
+option(REVET_SQLITE_SYSTEM "Engine sqlite: link the system libsqlite3 instead of the bundled build" OFF)
+include(${CMAKE_CURRENT_LIST_DIR}/sqlite_bundled.cmake)
 
 function(revet_sqlite_engine toml)
     if(TARGET revet_sqlite)
@@ -48,7 +51,13 @@ function(revet_sqlite_engine toml)
     add_library(revet_sqlite INTERFACE)
     target_compile_definitions(revet_sqlite INTERFACE REVET_SQLITE_ENGINE="${engine}")
 
-    if(engine STREQUAL "sqlite")
+    if(engine STREQUAL "sqlite" AND NOT REVET_SQLITE_SYSTEM)
+        revet_sqlite_bundled()
+        target_link_libraries(revet_sqlite INTERFACE sqlite3_revet)
+        # db::sqlite::bundled_version(); tests/test_sqlite_driver.cpp checks the linked library is it.
+        target_compile_definitions(revet_sqlite INTERFACE REVET_SQLITE_BUNDLED="${REVET_SQLITE_VERSION_TEXT}")
+    elseif(engine STREQUAL "sqlite")
+        message(WARNING "REVET_SQLITE_SYSTEM=ON: linking the system SQLite, with its own version, options and defaults")
         find_library(SQLITE3_LIB sqlite3)
         if(NOT SQLITE3_LIB)
             message(FATAL_ERROR "SQLite3 library not found. Install with: brew install sqlite3 (macOS) or apt-get install libsqlite3-dev (Linux)")

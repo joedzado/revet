@@ -301,6 +301,12 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     # web.hpp is about a second of parsing in every translation unit. (Adding upload.hpp,
     # htmx.hpp, db.hpp and <format> was measured and did not help.)
     target_precompile_headers(revet PRIVATE <revet/web.hpp>)
+    # Framework sources compiled into the app (cross/sanitizer builds) are self-contained and must not get
+    # the app PCH: reactor.cpp defines what web.hpp declares, and compression.cpp's zlib-ng.h clashes with
+    # the <zlib.h> inside it.
+    if(framework_impl_sources)
+        set_source_files_properties(${framework_impl_sources} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+    endif()
     if(REVET_CCACHE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(revet PRIVATE -Xclang -fno-pch-timestamp)
     endif()

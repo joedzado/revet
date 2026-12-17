@@ -37,16 +37,35 @@ auto reactor_create() noexcept -> int {
 #endif
 }
 
+// Listeners are one-shot too (EV_DISPATCH / EPOLLONESHOT): with several threads waiting on the
+// queue, only one is woken per readiness and it drains accept() before re-arming.
 auto reactor_add_listener(int ev_fd, int lfd) noexcept -> bool {
 #if defined(REVET_HAS_KQUEUE)
     struct kevent ev {};
-    EV_SET(&ev, static_cast<uintptr_t>(lfd), EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
+    EV_SET(&ev, static_cast<uintptr_t>(lfd), EVFILT_READ, EV_ADD | EV_ENABLE | EV_DISPATCH, 0, 0, nullptr);
     return ::kevent(ev_fd, &ev, 1, nullptr, 0, nullptr) == 0;
 #elif defined(REVET_HAS_EPOLL)
     epoll_event ev{};
-    ev.events = EPOLLIN;
+    ev.events = EPOLLIN | EPOLLONESHOT;
     ev.data.fd = lfd;
     return ::epoll_ctl(ev_fd, EPOLL_CTL_ADD, lfd, &ev) == 0;
+#else
+    (void)ev_fd;
+    (void)lfd;
+    return false;
+#endif
+}
+
+auto reactor_rearm_listener(int ev_fd, int lfd) noexcept -> bool {
+#ifdef REVET_HAS_KQUEUE
+    struct kevent ev{};
+    EV_SET(&ev, static_cast<uintptr_t>(lfd), EVFILT_READ, EV_ENABLE | EV_DISPATCH, 0, 0, nullptr);
+    return ::kevent(ev_fd, &ev, 1, nullptr, 0, nullptr) == 0;
+#elifdef REVET_HAS_EPOLL
+    epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ev.data.fd = lfd;
+    return ::epoll_ctl(ev_fd, EPOLL_CTL_MOD, lfd, &ev) == 0;
 #else
     (void)ev_fd;
     (void)lfd;
@@ -77,7 +96,8 @@ auto reactor_arm_oneshot(int ev_fd, int fd) noexcept -> bool {
 auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int timeout_ms) noexcept -> int {
     const std::size_t cap = max_events > 64 ? 64 : max_events;
 #if defined(REVET_HAS_KQUEUE)
-    std::array<struct kevent, 64> events{};
+    // Left uninitialized: kevent fills the first n, and only those are read.
+    std::array<struct kevent, 64> events; // NOLINT(cppcoreguidelines-pro-type-member-init)
     const timespec ts{
         .tv_sec = timeout_ms / 1000,
         .tv_nsec = static_cast<long>(timeout_ms % 1000) * 1'000'000L,
@@ -98,7 +118,7 @@ auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int time
     }
     return n;
 #elif defined(REVET_HAS_EPOLL)
-    std::array<epoll_event, 64> events{};
+    std::array<epoll_event, 64> events; // NOLINT(cppcoreguidelines-pro-type-member-init): epoll fills the first n
     const int n = ::epoll_wait(ev_fd, events.data(), static_cast<int>(cap), timeout_ms);
     if (n <= 0) {
         return n;

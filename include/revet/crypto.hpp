@@ -2,6 +2,7 @@
 #include "sanitize.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -49,8 +50,24 @@ inline auto key_required() -> bool {
 
 using Key = std::array<unsigned char, crypto_secretbox_KEYBYTES>;
 
+namespace detail {
+struct FrozenKey {
+    std::atomic<bool> set{false};
+    Key key{};
+};
+inline auto frozen_key() -> FrozenKey& {
+    static FrozenKey k;
+    return k;
+}
+} // namespace detail
+
 // Fills key from REVET_COOKIE_KEY env var, or derives from hostname as a fallback.
+// After freeze_key() (web::listen calls it) the environment is no longer read.
 inline void get_key(Key& key) {
+    if (const auto& frozen = detail::frozen_key(); frozen.set.load(std::memory_order_acquire)) {
+        key = frozen.key;
+        return;
+    }
     init();
     const char* key_env = std::getenv("REVET_COOKIE_KEY");
     if (key_env != nullptr) {
@@ -102,6 +119,22 @@ inline void get_key(Key& key) {
         });
         key = derived;
     }
+}
+
+// Resolve the key once and serve it from memory from then on. getenv() takes a process-wide lock,
+// and every cookie seal/unseal (CSRF, sessions) needs the key, so reading the environment per
+// request contends across worker threads. Also moves the hostname-fallback derivation
+// (crypto_pwhash, ~100 ms) from the first request to startup.
+inline void freeze_key() {
+    auto& frozen = detail::frozen_key();
+    if (frozen.set.load(std::memory_order_acquire)) {
+        return;
+    }
+    Key k{};
+    get_key(k);
+    frozen.key = k;
+    sodium_memzero(k.data(), k.size());
+    frozen.set.store(true, std::memory_order_release);
 }
 
 namespace detail {

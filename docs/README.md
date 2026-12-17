@@ -18,6 +18,7 @@ Topical docs that don't fit in the project README's tour.
 
 - [contributing.md](contributing.md) — dev loop, tests, conventions, release process
 - [architecture.md](architecture.md) — build + runtime pipeline, key abstractions
+- [performance.md](performance.md) — benchmarks, load tests, flame graphs, A/B runs
 
 ## Reference
 
