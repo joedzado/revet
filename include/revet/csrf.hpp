@@ -78,6 +78,37 @@ inline auto unseal_cookie(std::string_view sealed) -> std::string {
     return plain;
 }
 
+namespace detail {
+// unseal_cookie() is an AEAD open on every request through the middleware. Once web::listen has
+// frozen the key, a given sealed cookie always opens to the same token, so each thread keeps the
+// last few it opened. Entries are matched with a constant-time compare, and only cookies that
+// opened are kept. Before the key is frozen (tests, tools) nothing is cached.
+inline auto unseal_cookie_cached(std::string_view sealed) -> std::string {
+    if (sealed.empty() || sealed.size() > 256 ||
+        !web::crypto::detail::frozen_key().set.load(std::memory_order_acquire)) {
+        return unseal_cookie(sealed);
+    }
+    struct Entry {
+        std::string sealed;
+        std::string raw;
+    };
+    thread_local std::array<Entry, 4> cache{};
+    thread_local std::size_t next = 0;
+    for (const auto& e : cache) {
+        if (e.sealed.size() == sealed.size() && web::crypto::secure_eq(e.sealed, sealed)) {
+            return e.raw;
+        }
+    }
+    std::string raw = unseal_cookie(sealed);
+    if (!raw.empty()) {
+        auto& e = cache.at(next++ % cache.size());
+        e.sealed.assign(sealed);
+        e.raw = raw;
+    }
+    return raw;
+}
+} // namespace detail
+
 struct CsrfToken {
     std::string value;
 };
@@ -103,7 +134,7 @@ inline auto token_from(const Request& req) -> std::string {
     if (!req.csrf_token.empty()) {
         return req.csrf_token;
     }
-    return unseal_cookie(req.cookies.get_view(k_cookie_name));
+    return detail::unseal_cookie_cached(req.cookies.get_view(k_cookie_name));
 }
 
 inline auto field(const Request& req) -> html::Node {
@@ -143,7 +174,7 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
         return next();
     }
     const std::string_view sealed_in = req.cookies.get_view(k_cookie_name);
-    std::string raw_token = unseal_cookie(sealed_in);
+    std::string raw_token = detail::unseal_cookie_cached(sealed_in);
     const bool need_rotate = raw_token.empty();
 
     if (need_rotate) {
@@ -152,9 +183,12 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
 
     // Store the *raw* token in context and on the request (so async handlers
     // that resume on another I/O thread can still read a freshly minted token).
-    auto& ctx = Context::current();
-    ctx.states[typeid(CsrfToken)] = CsrfToken{.value = raw_token};
+    // The local is moved into the context; a freshly minted token is kept for the cookie below.
+    const std::string minted = need_rotate ? raw_token : std::string{};
     req.csrf_token = raw_token;
+    auto& ctx = Context::current();
+    ctx.states[typeid(CsrfToken)] = CsrfToken{.value = std::move(raw_token)};
+    const std::string_view token = req.csrf_token;
 
     // Validate for state-changing methods.
     if (req.method == Method::POST || req.method == Method::PUT || req.method == Method::PATCH ||
@@ -170,7 +204,7 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
         //     so this is always a forgery.
         //  2. Provided token doesn't equal the unsealed raw token,
         //     constant-time compared.
-        if (need_rotate || provided.empty() || !web::crypto::secure_eq(provided, raw_token)) {
+        if (need_rotate || provided.empty() || !web::crypto::secure_eq(provided, token)) {
             log::warn("CSRF: token mismatch for {}", std::string(req.path));
             Response resp = to_response(std::string(status::forbidden.text));
             resp.status = status::forbidden;
@@ -183,7 +217,7 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
     // Set (or refresh) the sealed cookie if we minted a new token or the
     // existing cookie was unparseable.
     if (need_rotate) {
-        resp.cookies[k_cookie_name] = seal_cookie(raw_token);
+        resp.cookies[k_cookie_name] = seal_cookie(minted);
     }
 
     return resp;

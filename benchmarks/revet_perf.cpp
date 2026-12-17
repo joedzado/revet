@@ -26,6 +26,7 @@
 #include <revet/page.hpp>
 #include <revet/rate_limit.hpp>
 #include <revet/sanitize.hpp>
+#include <revet/security.hpp>
 #include <revet/svg.hpp>
 #include <revet/time.hpp>
 #include <revet/ui.hpp>
@@ -40,6 +41,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
+
+#include "perf_e2e.hpp"
+#include "perf_flame.hpp"
 
 namespace {
 
@@ -216,6 +220,31 @@ struct Fixtures {
                                "HX-Current-URL: https://example.dzado.net/users/42\r\n"
                                "Cookie: session=abc123def456; theme=dark; _csrf=deadbeef0123456789\r\n"
                                "\r\n";
+    // What Chrome sends for a same-origin htmx request behind a proxy.
+    std::string raw_browser_req =
+        "GET /notes/42?tab=history HTTP/1.1\r\n"
+        "Host: app.dzado.net\r\n"
+        "Connection: keep-alive\r\n"
+        "sec-ch-ua: \"Chromium\";v=\"130\", \"Google Chrome\";v=\"130\", \"Not?A_Brand\";v=\"99\"\r\n"
+        "HX-Request: true\r\n"
+        "HX-Current-URL: https://app.dzado.net/notes\r\n"
+        "HX-Target: main\r\n"
+        "sec-ch-ua-mobile: ?0\r\n"
+        "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/130.0.0.0 Safari/537.36\r\n"
+        "sec-ch-ua-platform: \"macOS\"\r\n"
+        "Accept: */*\r\n"
+        "Sec-Fetch-Site: same-origin\r\n"
+        "Sec-Fetch-Mode: cors\r\n"
+        "Sec-Fetch-Dest: empty\r\n"
+        "Referer: https://app.dzado.net/notes\r\n"
+        "Accept-Encoding: gzip, deflate, br, zstd\r\n"
+        "Accept-Language: en-US,en;q=0.9\r\n"
+        "X-Forwarded-For: 192.168.68.50\r\n"
+        "X-Forwarded-Proto: https\r\n"
+        "Cookie: revet_session=Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFy; "
+        "revet_csrf=YmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4; theme=dark\r\n"
+        "\r\n";
     std::string multipart_boundary = "----RevetBoundary7MA4YWxkTrZu0gW";
     std::string multipart_body;
     std::vector<std::string> route_patterns = {
@@ -318,6 +347,7 @@ struct Fixtures {
         encrypted_1k = web::crypto::encrypt(clean_1k);
         csrf_token = web::csrf::generate_token();
         csrf_sealed = web::csrf::seal_cookie(csrf_token);
+        web::crypto::freeze_key(); // as web::listen does
 
         valid_form.data["name"] = "Alice Smith";
         valid_form.data["email"] = "alice.smith@example.com";
@@ -354,6 +384,11 @@ struct Fixtures {
         }
 
         sqlite_path = std::format("/tmp/revet_perf_db_{}.db", ::getpid());
+        // REVET_PERF_SQLITE_PRAGMAS="PRAGMA mmap_size=268435456;" tries connection settings A/B.
+        if (const char* pragmas = std::getenv("REVET_PERF_SQLITE_PRAGMAS"); pragmas != nullptr) {
+            db::sqlite::on_open(
+                [p = std::string(pragmas)](sqlite3* c) { sqlite3_exec(c, p.c_str(), nullptr, nullptr, nullptr); });
+        }
         sqlite_pool = std::make_unique<db::sqlite::Pool>(sqlite_path, 1);
         {
             db::sqlite::Handle<db::Write> h(*sqlite_pool);
@@ -362,6 +397,20 @@ struct Fixtures {
                 h.exec("INSERT INTO items (id, name, score, active) VALUES (?, ?, ?, ?)", i, "item-name-value",
                        12.345 + static_cast<double>(i), i % 2);
             }
+            // A typical app table: 5k rows, secondary index, a child table.
+            h.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE, name TEXT, created TEXT)");
+            h.exec("CREATE TABLE events (id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT, amount REAL)");
+            h.exec("CREATE INDEX events_user ON events(user_id)");
+            db::sqlite::Transaction tx(h);
+            for (int i = 0; i < 5000; ++i) {
+                h.exec("INSERT INTO users (id, email, name, created) VALUES (?, ?, ?, ?)", i,
+                       std::format("user{}@example.com", i), std::format("User {}", i), "2026-12-01T10:00:00Z");
+                for (int j = 0; j < 4; ++j) {
+                    h.exec("INSERT INTO events (user_id, kind, amount) VALUES (?, ?, ?)", i, j % 2 ? "buy" : "view",
+                           static_cast<double>(j) * 1.5);
+                }
+            }
+            tx.commit();
         }
 
         limiter = web::rate_limit::Limiter::make({.burst = 1'000'000.0, .per_second = 1'000'000.0});
@@ -641,6 +690,27 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                          static const auto t = web::rate_limit::Clock::now();
                          do_not_optimize(fx.limiter->take("10.0.0.17", t));
                      }});
+    cases.push_back({"mw_security_headers", [&] {
+                         static const web::Middleware mw = web::security::middleware();
+                         static const web::Request req;
+                         static const web::Next next = [] { return web::Response{.body = "ok"}; };
+                         do_not_optimize(mw(req, next));
+                     }});
+    cases.push_back({"mw_csrf_get valid-cookie", [&] {
+                         static const web::Request req = [&] {
+                             web::Request r;
+                             r.path = web::Url(std::string("/page"));
+                             r.cookies.data[std::string(web::csrf::k_cookie_name)] = fx.csrf_sealed;
+                             return r;
+                         }();
+                         static const web::Next next = [] { return web::Response{.body = "ok"}; };
+                         web::Context::current().reset();
+                         do_not_optimize(web::csrf::middleware(req, next));
+                     }});
+    cases.push_back({"http_parse_request browser", [&] {
+                         std::string pref = fx.raw_browser_req;
+                         do_not_optimize(web::parse_request(-1, nullptr, &pref));
+                     }});
     cases.push_back({"csrf_seal_unseal", [&] {
                          const auto s = web::csrf::seal_cookie(fx.csrf_token);
                          do_not_optimize(web::csrf::unseal_cookie(s));
@@ -697,6 +767,38 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                          do_not_optimize(p4);
                          do_not_optimize(p5);
                          do_not_optimize(p6);
+                     }});
+    cases.push_back({"db_sqlite_point_lookup", [&] {
+                         static int k = 0;
+                         db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         const auto rows = h.query_as<std::int64_t, std::string, std::string>(
+                             "SELECT id, email, name FROM users WHERE id = ?", (k++ * 7919) % 5000);
+                         do_not_optimize(rows.size());
+                     }});
+    cases.push_back({"db_sqlite_10_queries_per_req", [&] {
+                         // A page that issues several small queries (user, counts, lists), as real apps do.
+                         static int k = 0;
+                         db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         for (int q = 0; q < 10; ++q) {
+                             const int id = (k++ * 7919) % 5000;
+                             if (q % 2 == 0) {
+                                 do_not_optimize(h.scalar<std::int64_t>(
+                                     "SELECT count(*) FROM events WHERE user_id = ? AND kind = 'buy'", id));
+                             } else {
+                                 do_not_optimize(h.query("SELECT email, name FROM users WHERE email = ?",
+                                                         std::format("user{}@example.com", id))
+                                                     .size());
+                             }
+                         }
+                     }});
+    cases.push_back({"db_sqlite_insert_txn 20", [&] {
+                         db::sqlite::Handle<db::Write> h(*fx.sqlite_pool);
+                         db::sqlite::Transaction tx(h);
+                         for (int i = 0; i < 20; ++i) {
+                             h.exec("INSERT INTO events (user_id, kind, amount) VALUES (?, ?, ?)", i, "bench", 1.0);
+                         }
+                         h.exec("DELETE FROM events WHERE kind = 'bench'");
+                         tx.commit();
                      }});
     cases.push_back({"db_sqlite_select 50-row", [&] {
                          db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
@@ -790,6 +892,62 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
     cases.push_back({"html_classes 5", [&] {
                          do_not_optimize(html::classes("card", "shadow-lg", "p-4", "rounded-xl", "bg-white").str);
                      }});
+
+    // ── End-to-end HTTP over loopback (forked server, started on first use) ──
+    struct E2E {
+        revet_perf::e2e::ServerProc server;
+        std::optional<revet_perf::e2e::Client> client;
+        revet_perf::e2e::Session session;
+        std::string get_plain_bare, get_plain_app, get_page_app, get_page_app_gz, get_json_app, get_params_app, get_404,
+            get_plain_app_close, post_form_app;
+        auto ok() -> bool {
+            if (client) {
+                return true;
+            }
+            if (!server.start()) {
+                std::println(stderr, "e2e: server failed to start");
+                std::exit(1);
+            }
+            namespace e = revet_perf::e2e;
+            auto s = e::make_session(server.port());
+            if (!s) {
+                std::println(stderr, "e2e: could not get CSRF session");
+                std::exit(1);
+            }
+            session = std::move(*s);
+            get_plain_bare = e::get_req("/bare/plain");
+            get_plain_app = e::get_req("/app/plain", false, session.cookie);
+            get_page_app = e::get_req("/app/page", false, session.cookie);
+            get_page_app_gz = e::get_req("/app/page", true, session.cookie);
+            get_json_app = e::get_req("/app/json", true, session.cookie);
+            get_params_app = e::get_req("/app/users/42/posts/7", false, session.cookie);
+            get_404 = e::get_req("/nope/not/here");
+            get_plain_app_close = get_plain_app;
+            get_plain_app_close.replace(get_plain_app_close.find("keep-alive"), 10, "close");
+            post_form_app = e::post_req("/app/form", "name=Alice+Smith&email=alice%40example.com&note=hello+world",
+                                        session.cookie, session.token);
+            client.emplace(server.port());
+            return true;
+        }
+        void hit(const std::string& req, int want) {
+            (void)ok();
+            const int st = client->roundtrip(req);
+            if (st != want) {
+                std::println(stderr, "e2e: expected {} got {}", want, st);
+                std::exit(1);
+            }
+        }
+    };
+    static E2E e2e;
+    cases.push_back({"e2e_rtt bare/plain", [&] { e2e.hit(e2e.get_plain_bare, 200); }});
+    cases.push_back({"e2e_rtt app/plain", [&] { e2e.hit(e2e.get_plain_app, 200); }});
+    cases.push_back({"e2e_rtt app/params", [&] { e2e.hit(e2e.get_params_app, 200); }});
+    cases.push_back({"e2e_rtt app/json gz", [&] { e2e.hit(e2e.get_json_app, 200); }});
+    cases.push_back({"e2e_rtt app/page", [&] { e2e.hit(e2e.get_page_app, 200); }});
+    cases.push_back({"e2e_rtt app/page gz", [&] { e2e.hit(e2e.get_page_app_gz, 200); }});
+    cases.push_back({"e2e_rtt app/post form", [&] { e2e.hit(e2e.post_form_app, 200); }});
+    cases.push_back({"e2e_rtt 404", [&] { e2e.hit(e2e.get_404, 404); }});
+    cases.push_back({"e2e_conn_close app/plain", [&] { e2e.hit(e2e.get_plain_app_close, 200); }});
     return cases;
 }
 
@@ -866,6 +1024,8 @@ auto load_snapshot(const std::filesystem::path& path) -> std::optional<std::vect
     }
 }
 
+double g_min_delta_pct = 5.0;
+
 auto print_compare(std::string_view base_name, const std::vector<Stats>& base, std::string_view cand_name,
                    const std::vector<Stats>& cand) -> int {
     struct Row {
@@ -887,10 +1047,12 @@ auto print_compare(std::string_view base_name, const std::vector<Stats>& base, s
         const auto& c = *it;
         const double speedup = c.mean_ns > 0.0 ? b.mean_ns / c.mean_ns : 0.0;
         const double delta = b.mean_ns > 0.0 ? (c.mean_ns - b.mean_ns) / b.mean_ns * 100.0 : 0.0;
+        // Significant only when the 95% CIs don't overlap AND the change clears the noise floor:
+        // within-run CIs ignore between-run drift (frequency, other load), which is often 5%+.
         std::string sig = "~";
-        if (c.high_ns < b.low_ns) {
+        if (c.high_ns < b.low_ns && -delta >= g_min_delta_pct) {
             sig = "✅";
-        } else if (c.low_ns > b.high_ns) {
+        } else if (c.low_ns > b.high_ns && delta >= g_min_delta_pct) {
             sig = "❌";
         }
         rows.push_back({b.name, fmt_ns(b.mean_ns), fmt_ns(c.mean_ns), std::format("{:.2f}x", speedup),
@@ -944,6 +1106,157 @@ auto run_benchmarks(std::span<const BenchCase> suite, std::string_view filter, s
     return out;
 }
 
+// Starts a sampling profiler attached to `pid` for `seconds`; returns the profiler's pid.
+// macOS: `sample` (text call graph) or `xctrace` (Instruments .trace). Linux: `perf record -g`.
+auto spawn_profiler(pid_t pid, int seconds, const std::filesystem::path& out_path, bool use_xctrace) -> pid_t {
+    std::error_code ec;
+    std::filesystem::create_directories(out_path.parent_path(), ec);
+    std::string pid_str = std::to_string(pid);
+    std::string sec_str = std::to_string(seconds);
+    std::string out_str = out_path.string();
+
+    std::fflush(stdout); // the child must not re-emit our buffered output
+    const pid_t profiler = ::fork();
+    if (profiler != 0) {
+        return profiler;
+    }
+    // Profiler chatter would interleave with benchmark output.
+    if (std::FILE* f = std::freopen("/dev/null", "w", stdout); f == nullptr) {
+        _exit(127);
+    }
+#ifdef __APPLE__
+    if (use_xctrace) {
+        std::string limit = sec_str + "s";
+        std::array<char*, 12> argv = {
+            const_cast<char*>("xcrun"),
+            const_cast<char*>("xctrace"),
+            const_cast<char*>("record"),
+            const_cast<char*>("--template"),
+            const_cast<char*>("Time Profiler"),
+            const_cast<char*>("--attach"),
+            pid_str.data(),
+            const_cast<char*>("--time-limit"),
+            limit.data(),
+            const_cast<char*>("--output"),
+            out_str.data(),
+            nullptr,
+        };
+        ::execvp("xcrun", argv.data());
+    } else {
+        // -mayDie: keep going if the target exits; 1 ms interval is the default.
+        std::array<char*, 7> argv = {
+            const_cast<char*>("sample"), pid_str.data(), sec_str.data(), const_cast<char*>("-mayDie"),
+            const_cast<char*>("-f"),     out_str.data(), nullptr,
+        };
+        ::execvp("sample", argv.data());
+    }
+#else
+    (void)use_xctrace;
+    std::array<char*, 13> perf_argv = {
+        const_cast<char*>("perf"),
+        const_cast<char*>("record"),
+        const_cast<char*>("-F"),
+        const_cast<char*>("999"),
+        const_cast<char*>("-g"),
+        const_cast<char*>("-p"),
+        pid_str.data(),
+        const_cast<char*>("-o"),
+        out_str.data(),
+        const_cast<char*>("--"),
+        const_cast<char*>("sleep"),
+        sec_str.data(),
+        nullptr,
+    };
+    ::execvp("perf", perf_argv.data());
+#endif
+    _exit(127);
+}
+
+auto wait_profiler(pid_t profiler) -> int {
+    int status = 0;
+    ::waitpid(profiler, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+}
+
+auto read_file(const std::filesystem::path& p) -> std::optional<std::string> {
+    std::ifstream in(p, std::ios::binary);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+auto write_file(const std::filesystem::path& p, std::string_view data) -> bool {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    out << data;
+    return static_cast<bool>(out);
+}
+
+// Profiler output (sample text / perf.data / perf script / folded) -> folded stacks.
+auto fold_any(const std::filesystem::path& in) -> revet_perf::flame::Folded {
+    namespace fl = revet_perf::flame;
+#ifndef __APPLE__
+    if (in.extension() == ".data") {
+        const std::string cmd = std::format("perf script -i '{}' 2>/dev/null", in.string());
+        std::string text;
+        if (std::FILE* p = ::popen(cmd.c_str(), "r"); p != nullptr) {
+            std::array<char, 65536> buf{};
+            std::size_t n = 0;
+            while ((n = std::fread(buf.data(), 1, buf.size(), p)) > 0) {
+                text.append(buf.data(), n);
+            }
+            ::pclose(p);
+        }
+        return fl::fold_perf_script(text);
+    }
+#endif
+    const auto text = read_file(in);
+    if (!text) {
+        return {};
+    }
+    if (text->contains("Call graph:")) {
+        return fl::fold_sample(*text);
+    }
+    auto folded = fl::load_folded(*text);
+    if (!folded.empty()) {
+        return folded;
+    }
+    return fl::fold_perf_script(*text);
+}
+
+// Folded stacks -> <out>.svg + <out>.folded, and a self-time table on stdout.
+bool g_keep_idle = false;
+
+auto emit_flame(const revet_perf::flame::Folded& raw, const std::filesystem::path& svg_out, std::string_view title,
+                std::size_t top) -> int {
+    namespace fl = revet_perf::flame;
+    const auto folded = g_keep_idle ? raw : fl::drop_idle(raw);
+    if (folded.empty()) {
+        std::println(stderr, "No stacks collected (is the profiler allowed to attach?)");
+        return 1;
+    }
+    auto folded_path = svg_out;
+    folded_path.replace_extension(".folded");
+    if (!write_file(svg_out, fl::render_flame_svg(folded, title)) ||
+        !write_file(folded_path, fl::to_folded_text(folded))) {
+        std::println(stderr, "Failed to write {}", svg_out.string());
+        return 1;
+    }
+    const auto [rows, total] = fl::top_frames(folded, top);
+    std::println("Flame graph: {}\nFolded:      {}\n", svg_out.string(), folded_path.string());
+    std::println("{:>7} {:>7}  {}", "self%", "total%", "frame");
+    for (const auto& r : rows) {
+        const double sp = 100.0 * static_cast<double>(r.self) / static_cast<double>(std::max<std::uint64_t>(total, 1));
+        const double tp = 100.0 * static_cast<double>(r.total) / static_cast<double>(std::max<std::uint64_t>(total, 1));
+        std::println("{:>6.2f}% {:>6.2f}%  {}", sp, tp, r.name.size() > 140 ? r.name.substr(0, 140) + ".." : r.name);
+    }
+    return 0;
+}
+
 auto run_profile(std::span<const BenchCase> suite, std::string_view filter, int seconds,
                  const std::filesystem::path& out_path, bool use_xctrace) -> int {
     std::vector<const BenchCase*> selected;
@@ -956,74 +1269,15 @@ auto run_profile(std::span<const BenchCase> suite, std::string_view filter, int 
         std::println(stderr, "No benchmark matches filter '{}'", filter);
         return 1;
     }
-
-    std::error_code ec;
-    std::filesystem::create_directories(out_path.parent_path(), ec);
-    std::string pid_str = std::to_string(::getpid());
-    std::string sec_str = std::to_string(seconds);
-    std::string out_str = out_path.string();
-
-    const pid_t profiler = ::fork();
+    // Warm (and, for e2e cases, start the server) before attaching.
+    for (const auto* bc : selected) {
+        bc->fn();
+    }
+    const pid_t profiler = spawn_profiler(::getpid(), seconds, out_path, use_xctrace);
     if (profiler < 0) {
         std::println(stderr, "fork() failed");
         return 1;
     }
-    if (profiler == 0) {
-#ifdef __APPLE__
-        if (use_xctrace) {
-            std::string limit = sec_str + "s";
-            std::array<char*, 10> argv = {
-                const_cast<char*>("xcrun"),
-                const_cast<char*>("xctrace"),
-                const_cast<char*>("record"),
-                const_cast<char*>("--template"),
-                const_cast<char*>("Time Profiler"),
-                const_cast<char*>("--attach"),
-                pid_str.data(),
-                const_cast<char*>("--time-limit"),
-                limit.data(),
-                nullptr,
-            };
-            ::execvp("xcrun", argv.data());
-        } else {
-            std::array<char*, 6> argv = {
-                const_cast<char*>("sample"), pid_str.data(), sec_str.data(),
-                const_cast<char*>("-f"),     out_str.data(), nullptr,
-            };
-            ::execvp("sample", argv.data());
-        }
-#else
-        (void)use_xctrace;
-        std::array<char*, 9> argv = {
-            const_cast<char*>("perf"),
-            const_cast<char*>("record"),
-            const_cast<char*>("-g"),
-            const_cast<char*>("-p"),
-            pid_str.data(),
-            const_cast<char*>("-o"),
-            out_str.data(),
-            const_cast<char*>("--"),
-            const_cast<char*>("sleep"),
-        };
-        (void)argv;
-        std::array<char*, 11> perf_argv = {
-            const_cast<char*>("perf"),
-            const_cast<char*>("record"),
-            const_cast<char*>("-g"),
-            const_cast<char*>("-p"),
-            pid_str.data(),
-            const_cast<char*>("-o"),
-            out_str.data(),
-            const_cast<char*>("--"),
-            const_cast<char*>("sleep"),
-            sec_str.data(),
-            nullptr,
-        };
-        ::execvp("perf", perf_argv.data());
-#endif
-        _exit(127);
-    }
-
     const auto deadline = Clock::now() + std::chrono::seconds(seconds) + std::chrono::milliseconds(300);
     std::uint64_t loops = 0;
     while (Clock::now() < deadline) {
@@ -1032,20 +1286,124 @@ auto run_profile(std::span<const BenchCase> suite, std::string_view filter, int 
         }
         ++loops;
     }
+    const int rc = wait_profiler(profiler);
+    std::println("Profiled {} benchmark(s) ({} loops) -> {}", selected.size(), loops, out_path.string());
+    return rc;
+}
 
-    int status = 0;
-    ::waitpid(profiler, &status, 0);
-    std::println("Profiled {} benchmark(s) ({} loops) -> {}", selected.size(), loops, out_str);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+auto native_profile_path(const std::filesystem::path& dir, std::string_view stem) -> std::filesystem::path {
+#ifdef __APPLE__
+    return dir / (std::string(stem) + ".sample.txt");
+#else
+    return dir / (std::string(stem) + ".perf.data");
+#endif
+}
+
+struct LoadOpts {
+    std::string path = "/app/page";
+    int conns = 16;
+    double seconds = 5;
+    bool gzip = true;
+    bool post = false;
+    bool close = false;
+    int server_threads = 0;
+    std::string flame_out; // non-empty: profile the server during the run
+    std::string save;      // non-empty: save as snapshot for `compare`
+};
+
+auto run_load_cmd(const LoadOpts& o, const std::filesystem::path& perf_dir) -> int {
+    namespace e = revet_perf::e2e;
+    e::ServerProc server;
+    if (!server.start(o.server_threads)) {
+        std::println(stderr, "server failed to start");
+        return 1;
+    }
+    const auto session = e::make_session(server.port());
+    if (!session) {
+        std::println(stderr, "could not get CSRF session");
+        return 1;
+    }
+    std::string req = o.post ? e::post_req(o.path, "name=Alice+Smith&email=alice%40example.com&note=hello+world",
+                                           session->cookie, session->token)
+                             : e::get_req(o.path, o.gzip, session->cookie);
+    if (o.close) {
+        req.replace(req.find("keep-alive"), 10, "close");
+    }
+    {
+        e::Client probe(server.port());
+        const int st = probe.roundtrip(req);
+        if (st < 200 || st >= 400) {
+            std::println(stderr, "{} {} -> HTTP {}", o.post ? "POST" : "GET", o.path, st);
+            return 1;
+        }
+        std::println("{} {}  ({} B body{}), {} conns, {:.0f}s, server pid {}", o.post ? "POST" : "GET", o.path,
+                     probe.last_body().size(), probe.last_header("content-encoding") == "gzip" ? ", gzip" : "", o.conns,
+                     o.seconds, server.pid());
+    }
+    if (o.close) {
+        std::println("  note: --close leaves a TIME_WAIT socket per request; loopback has ~16k ephemeral ports,\n"
+                     "        so keep runs short (rate x seconds < ~10k) and space them ~30s apart.");
+    }
+    // Warmup
+    (void)e::run_load(server.port(), req, o.conns, o.close ? 0.1 : 0.5);
+
+    pid_t profiler = -1;
+    const auto raw_path = native_profile_path(perf_dir, "load");
+    if (!o.flame_out.empty()) {
+        profiler = spawn_profiler(server.pid(), static_cast<int>(o.seconds), raw_path, false);
+    }
+    const auto r = e::run_load(server.port(), req, o.conns, o.seconds);
+    std::println("  {:>10.0f} req/s   ok {}  err {}", r.rps, r.ok, r.errors);
+    std::println("  latency us: mean {:.1f}  p50 {:.1f}  p90 {:.1f}  p99 {:.1f}  p99.9 {:.1f}  max {:.1f}", r.mean_us,
+                 r.p50_us, r.p90_us, r.p99_us, r.p999_us, r.max_us);
+    int rc = 0;
+    if (profiler > 0) {
+        (void)wait_profiler(profiler);
+        rc = emit_flame(fold_any(raw_path), o.flame_out,
+                        std::format("revet server: {} {} c={}", o.post ? "POST" : "GET", o.path, o.conns), 30);
+    }
+    if (!o.save.empty()) {
+        const std::string tag = std::format("{} {} c={}", o.post ? "POST" : "GET", o.path, o.conns);
+        auto stat = [&](std::string n, double ns) -> Stats {
+            return Stats{
+                .name = std::move(n), .mean_ns = ns, .median_ns = ns, .low_ns = ns, .high_ns = ns, .samples = 1};
+        };
+        std::vector<Stats> st{stat("load ns/req " + tag, 1e9 / std::max(r.rps, 1.0)),
+                              stat("load p50 " + tag, r.p50_us * 1000), stat("load p99 " + tag, r.p99_us * 1000)};
+        const auto p = perf_dir / (o.save + ".json");
+        // Merge into an existing snapshot so several load runs can share one name.
+        if (auto prev = load_snapshot(p)) {
+            for (auto& s : *prev) {
+                if (std::ranges::none_of(st, [&](const Stats& n) { return n.name == s.name; })) {
+                    st.push_back(std::move(s));
+                }
+            }
+        }
+        (void)save_snapshot(p, o.save, st);
+        std::println("Saved {}", p.string());
+    }
+    server.stop();
+    return rc;
 }
 
 void print_usage() {
-    std::println("Usage:\n"
-                 "  revet_perf list\n"
-                 "  revet_perf save <name> [--filter <substr>] [--samples N] [--dir <path>]\n"
-                 "  revet_perf compare <base> <cand> [--dir <path>]\n"
-                 "  revet_perf run <base> [--name <cand>] [--filter <substr>] [--samples N] [--dir <path>]\n"
-                 "  revet_perf profile <filter> [--seconds N] [--out <path>] [--xctrace]");
+    std::println(
+        "Usage:\n"
+        "  revet_perf list\n"
+        "  revet_perf save <name> [--filter <substr>] [--samples N] [--dir <path>]\n"
+        "  revet_perf compare <base> <cand> [--dir <path>] [--min-delta PCT (default 5)]\n"
+        "  revet_perf run <base> [--name <cand>] [--filter <substr>] [--samples N] [--dir <path>]\n"
+        "  revet_perf profile <filter> [--seconds N] [--out <path>] [--xctrace]\n"
+        "  revet_perf flame <filter> [--seconds N] [--out <file.svg>] [--top N]   bench -> flame graph\n"
+        "  revet_perf flame --pid <pid> [--seconds N] [--out <file.svg>]        any running process (a Revet app)\n"
+        "  revet_perf fold <sample.txt|perf.data|perf-script.txt|x.folded> [--out <file.svg>]\n"
+        "    (flame/fold/load --flame drop idle thread waits; --idle keeps them)\n"
+        "  revet_perf load [--path /app/page] [--conns N] [--seconds S] [--no-gzip] [--post] [--close]\n"
+        "                  [--server-threads N] [--flame <file.svg>] [--save <name>]\n"
+        "\n"
+        "e2e_* benchmarks and `load` run a real web::listen() server in a child process on loopback.\n"
+        "Routes: /bare/{{plain,page,json,users/:id/posts/:pid,form}} (no middleware) and the same under /app\n"
+        "with security + CSRF middleware.");
 }
 
 } // namespace
@@ -1065,6 +1423,9 @@ auto main(int argc, char** argv) -> int {
     int seconds = 5;
     std::filesystem::path profile_out;
     bool use_xctrace = false;
+    std::size_t top = 30;
+    pid_t attach_pid = -1;
+    LoadOpts lo;
 
     std::vector<std::string_view> pos;
     for (std::size_t i = 2; i < args.size(); ++i) {
@@ -1083,6 +1444,30 @@ auto main(int argc, char** argv) -> int {
             profile_out = args[++i];
         } else if (a == "--xctrace") {
             use_xctrace = true;
+        } else if (a == "--min-delta" && i + 1 < args.size()) {
+            g_min_delta_pct = std::stod(args[++i]);
+        } else if (a == "--idle") {
+            g_keep_idle = true;
+        } else if (a == "--top" && i + 1 < args.size()) {
+            top = std::stoull(args[++i]);
+        } else if (a == "--pid" && i + 1 < args.size()) {
+            attach_pid = static_cast<pid_t>(std::stoi(args[++i]));
+        } else if (a == "--path" && i + 1 < args.size()) {
+            lo.path = args[++i];
+        } else if (a == "--conns" && i + 1 < args.size()) {
+            lo.conns = std::max(1, std::stoi(args[++i]));
+        } else if (a == "--no-gzip") {
+            lo.gzip = false;
+        } else if (a == "--post") {
+            lo.post = true;
+        } else if (a == "--close") {
+            lo.close = true;
+        } else if (a == "--server-threads" && i + 1 < args.size()) {
+            lo.server_threads = std::stoi(args[++i]);
+        } else if (a == "--flame" && i + 1 < args.size()) {
+            lo.flame_out = args[++i];
+        } else if (a == "--save" && i + 1 < args.size()) {
+            lo.save = args[++i];
         } else {
             pos.push_back(a);
         }
@@ -1102,8 +1487,49 @@ auto main(int argc, char** argv) -> int {
         return print_compare(pos[0], *base, pos[1], *cand);
     }
 
+    if (cmd == "fold") {
+        if (pos.empty()) {
+            print_usage();
+            return 1;
+        }
+        const std::filesystem::path in(pos[0]);
+        auto out = profile_out.empty() ? std::filesystem::path(in).replace_extension(".svg") : profile_out;
+        return emit_flame(fold_any(in), out, in.filename().string(), top);
+    }
+
+    if (cmd == "load") {
+        lo.seconds = seconds;
+        if (lo.post && lo.path == "/app/page") {
+            lo.path = "/app/form";
+        }
+        return run_load_cmd(lo, perf_dir);
+    }
+
+    if (cmd == "flame" && attach_pid > 0) {
+        const auto raw = native_profile_path(perf_dir, std::format("pid{}", attach_pid));
+        const pid_t prof = spawn_profiler(attach_pid, seconds, raw, false);
+        if (prof < 0 || wait_profiler(prof) != 0) {
+            std::println(stderr, "profiler failed");
+            return 1;
+        }
+        const auto out = profile_out.empty() ? perf_dir / std::format("pid{}.svg", attach_pid) : profile_out;
+        return emit_flame(fold_any(raw), out, std::format("pid {} ({}s)", attach_pid, seconds), top);
+    }
+
     Fixtures fx;
     const auto suite = build_suite(fx);
+
+    if (cmd == "flame") {
+        const std::string_view ffilter = pos.empty() ? std::string_view(filter) : pos[0];
+        const auto raw = native_profile_path(perf_dir, "flame");
+        if (const int rc = run_profile(suite, ffilter, seconds, raw, false); rc != 0) {
+            return rc;
+        }
+        std::string stem(ffilter.empty() ? "all" : ffilter);
+        std::ranges::replace_if(stem, [](char c) { return c == ' ' || c == '/'; }, '_');
+        const auto out = profile_out.empty() ? perf_dir / ("flame-" + stem + ".svg") : profile_out;
+        return emit_flame(fold_any(raw), out, std::format("revet_perf: {}", ffilter.empty() ? "all" : ffilter), top);
+    }
 
     if (cmd == "list") {
         for (const auto& bc : suite) {

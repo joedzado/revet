@@ -1,5 +1,5 @@
 # Vendored third-party dependencies (see vendor/README.md for versions).
-# Provides: ctre::ctre, simdjson::simdjson, libsodium::libsodium.
+# Provides: ctre::ctre, simdjson::simdjson, libsodium::libsodium, and zlibng::zlibng (unless REVET_ZLIB_NG=OFF).
 # Include after CMAKE_CXX_STANDARD is set. Requires a C toolchain for libsodium.
 
 set(REVET_VENDOR_DIR "${CMAKE_CURRENT_LIST_DIR}/../vendor")
@@ -15,6 +15,8 @@ if(NOT DEFINED REVET_PREBUILT_DIR)
     get_filename_component(REVET_PREBUILT_DIR "${CMAKE_CURRENT_LIST_DIR}/../prebuilt" ABSOLUTE)
 endif()
 set(REVET_USE_PREBUILT OFF)
+# zlib-ng: HTTP gzip 1.6-2.8x faster than system zlib at the level Revet uses (revet_perf gzip_*).
+option(REVET_ZLIB_NG "Build and use vendored zlib-ng for HTTP gzip" ON)
 if(NOT REVET_BUILDING_FRAMEWORK AND NOT CMAKE_CROSSCOMPILING
    AND EXISTS "${REVET_PREBUILT_DIR}/lib/libsodium.a"
    AND EXISTS "${REVET_PREBUILT_DIR}/lib/libsimdjson_vendor.a")
@@ -31,6 +33,16 @@ if(REVET_USE_PREBUILT)
     target_include_directories(libsodium_vendor SYSTEM INTERFACE "${REVET_PREBUILT_DIR}/include")
     target_link_libraries(libsodium_vendor INTERFACE "${REVET_PREBUILT_DIR}/lib/libsodium.a")
     add_library(libsodium::libsodium ALIAS libsodium_vendor)
+
+    # zlib-ng ships with prebuilt/ from framework installs that include it; older installs lack it.
+    # The prebuilt librevet_core.a was compiled against it, so it is linked whatever REVET_ZLIB_NG says.
+    if(EXISTS "${REVET_PREBUILT_DIR}/lib/libz-ng.a")
+        add_library(zlibng_vendor INTERFACE)
+        target_compile_definitions(zlibng_vendor INTERFACE REVET_HAS_ZLIB_NG=1)
+        target_include_directories(zlibng_vendor SYSTEM INTERFACE "${REVET_PREBUILT_DIR}/include")
+        target_link_libraries(zlibng_vendor INTERFACE "${REVET_PREBUILT_DIR}/lib/libz-ng.a")
+        add_library(zlibng::zlibng ALIAS zlibng_vendor)
+    endif()
 else()
     enable_language(C)  # libsodium's configure needs a C compiler
     # simdjson 5.1.1 — amalgamated single source.
@@ -65,6 +77,42 @@ else()
     target_include_directories(libsodium_vendor SYSTEM INTERFACE "${REVET_SODIUM_PREFIX}/include")
     target_link_libraries(libsodium_vendor INTERFACE "${REVET_SODIUM_PREFIX}/lib/libsodium.a")
     add_library(libsodium::libsodium ALIAS libsodium_vendor)
+
+    # zlib-ng 2.3.3 — official release tarball, native API (zng_*), static, built with its CMake.
+    if(REVET_ZLIB_NG)
+        set(REVET_ZLIBNG_PREFIX "${CMAKE_BINARY_DIR}/vendor/zlib-ng")
+        set(REVET_ZLIBNG_ARGS
+            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_INSTALL_PREFIX=${REVET_ZLIBNG_PREFIX}
+            -DCMAKE_INSTALL_LIBDIR=lib
+            -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+            -DZLIB_COMPAT=OFF
+            -DBUILD_SHARED_LIBS=OFF
+            -DBUILD_TESTING=OFF
+            -DWITH_GTEST=OFF
+            -DWITH_GZFILEOP=OFF)
+        if(CMAKE_TOOLCHAIN_FILE)
+            list(APPEND REVET_ZLIBNG_ARGS -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE})
+        endif()
+        if(APPLE AND CMAKE_OSX_SYSROOT)
+            list(APPEND REVET_ZLIBNG_ARGS -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT})
+        endif()
+        ExternalProject_Add(zlibng_build
+            URL "${REVET_VENDOR_DIR}/zlib-ng/zlib-ng-2.3.3.tar.gz"
+            URL_HASH SHA256=f9c65aa9c852eb8255b636fd9f07ce1c406f061ec19a2e7d508b318ca0c907d1
+            PREFIX "${REVET_ZLIBNG_PREFIX}"
+            CMAKE_ARGS ${REVET_ZLIBNG_ARGS}
+            BUILD_BYPRODUCTS "${REVET_ZLIBNG_PREFIX}/lib/libz-ng.a"
+        )
+        file(MAKE_DIRECTORY "${REVET_ZLIBNG_PREFIX}/include")
+        add_library(zlibng_vendor INTERFACE)
+        add_dependencies(zlibng_vendor zlibng_build)
+        target_compile_definitions(zlibng_vendor INTERFACE REVET_HAS_ZLIB_NG=1)
+        target_include_directories(zlibng_vendor SYSTEM INTERFACE "${REVET_ZLIBNG_PREFIX}/include")
+        target_link_libraries(zlibng_vendor INTERFACE "${REVET_ZLIBNG_PREFIX}/lib/libz-ng.a")
+        add_library(zlibng::zlibng ALIAS zlibng_vendor)
+    endif()
 endif()
 
 # FTXUI 7.0.3 — terminal UI (used by the revet CLI). examples/ and doc/ are not vendored.
@@ -72,16 +120,9 @@ if(REVET_BUILDING_FRAMEWORK)
     set(FTXUI_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     add_subdirectory("${REVET_VENDOR_DIR}/ftxui" "${CMAKE_BINARY_DIR}/vendor/ftxui" EXCLUDE_FROM_ALL)
 elseif(TARGET revet_core)
-    # App builds inherit optional zlib-ng acceleration and ThinLTO from vendor.cmake.
-    option(REVET_USE_ZLIB_NG "Use zlib-ng for HTTP gzip compression when available" ON)
-    if(REVET_USE_ZLIB_NG AND NOT CMAKE_CROSSCOMPILING)
-        find_path(ZLIBNG_INCLUDE_DIR zlib-ng.h HINTS /opt/homebrew/opt/zlib-ng/include /usr/local/opt/zlib-ng/include)
-        find_library(ZLIBNG_LIB NAMES z-ng HINTS /opt/homebrew/opt/zlib-ng/lib /usr/local/opt/zlib-ng/lib)
-        if(ZLIBNG_INCLUDE_DIR AND ZLIBNG_LIB)
-            target_compile_definitions(revet_core INTERFACE REVET_HAS_ZLIB_NG=1)
-            target_include_directories(revet_core SYSTEM INTERFACE ${ZLIBNG_INCLUDE_DIR})
-            target_link_libraries(revet_core INTERFACE ${ZLIBNG_LIB})
-        endif()
+    # App builds: gzip via the vendored zlib-ng (prebuilt or compiled above).
+    if(TARGET zlibng::zlibng)
+        target_link_libraries(revet_core INTERFACE zlibng::zlibng)
     endif()
     option(REVET_LTO "Enable ThinLTO for Release builds" OFF)
     if(REVET_LTO AND CMAKE_BUILD_TYPE STREQUAL "Release")

@@ -68,7 +68,7 @@ url  = "env:DATABASE_URL"   # `env:NAME` reads the value from environment
 
 | `engine` | Library | Where it comes from |
 |---|---|---|
-| `sqlite` (default) | SQLite | the system library |
+| `sqlite` (default) | SQLite 3.55, bundled | `vendor/sqlite`, built with the framework (`-DREVET_SQLITE_SYSTEM=ON`: the system library) |
 | `libsql` | [libSQL](https://github.com/tursodatabase/libsql), a fork of SQLite | `scripts/build_sqlite_engine.sh libsql` |
 | `turso` | [Turso](https://github.com/tursodatabase/turso), a rewrite of SQLite | `scripts/build_sqlite_engine.sh turso` (needs `cargo`) |
 
@@ -82,6 +82,7 @@ path   = "build/data/users.db"
 - The engines export the same symbols, so a binary links one of them: every sqlite resource in an app names the same engine. `gen_resources` rejects a mix, an unknown name, and `engine` on a postgres resource.
 - `scripts/build_sqlite_engine.sh <engine> [prefix]` fetches and builds an engine into `~/.revet/engines/<engine>` (`lib/`, and `include/sqlite3.h` for libsql). Builds look there; `REVET_SQLITE_ENGINE_DIR` (environment or `-D`) names another prefix, and `-DREVET_SQLITE_ENGINE_LINK=...` adds libraries a custom build needs.
 - `-DREVET_SQLITE_ENGINE=<engine>` overrides `revet.toml` for one build tree, to build the same app once per engine.
+- Engine `sqlite` is the bundled SQLite 3.55 with stock defaults and limits (except fast `secure_delete` and 500000 bound parameters), plus FTS3/4/5, R*Tree, math, percentile and dbstat. Every build links exactly it: `tests/test_sqlite_driver.cpp` fails on a mismatched library and the pool logs `SQLite <version> (bundled)` at startup. `-DREVET_SQLITE_SYSTEM=ON` opts into the system library instead (with a CMake warning). App builds link the copy the framework install put in `prebuilt/`. Speed: [performance.md](performance.md#sqlite).
 - Code is the same on every engine. `db::sqlite::engine()` and `db::sqlite::engine_version()` report what the binary linked.
 - Turso covers part of SQLite's SQL and C API. Run the app's tests on it before switching, and keep a file written by one engine with that engine until a round trip has been tested.
 
@@ -121,4 +122,4 @@ So `LOG_LEVEL=debug ./revet` beats `[logging] level = "info"`; `./revet --port 9
 
 - **`request_threads`** is the size of the main worker pool. One CPU core per thread is the right starting point. Going higher only helps when route handlers spend time blocked on something the OS can't tell about (rare in revet — coroutines move work to `io_threads`).
 - **`io_threads`** runs anything you `co_await`. Outbound HTTP, async DB queries, SSE detached threads. The default (4× cores) is sized for moderate fan-out; if you proxy heavily to slow upstreams, raise it. Watch for `EMFILE` (too many file descriptors) — that's the real ceiling.
-- Profile before tuning. `revet dev --profile` records a flame graph via samply.
+- Profile before tuning. `revet dev --profile` records a flame graph via samply; `revet_perf flame --pid <pid>` samples a running app with no setup ([performance.md](performance.md)).

@@ -45,6 +45,7 @@ inline auto generate_nonce() -> std::string {
     return {b64.data()};
 }
 
+// Allocation-free (runs ~7 times per response): defers to the framework's ASCII case-insensitive scan.
 inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool {
     return web::detail::has_header_ci(headers, key);
 }
@@ -62,11 +63,24 @@ inline auto current_nonce() -> std::string_view {
 }
 
 inline auto middleware(Options opts = {}) -> Middleware {
-    return [opts](const Request&, const Next& next) -> Response {
+    // Per-request constants, built once.
+    const std::string frame_csp =
+        opts.frame_ancestors.empty() ? std::string{} : std::format("frame-ancestors {}", opts.frame_ancestors);
+    const std::string hsts =
+        opts.hsts_max_age > 0 ? std::format("max-age={}; includeSubDomains", opts.hsts_max_age) : std::string{};
+    return [opts, frame_csp, hsts](const Request&, const Next& next) -> Response {
         auto& slot = detail::nonce_slot();
         slot = opts.strict_csp ? detail::generate_nonce() : std::string{};
 
         Response resp = next();
+        // Room for the headers below up front: inserting them one by one would regrow both of the
+        // flat_map's vectors several times per response.
+        {
+            auto conts = std::move(resp.headers.data).extract();
+            conts.keys.reserve(conts.keys.size() + 8);
+            conts.values.reserve(conts.values.size() + 8);
+            resp.headers.data.replace(std::move(conts.keys), std::move(conts.values));
+        }
 
         detail::set_if_missing(resp.headers, "X-Content-Type-Options", "nosniff");
         detail::set_if_missing(resp.headers, "Referrer-Policy", opts.referrer_policy);
@@ -88,14 +102,13 @@ inline auto middleware(Options opts = {}) -> Middleware {
                     csp += std::format("; frame-ancestors {}", opts.frame_ancestors);
                 }
                 resp.headers["Content-Security-Policy"] = std::move(csp);
-            } else if (!opts.frame_ancestors.empty()) {
-                resp.headers["Content-Security-Policy"] = std::format("frame-ancestors {}", opts.frame_ancestors);
+            } else if (!frame_csp.empty()) {
+                resp.headers["Content-Security-Policy"] = frame_csp;
             }
         }
 
-        if (opts.hsts_max_age > 0) {
-            detail::set_if_missing(resp.headers, "Strict-Transport-Security",
-                                   std::format("max-age={}; includeSubDomains", opts.hsts_max_age));
+        if (!hsts.empty()) {
+            detail::set_if_missing(resp.headers, "Strict-Transport-Security", hsts);
         }
 
         slot.clear();

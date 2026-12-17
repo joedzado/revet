@@ -38,3 +38,4 @@ profiles/
 # Playwright
 .playwright*
 prebuilt/
+/build-*/

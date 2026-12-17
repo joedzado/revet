@@ -19,6 +19,7 @@
 #include <mutex>
 #include <optional>
 #include <ranges>
+#include <revet/log.hpp>
 #include <revet/task.hpp>
 #include <semaphore>
 #include <span>
@@ -50,6 +51,15 @@ using NullableResult = std::vector<NullableRow>;
     return REVET_SQLITE_ENGINE;
 #else
     return "sqlite";
+#endif
+}
+// The SQLite version this build bundles (cmake/sqlite_bundled.cmake), or "" when it links another
+// library: the system's (-DREVET_SQLITE_SYSTEM=ON), libsql or turso.
+[[nodiscard]] constexpr auto bundled_version() noexcept -> std::string_view {
+#ifdef REVET_SQLITE_BUNDLED
+    return REVET_SQLITE_BUNDLED;
+#else
+    return "";
 #endif
 }
 // The linked library's own version string.
@@ -371,7 +381,12 @@ public:
         // A throw below closes the connections opened so far (all_ owns them).
         for (int i = 0; i < size; ++i) {
             sqlite3* c = nullptr;
-            const int rc = sqlite3_open_v2(path_str.c_str(), &c, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nullptr);
+            // NOMUTEX: a pooled connection is leased to one thread at a time, so SQLite's per-call
+            // connection mutex (stock THREADSAFE=1) is pure cost: a lock per sqlite3_column_* call.
+            // Connections an app opens itself keep SQLite's default.
+            // NOLINTNEXTLINE(*-signed-bitwise): SQLite's open flags are int
+            constexpr int k_open_flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
+            const int rc = sqlite3_open_v2(path_str.c_str(), &c, k_open_flags, nullptr);
             if (rc != SQLITE_OK) {
                 const char* errmsg = c != nullptr ? sqlite3_errmsg(c) : "unknown";
                 const std::string full_error =
@@ -408,6 +423,18 @@ public:
         for (const auto& conn : all_) {
             idle_.push_back(conn.get());
         }
+        // Which SQLite this process runs on, once: a build that silently linked another library
+        // (as macOS's own used to be) shows up in the first lines of the log.
+        static std::once_flag logged;
+        std::call_once(logged, [] -> void {
+            std::string_view origin = engine();
+            if (!bundled_version().empty()) {
+                origin = "bundled";
+            } else if (origin == "sqlite") {
+                origin = "system library";
+            }
+            web::log::info("SQLite {} ({})", engine_version(), origin);
+        });
     }
     ~Pool() = default;
     Pool(const Pool&) = delete;
