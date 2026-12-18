@@ -654,7 +654,6 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
     cases.push_back({"hash_sha1 4KB", [&] { do_not_optimize(web::hash::sha1(fx.clean_4k)); }});
     cases.push_back({"hash_sha1 64KB", [&] { do_not_optimize(web::hash::sha1(fx.clean_64k)); }});
     cases.push_back({"hash_md5_hex 4KB", [&] { do_not_optimize(web::hash::md5_hex(fx.clean_4k)); }});
-    cases.push_back({"fnv1a64 64KB", [&] { do_not_optimize(web::detail::fnv1a64(fx.clean_64k)); }});
     cases.push_back({"etag_hash 64KB", [&] { do_not_optimize(web::detail::etag_hash(fx.clean_64k)); }});
     cases.push_back({"crypto_encrypt 1KB", [&] { do_not_optimize(web::crypto::encrypt(fx.clean_1k)); }});
     cases.push_back({"crypto_decrypt 1KB", [&] { do_not_optimize(web::crypto::decrypt(fx.encrypted_1k)); }});

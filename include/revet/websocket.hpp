@@ -104,8 +104,7 @@ private:
 };
 
 // Strict UTF-8 (RFC 3629): no overlongs, no surrogates, nothing above U+10FFFF.
-// Delegates to simdjson's SIMD (NEON/AVX2/AVX-512) validator (defined in src/json.cpp to keep simdjson.h out of
-// headers).
+// simdjson's SIMD validator; defined in src/json.cpp to keep simdjson.h out of headers.
 auto utf8_valid(std::string_view s) noexcept -> bool;
 
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)

@@ -21,10 +21,6 @@
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__AVX2__)
-#include <immintrin.h>
-#elif defined(__SSE2__)
-#include <emmintrin.h>
 #endif
 
 namespace revet::json {
@@ -256,9 +252,6 @@ inline void append_number(std::string& out, double v) {
 
 // Shortest round-trip text for a number; NaN and infinity become null (JSON has neither).
 inline auto number(double v) -> std::string {
-    if (!std::isfinite(v)) {
-        return "null";
-    }
     std::string out;
     append_number(out, v);
     return out;
