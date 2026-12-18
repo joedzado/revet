@@ -2046,6 +2046,24 @@ inline auto ascii_lower_string(std::string_view s) -> std::string {
 // `leftover`, when given, receives any bytes read past the current HTTP message (used by WebSocket upgrades
 // and HTTP/1.1 keep-alive pipelining). `prefetched`, when non-null, seeds initial bytes already read on a
 // keep-alive socket.
+inline void send_all(int fd, std::string_view data);
+
+namespace detail {
+// Whether a equals b, ignoring ASCII case.
+constexpr auto ascii_iequals(std::string_view a, std::string_view b) noexcept -> bool {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const auto lower = [](char c) -> char { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+        if (lower(a[i]) != lower(b[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+} // namespace detail
+
 inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* prefetched = nullptr) -> Request {
     // Read until full header section (\r\n\r\n) or 64 KB guard (incremental O(N) scan).
     std::string raw;
@@ -2265,6 +2283,12 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
     // Body for the methods that carry one
     {
         const std::string_view initial_body = req_str.substr(body_offset);
+        // A client that sent "Expect: 100-continue" holds the body back until told to go on
+        // (curl waits a full second for that), so say so before waiting for it.
+        if (initial_body.size() < content_length && req.http_version == "HTTP/1.1" &&
+            detail::ascii_iequals(req.headers.get_view("expect"), "100-continue")) {
+            send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+        }
         std::string body;
         body.reserve(std::max(content_length, initial_body.size()));
         body.append(initial_body);
