@@ -31,6 +31,7 @@
 #include <string_view>
 #include <thread>
 
+#include "crypto.hpp"
 #include "log.hpp"
 
 namespace web::mail {
@@ -202,16 +203,6 @@ inline auto has_line_break(std::string_view s) -> bool {
     return s.find_first_of("\r\n") != std::string_view::npos;
 }
 
-inline auto random_hex(std::size_t n) -> std::string {
-    std::string raw(n, '\0');
-    randombytes_buf(raw.data(), raw.size());
-    std::string hex((n * 2) + 1, '\0');
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    sodium_bin2hex(hex.data(), hex.size(), reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
-    hex.pop_back();
-    return hex;
-}
-
 inline auto http_date(std::chrono::system_clock::time_point tp) -> std::string {
     static constexpr std::array<std::string_view, 7> days = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
     static constexpr std::array<std::string_view, 12> months = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -253,14 +244,14 @@ inline auto http_date(std::chrono::system_clock::time_point tp) -> std::string {
     });
     const auto subject = ascii ? m.subject : "=?UTF-8?B?" + detail::base64(m.subject) + "?=";
     const auto domain = sender->substr(sender->rfind('@') + 1);
-    const auto boundary = "revet-" + detail::random_hex(12);
+    const auto boundary = "revet-" + web::crypto::random_hex(12);
 
     std::string out;
     out += "From: " + cfg.from + "\r\n";
     out += "To: " + m.to + "\r\n";
     out += "Subject: " + subject + "\r\n";
     out += "Date: " + detail::http_date(when) + "\r\n";
-    out += "Message-ID: <" + detail::random_hex(12) + "@" + domain + ">\r\n";
+    out += "Message-ID: <" + web::crypto::random_hex(12) + "@" + domain + ">\r\n";
     out += "MIME-Version: 1.0\r\n";
     if (m.html.empty()) {
         out += "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";

@@ -21,18 +21,11 @@
 #include "../json.hpp"
 #include "../json_write.hpp"
 #include "../web.hpp"
+#include "http_common.hpp"
 #include "tokens.hpp"
 #include "users.hpp"
 
 namespace web::auth::session::http {
-
-namespace detail {
-
-inline auto json_ok(std::string body) -> web::Response {
-    return web::Response{.body = std::move(body), .content_type = "application/json"};
-}
-
-} // namespace detail
 
 // Trade a refresh token for a new pair. The old refresh token stops working. Every refusal is a 401
 // with a code the app can act on: sign in again.
@@ -82,7 +75,7 @@ auto refresh(const web::Request& req, Open open) -> web::Response {
         .value(next->session_id)
         .end()
         .end();
-    return detail::json_ok(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 template<typename Open>
@@ -90,7 +83,7 @@ auto logout(const web::Request& /*req*/, Open open) -> web::Response {
     const auto& who = web::api::principal<tokens::Principal>();
     auto h = open();
     tokens::revoke_session(h, who.user_id, who.session_id);
-    return detail::json_ok(R"({"ok":true})");
+    return http_detail::json_response(R"({"ok":true})");
 }
 
 template<typename Open>
@@ -103,7 +96,7 @@ auto logout_all(const web::Request& /*req*/, Open open) -> web::Response {
     const auto n = tokens::revoke_all(h, who.user_id);
     revet::json::Writer w;
     w.object().key("ok").value(true).key("signed_out").value(static_cast<long long>(n)).end();
-    return detail::json_ok(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 template<typename Open>
@@ -127,7 +120,7 @@ auto devices(const web::Request& /*req*/, Open open) -> web::Response {
             .end();
     }
     w.end().end();
-    return detail::json_ok(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 // Deletes the account and everything that belongs to it (identities, sessions, passkeys). Final.
@@ -144,7 +137,7 @@ auto delete_account(const web::Request& /*req*/, Open open) -> web::Response {
     if (!delete_user(h, who.user_id)) {
         return web::api::error(web::status::not_found, "not_found");
     }
-    return detail::json_ok(R"({"ok":true})");
+    return http_detail::json_response(R"({"ok":true})");
 }
 
 } // namespace web::auth::session::http
