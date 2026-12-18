@@ -3904,7 +3904,7 @@ inline void listen(const std::vector<Route>& all_routes) {
         return {.fd = *fd, .events = POLLIN, .revents = 0};
     };
     const auto binds = cfg.binds.empty() ? std::vector<std::string>{""} : cfg.binds;
-    auto listeners = binds | std::views::transform(listen_on) | std::ranges::to<std::vector<pollfd>>();
+    const auto listeners = binds | std::views::transform(listen_on) | std::ranges::to<std::vector<pollfd>>();
 
     std::println("Server running on port {} at {} "
                  "(request-threads={}, io-threads={})",

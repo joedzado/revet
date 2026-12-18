@@ -140,11 +140,13 @@ TEST_CASE("Route Dispatching", "[router]") {
 TEST_CASE("router: a sync and an async handler for one method is refused", "[router]") {
     web::Route ok_route{.path = "/ok"};
     ok_route.get = [](const web::Request&) -> web::Response { return {}; };
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-reference-coroutine-parameters): the AsyncHandler signature
     ok_route.async_post = [](const web::Request&) -> web::Task<web::Response> { co_return web::Response{}; };
     CHECK_NOTHROW(web::detail::check_routes({ok_route}));
 
     web::Route clash{.path = "/clash"};
     clash.get = [](const web::Request&) -> web::Response { return {}; };
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-reference-coroutine-parameters): the AsyncHandler signature
     clash.async_get = [](const web::Request&) -> web::Task<web::Response> { co_return web::Response{}; };
     CHECK_THROWS_AS(web::detail::check_routes({ok_route, clash}), web::StartupError);
 }

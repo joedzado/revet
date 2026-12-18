@@ -1,6 +1,7 @@
 // Logging: the level filters, and messages carry their tag and formatted text.
 #include <catch2/catch_test_macros.hpp>
 #include <cstdio>
+#include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <revet/log.hpp>
@@ -11,21 +12,21 @@
 namespace {
 // Everything written to stderr while `body` runs.
 auto stderr_of(const std::function<void()>& body) -> std::string {
-    std::fflush(stderr);
+    (void)std::fflush(stderr);
     const std::string path = "/tmp/revet_log_test_" + std::to_string(::getpid());
-    std::FILE* f = std::fopen(path.c_str(), "w+");
-    REQUIRE(f != nullptr);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600); // NOLINT(*-vararg)
+    REQUIRE(fd >= 0);
     const int saved = ::dup(STDERR_FILENO);
-    ::dup2(::fileno(f), STDERR_FILENO);
+    REQUIRE(::dup2(fd, STDERR_FILENO) >= 0);
     body();
-    std::fflush(stderr);
-    ::dup2(saved, STDERR_FILENO);
+    (void)std::fflush(stderr);
+    REQUIRE(::dup2(saved, STDERR_FILENO) >= 0);
     ::close(saved);
-    std::fclose(f);
-    std::ifstream in(path);
+    ::close(fd);
+    const std::ifstream in(path);
     std::stringstream ss;
     ss << in.rdbuf();
-    std::remove(path.c_str());
+    (void)std::remove(path.c_str());
     return ss.str();
 }
 
@@ -53,7 +54,7 @@ TEST_CASE("log: set_level round-trips", "[logging]") {
 TEST_CASE("log: messages below the level are dropped", "[logging]") {
     {
         const LevelScope scope(web::log::Level::INFO);
-        const auto out = stderr_of([] {
+        const auto out = stderr_of([] -> void {
             web::log::debug("dbg-hidden");
             web::log::info("info-shown");
         });
@@ -62,7 +63,7 @@ TEST_CASE("log: messages below the level are dropped", "[logging]") {
     }
     {
         const LevelScope scope(web::log::Level::ERROR);
-        const auto out = stderr_of([] {
+        const auto out = stderr_of([] -> void {
             web::log::warn("warn-hidden");
             web::log::error("error-shown");
         });
@@ -73,7 +74,7 @@ TEST_CASE("log: messages below the level are dropped", "[logging]") {
 
 TEST_CASE("log: level, tag and formatted text appear in the line", "[logging]") {
     const LevelScope scope(web::log::Level::DEBUG);
-    const auto out = stderr_of([] {
+    const auto out = stderr_of([] -> void {
         web::log::info<web::log::tags::ROUTES>("method: {}, path: {}", "GET", "/users");
         web::log::warn<web::log::tags::DB>("rows: {}", 100);
     });

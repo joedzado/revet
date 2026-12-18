@@ -279,10 +279,10 @@ TEST_CASE("spawn_dev_server keeps the server's stderr without --logging") {
     REQUIRE(c.pid > 0);
     CHECK(wait_child(c.pid) == 0);
     std::string got;
-    for (int i = 0; i < 200 && got.find("heap-use-after-free") == std::string::npos; ++i) {
+    for (int i = 0; i < 200 && !got.contains("heap-use-after-free"); ++i) {
         ::usleep(10000);
         got = read_file(log).value_or("");
     }
-    CHECK(got.find("AddressSanitizer: heap-use-after-free") != std::string::npos);
+    CHECK(got.contains("AddressSanitizer: heap-use-after-free"));
     fs::remove_all(dir);
 }
