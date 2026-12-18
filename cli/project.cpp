@@ -36,7 +36,7 @@ auto toml_first(const fs::path& project) -> std::optional<std::string> {
         if (ctre::starts_with<R"RE(\s*\[)RE">(line)) {
             return std::nullopt;
         }
-        if (auto m = ctre::starts_with<Pattern>(line)) {
+        if (const auto m = ctre::starts_with<Pattern>(line)) {
             return m.template get<1>().to_string();
         }
     }
@@ -226,10 +226,10 @@ auto deps_hash(const Deps& deps) -> std::string {
     std::ranges::sort(sorted);
     std::string s;
     for (const auto& [name, ref] : sorted) {
-        s += name + '\0' + ref + '\n';
+        s.append(name).append(1, '\0').append(ref).append(1, '\n');
     }
     for (const auto& req : framework_requirements()) {
-        s += req + '\n';
+        s.append(req).append(1, '\n');
     }
     return hash_hex(s);
 }
