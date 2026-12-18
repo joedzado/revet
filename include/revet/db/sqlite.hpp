@@ -551,7 +551,7 @@ public:
             all_.push_back(std::make_unique<detail::Conn>());
             all_.back()->db = c;
             // Readers keep working during a write, a busy database waits rather than
-            // failing at once, and foreign keys are off unless asked for.
+            // failing at once, and foreign keys are enforced.
             sqlite3_busy_timeout(c, 5000);
             char* pragma_err = nullptr;
             const int prc =

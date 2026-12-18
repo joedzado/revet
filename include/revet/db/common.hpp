@@ -1,6 +1,3 @@
-#ifndef REVET_DB_COMMON_HPP
-#define REVET_DB_COMMON_HPP
-
 #pragma once
 #include <array>
 #include <bit>
@@ -208,5 +205,3 @@ auto typed(std::vector<std::vector<std::optional<std::string>>>&& raw) -> std::v
     return out;
 }
 } // namespace db
-
-#endif

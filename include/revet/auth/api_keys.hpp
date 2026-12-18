@@ -67,7 +67,7 @@ namespace web::auth::api_keys {
 // A key as stored (never with its secret).
 struct Key {
     std::string id;    // public id, e.g. 3f9a1c0d2b7e
-    std::string name;  // what the person called it ("HealthSync on iPad")
+    std::string name;  // what the person called it ("Backup script on the NAS")
     std::string owner; // user id the key acts for; "" = the app itself
     std::vector<std::string> scopes;
     long long created_at = 0;
@@ -175,15 +175,13 @@ struct Parsed {
     std::string_view secret;
 };
 
-// rvk_<id>_<secret><crc32>. Keys made before the checksum existed (no crc32) are still accepted.
+// rvk_<id>_<secret><crc32>.
 inline auto parse(std::string_view key) -> std::optional<Parsed> {
-    if (key.size() == k_body_len + k_check_len) {
-        if (key.substr(k_body_len) != checksum(key.substr(0, k_body_len))) {
-            return std::nullopt;
-        }
-        key = key.substr(0, k_body_len);
+    if (key.size() != k_body_len + k_check_len || key.substr(k_body_len) != checksum(key.substr(0, k_body_len))) {
+        return std::nullopt;
     }
-    if (key.size() != k_body_len || !key.starts_with(k_prefix) || key.at(k_prefix.size() + (k_id_bytes * 2)) != '_') {
+    key = key.substr(0, k_body_len);
+    if (!key.starts_with(k_prefix) || key.at(k_prefix.size() + (k_id_bytes * 2)) != '_') {
         return std::nullopt;
     }
     const auto id = key.substr(k_prefix.size(), k_id_bytes * 2);
@@ -466,12 +464,6 @@ void create_schema(H& h) {
            " last_used_at BIGINT,"
            " last_used_ip TEXT,"
            " revoked_at BIGINT)");
-    // Tables made before keys had owners (SQLite only; Postgres tables always had the column).
-    try {
-        (void)h.template scalar<long long>("SELECT COUNT(owner) FROM revet_api_keys WHERE 1 = 0");
-    } catch (const std::exception&) {
-        h.exec("ALTER TABLE revet_api_keys ADD COLUMN owner TEXT NOT NULL DEFAULT ''");
-    }
     h.exec("CREATE INDEX IF NOT EXISTS revet_api_keys_owner ON revet_api_keys (owner)");
 }
 
@@ -726,7 +718,7 @@ auto manage(const Request& req, H& h, const Page& page, const Done& done = {}) -
         html::input{html::attr.type("hidden"), html::attr.name("ak_action"), html::attr.value("create")},
         html::label{"Name ",
                     html::input{html::attr.type("text"), html::attr.name("ak_name"), html::attr("required", ""),
-                                html::attr("maxlength", "80"), html::attr.placeholder("e.g. HealthSync on iPad")}},
+                                html::attr("maxlength", "80"), html::attr.placeholder("e.g. Backup script")}},
         html::join(scope_boxes),
         html::label{"Expires ", html::select{html::attr.name("ak_days"), html::option{html::attr.value("0"), "never"},
                                              html::option{html::attr.value("30"), "in 30 days"},
