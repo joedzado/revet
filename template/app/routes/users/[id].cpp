@@ -11,20 +11,27 @@
 namespace {
 const log::TuTag LOG(log::tags::ROUTES);
 
+auto not_found_page(const web::Request& req, std::string_view id) -> web::Response {
+    const auto content = html::div{styles::container, styles::page_content,
+                                   html::a{styles::back_link, html::attr.href(urls::users), "← Users"},
+                                   html::h1{styles::page_title, "Not found"}, html::p{"No user with id ", id, "."}};
+    auto resp = layout_main(req, "Not Found — {{name}}", content);
+    resp.status = web::status::not_found;
+    return resp;
+}
+
 // revet keeps req alive until the handler finishes.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-reference-coroutine-parameters)
 auto render_get(const web::Request& req) -> web::Task<web::Response> {
     const auto id = req.params.get("id");
+    const auto iid = req.params.as<int>("id"); // nullopt for "abc", "1x" or out of range
+    if (!iid) {
+        co_return not_found_page(req, id);
+    }
     const auto db = resources::users_db();
-    const auto rows = co_await queries::users::find_by_id(db, {.id = std::stoi(id)});
-
+    const auto rows = co_await queries::users::find_by_id(db, {.id = *iid});
     if (rows.empty()) {
-        const auto content = html::div{styles::container, styles::page_content,
-                                       html::a{styles::back_link, html::attr.href(urls::users), "← Users"},
-                                       html::h1{styles::page_title, "Not found"}, html::p{"No user with id ", id, "."}};
-        auto resp = layout_main(req, "Not Found — {{name}}", content);
-        resp.status = web::status::not_found;
-        co_return resp;
+        co_return not_found_page(req, id);
     }
 
     const auto& u = rows.at(0);
