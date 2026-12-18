@@ -26,7 +26,7 @@ TEST_CASE("deps_from_toml reads [build.dependencies] in order") {
 TEST_CASE("deps_hash: stable, order-independent, changes with the deps") {
     const Deps a = {{"fmt", "fmt/1"}, {"zlib", "zlib/1.3"}};
     const Deps b = {{"zlib", "zlib/1.3"}, {"fmt", "fmt/1"}};
-    CHECK(deps_hash(a).size() == 8);
+    CHECK(deps_hash(a).size() == 16);
     CHECK(deps_hash(a) == deps_hash(b));
     CHECK(deps_hash(a) != deps_hash({{"fmt", "fmt/2"}, {"zlib", "zlib/1.3"}}));
     CHECK(deps_hash({}) != deps_hash(a));
@@ -75,11 +75,10 @@ TEST_CASE("parse_routes lists methods, async ones included") {
     CHECK(routes.at(1).methods == std::vector<std::string>{"SSE"});
 }
 
-TEST_CASE("hashes") {
-    CHECK(md5_hex("") == "d41d8cd98f00b204e9800998ecf8427e");
-    CHECK(md5_hex("The quick brown fox jumps over the lazy dog") == "9e107d9d372bb6826bd81d3542a419d6");
-    CHECK(sha1_hex("abc") == "a9993e364706816aba3e25717850c26c9cd0d89d");
-    CHECK(sha1_hex("/tmp/some/profile.txt") == "9743d28ad354f1e0ff3a722ad27ad5cdafe22f36");
+TEST_CASE("hash_hex is FNV-1a 64") {
+    CHECK(hash_hex("") == "cbf29ce484222325");
+    CHECK(hash_hex("a") == "af63dc4c8601ec8c");
+    CHECK(hash_hex("ab") != hash_hex("ba"));
 }
 
 TEST_CASE("expand_tabs") {
@@ -133,9 +132,13 @@ TEST_CASE("toml_port and project_binary_name") {
     const TempCwd t;
     CHECK_FALSE(toml_port(t.dir).has_value());
     CHECK(project_binary_name(t.dir) == "revet");
-    write_file("revet.toml", "name = \"x\"\n[server]\n  port = 9090\nbinary = \"my-app_2\"\n");
+    write_file("revet.toml", "name = \"x\"\n  port = 9090\nbinary = \"my-app_2\"\n");
     CHECK(toml_port(t.dir) == 9090);
     CHECK(project_binary_name(t.dir) == "my-app_2");
+    // Only the top-level table: a resource's port is not the app's.
+    write_file("revet.toml", "name = \"x\"\n[resources.pg]\nport = 5432\nbinary = \"nope\"\n");
+    CHECK_FALSE(toml_port(t.dir).has_value());
+    CHECK(project_binary_name(t.dir) == "revet");
     write_file("revet.toml", "name = \"x\"\n# port = 1\n");
     CHECK_FALSE(toml_port(t.dir).has_value());
 }

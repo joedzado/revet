@@ -104,8 +104,7 @@ auto is_valid_package_ref(std::string_view ref) -> bool;
 auto is_valid_search_query(std::string_view query) -> bool;
 
 // ── Hashes (hex) ────────────────────────────────────────────────────────────
-auto md5_hex(std::string_view data) -> std::string;
-auto sha1_hex(std::string_view data) -> std::string;
+auto hash_hex(std::string_view data) -> std::string; // FNV-1a 64; for cache keys, not security
 
 // ── Framework ───────────────────────────────────────────────────────────────
 // Directory holding template/, cmake/, include/ (found from this executable's real path).
