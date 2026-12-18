@@ -13,8 +13,8 @@ A 10-minute tour of how a revet binary is put together and how a request flows t
    │    apis/     *.hpp     ─┤                   │
    │    models/   *.hpp     ─┤                   │
    │    queries/  *.sql     ─┤                   │
-   │    forms/    *.hpp     ─┼─►  gen_*.py       │
-   │    states/   *.hpp     ─┤   (15 scripts;    │
+   │    forms/    *.hpp     ─┼─►  revet_codegen_ │
+   │    states/   *.hpp     ─┤    tool (gen_*;   │
    │    layouts/  *.cpp     ─┤    see            │
    │    components/ *.cpp   ─┤    codegen.md)    │
    │    locale/   *.csv     ─┤                   │
@@ -38,8 +38,9 @@ The generators are independent — most can run in parallel. The only ordering i
 ## Runtime architecture
 
 ```
-   Listener thread (1)                  bound to ServerConfig.port
-        │  accept()
+   kqueue / epoll                       listeners + idle keep-alive sockets
+        │  one request thread leads: it waits, accepts,
+        │  hands leadership on and serves what woke it
         ▼
    Request thread pool (N)              N = ServerConfig.request_threads
    ──────────────────                     (default: hardware_concurrency())
@@ -121,7 +122,7 @@ If you change build behavior, edit `template/CMakeLists.txt`. The demo's copy re
 
 `install.sh` clones the repo when piped from curl, then runs `scripts/install_local.sh`, which does two things:
 
-1. Copies the source tree to `~/.revet/current/` so the CLI can find it from `FRAMEWORK_DIR = "~/.revet/current"` (baked into the per-project CMakeLists).
+1. Copies the source tree to `~/.revet/current/` so the CLI can find it from `FRAMEWORK_DIR` (`~/.revet/current`) (baked into the per-project CMakeLists).
 2. Installs the CLI, codegen tool and vendored libs to `~/.revet/current/prebuilt/`, and symlinks `/usr/local/bin/revet` to `prebuilt/bin/revet`.
 
 The CLI finds the framework from its own path (`prebuilt/bin/revet` → the framework root) and reads `VERSION` there, so it correctly reports the *installed* version even if you have an unsynced source repo elsewhere.

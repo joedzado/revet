@@ -5,11 +5,6 @@ port = 8080
 [uploads.files]
 # incoming and validated dirs are created automatically by cmake
 
-# ── Logging Configuration ─────────────────────────────────────────────────────
-[logging]
-enabled = true
-level = "info"  # Options: debug, info, warn, error
-
 # ── Database ──────────────────────────────────────────────────────────────────
 [resources.users_db]
 type = "sqlite"

@@ -43,17 +43,17 @@ The function declaration in the header is what `gen_api` reads; the codegen prod
 ## `[[revet::toggle]]`
 
 ```cpp
-// app/states/dark_mode.hpp
-struct [[revet::toggle]] DarkMode { bool enabled = false; };
+// app/states/ui.hpp — the route, then the default
+[[revet::toggle("/toggle_theme", false)]] bool dark_mode;
 ```
 
 **Scanned by:** `gen_toggles` (`app/states/*.hpp`).
 
 **Emits:** into `toggles.hpp`:
 
-- A POST route to flip the toggle (`urls::toggle_dark_mode`).
+- A POST route at the given path that flips the toggle (`urls::dark_mode`).
 - A reader `web::toggles::dark_mode(req.cookies)` that returns the current bool.
-- A cookie codec keyed off the type name.
+- A cookie named after the variable (`_cw_dark_mode`).
 
 ## `[[revet::form]]`
 
@@ -68,7 +68,7 @@ struct [[revet::form]] ContactForm {
 
 **Scanned by:** `gen_forms` (`app/forms/*.hpp`).
 
-**Emits:** form helpers into `forms.hpp` — typed `decode<ContactForm>(req)`, render utilities, etc. Used in conjunction with `app/routes/<x>.cpp` that has a `render_post(const ContactForm&)`.
+**Emits:** into `forms.hpp`, per form: `forms::populate(f, req.form)` to fill the fields from the posted form, and `forms::validate(f)`, which checks each field and records its error. A route's `render_post` fills a `ContactForm`, validates it, and re-renders on failure.
 
 ## `[[revet::export]]`
 
@@ -89,5 +89,5 @@ struct [[revet::form]] ContactForm {
 
 ## See also
 
-- [codegen.md](./codegen.md) for which script reads which attribute and what each emits.
+- [codegen.md](./codegen.md) for which generator reads which attribute and what each emits.
 - [contributing.md → Adding a `[[revet::*]]` attribute](contributing.md#adding-a-revet-attribute).

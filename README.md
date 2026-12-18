@@ -119,7 +119,7 @@ revet build
 
 ```
 myapp/
-├── revet.toml               ← Project config (name, port, logging, dependencies)
+├── revet.toml               ← Project config (name, port, resources, dependencies)
 ├── app/
 │   ├── routes/              ← Route handlers (file path = URL path)
 │   ├── layouts/             ← Page-level HTML wrappers
@@ -1079,12 +1079,7 @@ Explicit tag override (requires at least one format argument):
 log::info<log::tags::DB>("query: {}", sql);
 ```
 
-Configure in `revet.toml`:
-
-```toml
-[logging]
-level = "info"  # debug | info | warn | error
-```
+Set the level with the `LOG_LEVEL` environment variable (`debug`, `info`, `warn`, `error`), or `revet dev --logging LEVEL`.
 
 ## Zero Raw Strings
 
@@ -1189,7 +1184,7 @@ TEST_CASE("Basic test") {
 }
 ```
 
-Run via `revet build` (if Catch2 available) or the framework test suite (`./ctest --test-dir build`).
+Run via `revet build` (if Catch2 available) or the framework test suite (`ctest --test-dir build`).
 
 ## Quick Reference
 
@@ -1223,12 +1218,10 @@ Run via `revet build` (if Catch2 available) or the framework test suite (`./ctes
 ```bash
 cd ~/revet
 
-./ctest --test-dir build    # run framework tests with ASan
-./install.sh  # deploy to ~/.revet/current/
-(removed)
-(removed)
-./rm -rf build   # remove build artifacts
-revet doctor    # check build tools
+cmake -B build -S . -G Ninja && cmake --build build   # build
+ctest --test-dir build                                 # run the framework tests
+./install.sh                                           # install to ~/.revet/current/
+revet doctor                                           # check build tools
 ```
 
 ### Framework source structure
@@ -1278,9 +1271,11 @@ All outputs land in `build/generated/`.
 1. Fork and clone
 2. Install dependencies: `./scripts/install_deps.sh`
 3. Create a feature branch: `git checkout -b feature/my-feature`
-4. Make changes and run tests: `./ctest --test-dir build`
-5. Ensure code quality: `(removed)
+4. Make changes and run tests: `ctest --test-dir build`
+5. Format what you changed: `clang-format -i <files>` (`.clang-format` is the source of truth)
 6. Submit a pull request
+
+More in [docs/contributing.md](docs/contributing.md).
 
 ## Acknowledgments
 

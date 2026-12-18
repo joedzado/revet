@@ -2,7 +2,7 @@
 
 revet apps are configured in three places:
 
-1. **`revet.toml`** — declarative project config: name, port, resources, uploads, logging.
+1. **`revet.toml`** — declarative project config: name, port, resources, uploads.
 2. **Environment variables** — secrets, deploy-time flags, log level override.
 3. **`web::config::*` / CLI flags** — runtime overrides for the binary.
 
@@ -13,11 +13,6 @@ name = "myapp"           # required; binary identity + cookie scope
 port = 8080              # default 8080; overridden by --port / web::config
 max_body = "64MB"        # largest request body read, default 64 MiB; "512KB", "1GB" or bytes
 data_dir = "data"        # web::data_dir(); REVET_DATA_DIR and --data-dir override
-
-# Logging
-[logging]
-enabled = true           # set false to disable all log output
-level    = "info"        # debug | info | warn | error  (overridden by LOG_LEVEL env)
 
 # File uploads — declare one block per bucket
 [uploads.files]
@@ -61,7 +56,7 @@ url  = "env:DATABASE_URL"   # `env:NAME` reads the value from environment
 | `REVET_FORCE_SECURE_COOKIES` | `web.hpp` | When `=1`, all `Set-Cookie` headers include the `Secure` attribute. Off by default for localhost dev. | **Yes** (when serving HTTPS) |
 | `REVET_DATA_DIR` | `web.hpp` | `web::data_dir()`. Overrides `revet.toml data_dir`; `--data-dir` overrides this. | No |
 | `REVET_MAX_BODY` | `web.hpp` | Largest request body in bytes or with a binary unit (`64MB`, `1GB`). Overrides `revet.toml max_body`. Bigger bodies get 413. | No |
-| `LOG_LEVEL` | `log.hpp` | Overrides `revet.toml [logging].level`. Values: `debug`, `info`, `warn`, `error`. | No |
+| `LOG_LEVEL` | `log.hpp` | Log level: `debug`, `info`, `warn`, `error`. `revet dev --logging LEVEL` sets it. | No |
 | `DATABASE_URL` (or any name you reference) | `db/postgres.hpp` via `url = "env:DATABASE_URL"` | Resolves the postgres connection string at startup. | If using postgres |
 | `REVET_PG_PREPARE` | `db/postgres.hpp` | `0` sends each statement unprepared. By default a statement with arguments is prepared once per connection and then run by name (1.3-1.7x). Set `0` behind a pooler that drops session state, such as PgBouncer in transaction mode before 1.21. | No |
 | `API_KEY` (or any name) | User code via `bearer_static(std::getenv("API_KEY") ?: "")` | Whatever your API guard reads. | If using API auth |
@@ -120,7 +115,7 @@ For any setting that has multiple sources, later layers override earlier ones:
 revet.toml  <  environment variable  <  web::config:: setter  <  CLI flag
 ```
 
-So `LOG_LEVEL=debug ./revet` beats `[logging] level = "info"`; `./revet --port 9000` beats both env and toml.
+So `REVET_DATA_DIR=/srv/data ./revet` beats `data_dir = "data"`; `./revet --data-dir /tmp/x` beats both.
 
 ## Tuning `request_threads` / `io_threads`
 
