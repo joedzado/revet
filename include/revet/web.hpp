@@ -1604,9 +1604,9 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
     if (v.size() <= 32) {
         // A request's headers, cookies or query: an insertion sort is stable and needs no
         // scratch allocation, which stable_sort makes.
-        // Keys are ordered by their first 8 bytes read as one big-endian word, which sorts the same
-        // way the bytes do; only keys whose words tie (sec-fetch-dest, sec-fetch-mode) are compared in full.
-        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        // Keys are ordered by their leading bytes read as big-endian words, which sort the same way
+        // the bytes do; only keys that agree that far are compared in full.
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
         const auto word = [](std::string_view s) noexcept -> std::uint64_t {
             std::uint64_t w = 0;
             if (s.size() >= sizeof(w)) {
@@ -1618,23 +1618,63 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
             }
             return std::endian::native == std::endian::little ? std::byteswap(w) : w;
         };
-        std::array<std::uint64_t, 32> words{};
-        for (std::size_t i = 0; i < v.size(); ++i) {
-            words[i] = word(v[i].first);
-        }
-        for (std::size_t i = 1; i < v.size(); ++i) {
-            const auto cur = v[i];
-            const std::uint64_t w = words[i];
-            std::size_t j = i;
-            while (j > 0 && (words[j - 1] > w || (words[j - 1] == w && cur.first < v[j - 1].first))) {
-                v[j] = v[j - 1];
-                words[j] = words[j - 1];
-                --j;
+        if (v.size() <= 24) {
+            // What a browser sends, about 20 headers. Walking back from the end is the cheapest way to
+            // place an entry among so few, and 24 in the worst order are 276 steps.
+            std::array<std::uint64_t, 24> words{};
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                words[i] = word(v[i].first);
             }
-            v[j] = cur;
-            words[j] = w;
+            for (std::size_t i = 1; i < v.size(); ++i) {
+                const auto cur = v[i];
+                const std::uint64_t w = words[i];
+                std::size_t j = i;
+                while (j > 0 && (words[j - 1] > w || (words[j - 1] == w && cur.first < v[j - 1].first))) {
+                    v[j] = v[j - 1];
+                    words[j] = words[j - 1];
+                    --j;
+                }
+                v[j] = cur;
+                words[j] = w;
+            }
+        } else {
+            // More than a browser sends, so the order may be chosen to hurt: each entry's place is found
+            // by halving, about five steps whatever the order, over 16 bytes of each key so that a shared
+            // "x-header-" does not send every step to a full compare. Equal keys stay in the order given.
+            struct Prefix {
+                std::uint64_t hi = 0;
+                std::uint64_t lo = 0;
+                auto operator<=>(const Prefix&) const = default;
+            };
+            std::array<Prefix, 32> words{};
+            for (std::size_t i = 0; i < v.size(); ++i) {
+                const std::string_view key = v[i].first;
+                words[i] = {.hi = word(key), .lo = key.size() > 8 ? word(key.substr(8)) : 0};
+            }
+            for (std::size_t i = 1; i < v.size(); ++i) {
+                const auto cur = v[i];
+                const Prefix w = words[i];
+                std::size_t lo = 0;
+                std::size_t hi = i;
+                while (lo < hi) {
+                    const std::size_t mid = lo + ((hi - lo) / 2);
+                    if (w < words[mid] || (w == words[mid] && cur.first < v[mid].first)) {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if (lo != i) {
+                    const auto at = static_cast<std::ptrdiff_t>(lo);
+                    const auto end = static_cast<std::ptrdiff_t>(i);
+                    std::move_backward(v.begin() + at, v.begin() + end, v.begin() + end + 1);
+                    std::move_backward(words.begin() + at, words.begin() + end, words.begin() + end + 1);
+                    v[lo] = cur;
+                    words[lo] = w;
+                }
+            }
         }
-        // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
     } else {
         std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
     }
