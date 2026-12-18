@@ -73,21 +73,19 @@ private:
     Options options_;
 };
 
-// Mock HTTP client for testing
+// A client for app tests: answers stubbed (method, exact URL) pairs, 404 otherwise, and records every call.
+// Install it with global::set_client(). Not thread-safe.
 class MockClient final : public Client {
 public:
-    // Register response for URL pattern
-    void stub(const std::string& method, const std::string& url_pattern, const Response& response) {
-        stubs_[method + ":" + url_pattern] = response;
+    void stub(const std::string& method, const std::string& url, const Response& response) {
+        stubs_[method + ":" + url] = response;
     }
 
-    // Clear all stubs
     void clear() {
         stubs_.clear();
         call_history_.clear();
     }
 
-    // Get call history for assertions
     [[nodiscard]] auto history() const -> const auto& {
         return call_history_;
     }
