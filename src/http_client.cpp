@@ -285,17 +285,14 @@ auto CurlClient::execute(const std::string& method, const std::string& url,
 
 auto MockClient::execute(const std::string& method, const std::string& url,
                          const std::map<std::string, std::string>& headers, const std::string& body) -> Response {
-    // Record call
     call_history_.push_back({.method = method, .url = url, .headers = headers, .body = body});
 
-    // Look up stubbed response
     const std::string key = method + ":" + url;
     const auto it = stubs_.find(key);
     if (it != stubs_.end()) {
         return it->second;
     }
 
-    // Not found
     return Response{.status_code = 404, .body = std::format("No stub for {}", key), .headers = {}};
 }
 
