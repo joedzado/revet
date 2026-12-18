@@ -115,11 +115,50 @@ inline auto Value::find(std::int64_t key) const -> const Value* {
 }
 
 inline constexpr int max_depth = 16;
-// WebAuthn's arrays and maps hold a handful of entries. The cap keeps the duplicate-key check (quadratic
-// in the map size) and the allocations small whatever an attacker sends.
+// WebAuthn's arrays and maps hold a handful of entries. The cap keeps the allocations small whatever an
+// attacker sends.
 inline constexpr std::uint64_t max_items = 256;
 
 namespace detail {
+
+// Equal for any two keys same_key calls the same: an array's hash follows the order of its items, a
+// map's does not follow the order of its entries.
+inline auto key_hash(const Value& k) -> std::uint64_t { // NOLINT(misc-no-recursion): depth is capped by max_depth
+    const auto mix = [](std::uint64_t h) noexcept -> std::uint64_t {
+        h ^= h >> 33U;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33U;
+        return h;
+    };
+    const std::uint64_t kind = (k.v.index() + 1) * 0x9e3779b97f4a7c15ULL;
+    if (const auto* x = k.as_int()) {
+        return mix(kind ^ static_cast<std::uint64_t>(*x));
+    }
+    if (const auto* x = k.as_text()) {
+        return mix(kind ^ std::hash<std::string_view>{}(*x));
+    }
+    if (const auto* x = k.as_bytes()) {
+        return mix(kind ^ std::hash<std::string_view>{}(*x));
+    }
+    if (const auto* x = std::get_if<bool>(&k.v)) {
+        return mix(kind ^ static_cast<std::uint64_t>(*x));
+    }
+    if (const auto* x = k.as_array()) {
+        std::uint64_t h = kind;
+        for (const auto& item : *x) {
+            h = mix(h ^ key_hash(item));
+        }
+        return h;
+    }
+    if (const auto* x = k.as_map()) {
+        std::uint64_t h = kind;
+        for (const auto& e : *x) {
+            h += mix(key_hash(e.key) ^ (key_hash(e.value) * 31U));
+        }
+        return h;
+    }
+    return mix(kind); // null
+}
 
 inline auto same_key(const Value& a, const Value& b) -> bool {
     if (a.v.index() != b.v.index()) {
@@ -299,6 +338,10 @@ public:
                 if (n > max_items || n > (in_.size() - pos_) / 2) {
                     return std::unexpected(Error::too_large); // a pair takes two bytes
                 }
+                // Up to k_scan_limit keys are compared with each other, which is cheaper than hashing them.
+                if (n > k_scan_limit) {
+                    return large_map(n, depth);
+                }
                 std::vector<Entry> entries;
                 entries.reserve(static_cast<std::size_t>(n));
                 for (std::uint64_t i = 0; i < n; ++i) {
@@ -323,6 +366,42 @@ public:
     }
 
 private:
+    static constexpr std::uint64_t k_scan_limit = 16;
+
+    // A map of more than k_scan_limit entries. Each key's slot holds its place in `entries` plus one, so
+    // a key meets only the keys that hash as it does and a large map is not quadratic. The table stays
+    // under a quarter full. It lives in this function's frame so that small maps never pay for it.
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+    // NOLINTNEXTLINE(misc-no-recursion): depth is capped by max_depth
+    [[gnu::noinline]] auto large_map(std::uint64_t n, int depth) -> std::expected<Value, Error> {
+        std::array<std::uint16_t, 1024> slots{};
+        static_assert(max_items * 4 <= std::tuple_size_v<decltype(slots)>);
+        std::vector<Entry> entries;
+        entries.reserve(static_cast<std::size_t>(n));
+        for (std::uint64_t i = 0; i < n; ++i) {
+            auto k = item(depth + 1);
+            if (!k) {
+                return std::unexpected(k.error());
+            }
+            auto v = item(depth + 1);
+            if (!v) {
+                return std::unexpected(v.error());
+            }
+            for (std::size_t s = key_hash(*k) % slots.size();; s = (s + 1) % slots.size()) {
+                if (slots[s] == 0) {
+                    slots[s] = static_cast<std::uint16_t>(entries.size() + 1);
+                    break;
+                }
+                if (same_key(entries[slots[s] - 1U].key, *k)) {
+                    return std::unexpected(Error::duplicate_key);
+                }
+            }
+            entries.push_back({.key = std::move(*k), .value = std::move(*v)});
+        }
+        return Value{.v = std::move(entries)};
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+
     auto argument(unsigned info) -> std::expected<std::uint64_t, Error> {
         if (info < 24) {
             return info;
