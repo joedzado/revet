@@ -781,8 +781,8 @@ public:
     // values without a text copy of every cell in between.
     //   auto names = h.query_map("select name from t", [](const auto& c) { return std::string(c.text(0)); });
     template<typename Fn, typename... Args>
-    auto query_map(std::string_view sql, Fn fn,
-                   Args&&... args) const -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
+    auto query_map(std::string_view sql, Fn fn, Args&&... args) const
+        -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
         std::vector<std::invoke_result_t<Fn&, const Columns&>> out;
         run_typed<>(
             sql,
