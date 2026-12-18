@@ -3085,9 +3085,25 @@ private:
 } // namespace detail
 
 namespace detail {
+// The route table listen() is serving and its index. listen() holds the table for as long as it
+// serves, and a table must not change while requests use it, so its lookups skip the check that the
+// table still matches its index: that check reads every route path, on every request. A pin is never
+// freed, so a lookup that read it just before listen() returned still has a live index.
+struct RoutePin {
+    const std::vector<Route>* routes = nullptr;
+    std::shared_ptr<const RouteIndex> index;
+};
+inline auto route_pin() -> std::atomic<const RoutePin*>& {
+    static std::atomic<const RoutePin*> pin{nullptr};
+    return pin;
+}
+
 // The route for `path` through the route table's index, built once per table and thread.
 inline auto find_route_with(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params,
                             RouteIndex::Params mode) -> const Route* {
+    if (const RoutePin* pin = route_pin().load(std::memory_order_acquire); pin != nullptr && pin->routes == &all_routes) {
+        return pin->index->find(all_routes, path, out_params, mode);
+    }
     struct Slot {
         const std::vector<Route>* vec = nullptr;
         std::shared_ptr<const RouteIndex> idx;
@@ -3811,11 +3827,25 @@ inline void listen(const std::vector<Route>& all_routes) {
     detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
     detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
 
-    // Pre-warm the compiled RouteIndex once before accepting traffic.
+    // Index the routes once before accepting traffic, and pin them for as long as this call serves.
     {
         ParamMap dummy;
         (void)find_route(all_routes, "/", dummy);
     }
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): never freed, see RoutePin
+    detail::route_pin().store(new detail::RoutePin{.routes = &all_routes,
+                                                   .index = std::make_shared<const detail::RouteIndex>(all_routes)},
+                              std::memory_order_release);
+    struct Unpin {
+        Unpin() = default;
+        Unpin(const Unpin&) = delete;
+        auto operator=(const Unpin&) -> Unpin& = delete;
+        Unpin(Unpin&&) = delete;
+        auto operator=(Unpin&&) -> Unpin& = delete;
+        ~Unpin() {
+            detail::route_pin().store(nullptr, std::memory_order_release);
+        }
+    } const unpin;
 
     auto listen_on = [&](const std::string& address) -> pollfd {
         const auto fd = detail::open_listener(address, cfg.port);
