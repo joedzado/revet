@@ -2717,25 +2717,39 @@ public:
         if (!has_param_routes_) {
             return nullptr;
         }
-        // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup).
+        return find_param(routes, path, out_params);
+    }
+
+    // The parameterized half of find(), kept out of line so that a static hit stays a short call.
+    [[gnu::noinline]] auto find_param(const std::vector<Route>& routes, std::string_view path,
+                                      ParamMap& out_params) const -> const Route* {
+        // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup). One
+        // pass over the bytes finds every slash and whether any '%' needs decoding; a path is a few
+        // dozen bytes, where a library search call per segment costs more than the bytes do.
         std::array<std::string_view, kMaxInlineSegs> segs{};
         std::size_t n_segs = 0;
-        std::size_t pos = 0;
         bool overflow = false;
-        while (true) {
-            const std::size_t slash = path.find('/', pos);
-            const auto seg = (slash == std::string_view::npos) ? path.substr(pos) : path.substr(pos, slash - pos);
-            if (n_segs < segs.size()) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-                segs[n_segs++] = seg;
-            } else {
-                overflow = true;
-                break;
+        bool has_escape = false;
+        {
+            const char* const base = path.data();
+            std::size_t start = 0;
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-constant-array-index)
+            for (std::size_t i = 0;; ++i) {
+                if (i == path.size() || base[i] == '/') {
+                    if (n_segs == segs.size()) {
+                        overflow = true;
+                        break;
+                    }
+                    segs[n_segs++] = std::string_view(base + start, i - start);
+                    if (i == path.size()) {
+                        break;
+                    }
+                    start = i + 1;
+                } else {
+                    has_escape |= base[i] == '%';
+                }
             }
-            if (slash == std::string_view::npos) {
-                break;
-            }
-            pos = slash + 1;
+            // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-constant-array-index)
         }
         if (overflow || n_segs >= kMaxInlineSegs) {
             for (const auto& cr : overflow_routes_) {
@@ -2764,7 +2778,7 @@ public:
             for (const auto& [idx, name] : cr.params) {
                 const std::string_view v = segs[idx];
                 keys.emplace_back(name);
-                vals.push_back(v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
+                vals.push_back(has_escape && v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
             }
             out_params.data.replace(std::move(keys), std::move(vals));
             return &routes[cr.route_index];
@@ -2781,14 +2795,14 @@ public:
         // Only routes whose literal at filter.seg is this path's segment, and routes with a parameter
         // there, can match. Both lists are in bucket order, so taking the lower position first tries
         // the candidates in the order the whole bucket would have.
-        static const std::vector<std::uint32_t> k_no_routes;
-        const auto hit = filter.exact.find(segs[filter.seg]);
-        const std::vector<std::uint32_t>& exact = hit != filter.exact.end() ? hit->second : k_no_routes;
-        std::size_t e = 0;
-        std::size_t w = 0;
-        while (e < exact.size() || w < filter.wild.size()) {
-            const bool take_exact = w == filter.wild.size() || (e < exact.size() && exact[e] < filter.wild[w]);
-            const std::uint32_t at = take_exact ? exact[e++] : filter.wild[w++];
+        const Filter::Group group = filter.find(segs[filter.seg]);
+        const std::vector<std::uint32_t>& at_routes = filter.routes;
+        std::uint32_t e = group.begin;
+        std::uint32_t w = filter.wild_begin;
+        const auto w_end = static_cast<std::uint32_t>(filter.routes.size());
+        while (e < group.end || w < w_end) {
+            const bool take_exact = w == w_end || (e < group.end && at_routes[e] < at_routes[w]);
+            const std::uint32_t at = take_exact ? at_routes[e++] : at_routes[w++];
             if (const Route* r = try_route(bucket[at])) {
                 return r;
             }
@@ -2898,14 +2912,42 @@ private:
     // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 
     std::vector<StaticSlot> static_slots_;
-    // Narrows one depth's routes by the segment where they differ most. `exact` maps a literal at that
-    // segment to the bucket positions that have it, `wild` lists the positions with a parameter there.
+    // Narrows one depth's routes by the segment where they differ most. `groups` is an open-addressed
+    // table from a literal at that segment to a run of `routes` holding the bucket positions that have
+    // it; the positions with a parameter there are the run from `wild_begin` to the end. A lookup reads
+    // one group and then one run, both in arrays.
     struct Filter {
         static constexpr std::size_t k_none = static_cast<std::size_t>(-1);
         static constexpr std::size_t k_min_routes = 8; // below this a filter costs more than the scan
+        struct Group {
+            std::uint64_t hash = 0;
+            std::string_view literal;
+            std::uint32_t begin = 0;
+            std::uint32_t end = 0; // begin == end: an empty cell, or no route has the literal
+        };
         std::size_t seg = k_none;
-        std::unordered_map<std::string_view, std::vector<std::uint32_t>> exact;
-        std::vector<std::uint32_t> wild;
+        std::vector<Group> groups;
+        std::vector<std::uint32_t> routes;
+        std::uint32_t wild_begin = 0;
+
+        static auto hash_of(std::string_view s) noexcept -> std::uint64_t {
+            return std::hash<std::string_view>{}(s);
+        }
+        [[nodiscard]] auto find(std::string_view literal) const noexcept -> Group {
+            const std::uint64_t h = hash_of(literal);
+            const std::size_t mask = groups.size() - 1;
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            for (std::size_t i = h & mask;; i = (i + 1) & mask) {
+                const Group& g = groups[i];
+                if (g.begin == g.end) {
+                    return {};
+                }
+                if (g.hash == h && g.literal == literal) {
+                    return g;
+                }
+            }
+            // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        }
     };
 
     static void build_filter(const std::vector<CompiledParamRoute>& bucket, Filter& out, std::size_t depth) {
@@ -2936,15 +2978,53 @@ private:
             return;
         }
         out.seg = best_seg;
+        // Each position under its literal, or under none; sorting by literal then position puts every
+        // literal's positions in one run, in bucket order, and the parameter positions last.
+        std::vector<std::pair<std::optional<std::string_view>, std::uint32_t>> keyed;
+        keyed.reserve(bucket.size());
         for (std::uint32_t at = 0; at < bucket.size(); ++at) {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
             const auto& lits = bucket[at].literals;
             const auto lit = std::ranges::find(lits, best_seg, [](const auto& l) -> std::size_t { return l.first; });
-            if (lit != lits.end()) {
-                out.exact[lit->second].push_back(at);
-            } else {
-                out.wild.push_back(at);
+            keyed.emplace_back(lit != lits.end() ? std::optional(lit->second) : std::nullopt, at);
+        }
+        std::ranges::sort(keyed, [](const auto& a, const auto& b) noexcept -> bool {
+            if (a.first.has_value() != b.first.has_value()) {
+                return a.first.has_value(); // literals first
             }
+            if (a.first != b.first) {
+                return *a.first < *b.first;
+            }
+            return a.second < b.second;
+        });
+        out.groups.assign(std::bit_ceil((best_distinct * 2) + 1), Filter::Group{});
+        const std::size_t mask = out.groups.size() - 1;
+        out.routes.reserve(keyed.size());
+        out.wild_begin = static_cast<std::uint32_t>(keyed.size());
+        for (std::size_t i = 0; i < keyed.size();) {
+            if (!keyed[i].first) {
+                out.wild_begin = static_cast<std::uint32_t>(i);
+                for (; i < keyed.size(); ++i) {
+                    out.routes.push_back(keyed[i].second);
+                }
+                break;
+            }
+            const std::string_view literal = *keyed[i].first;
+            Filter::Group g{.hash = Filter::hash_of(literal),
+                            .literal = literal,
+                            .begin = static_cast<std::uint32_t>(out.routes.size()),
+                            .end = 0};
+            for (; i < keyed.size() && keyed[i].first == literal; ++i) {
+                out.routes.push_back(keyed[i].second);
+            }
+            g.end = static_cast<std::uint32_t>(out.routes.size());
+            std::size_t cell = g.hash & mask;
+            // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            while (out.groups[cell].begin != out.groups[cell].end) {
+                cell = (cell + 1) & mask;
+            }
+            out.groups[cell] = g;
+            // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
         }
     }
 
