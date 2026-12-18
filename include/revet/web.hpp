@@ -2694,6 +2694,10 @@ public:
         if (overflow_routes_.size() > 1) {
             std::ranges::stable_sort(overflow_routes_, by_specificity);
         }
+        for (std::size_t depth = 0; depth < by_depth_.size(); ++depth) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+            build_filter(by_depth_[depth], filters_[depth], depth);
+        }
     }
 
     [[nodiscard]] auto matches_source(const std::vector<Route>& routes) const noexcept -> bool {
@@ -2737,19 +2741,13 @@ public:
             }
             return nullptr;
         }
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
         const auto& bucket = by_depth_[n_segs];
-        for (const auto& cr : bucket) {
-            bool ok = true;
+        const auto try_route = [&](const CompiledParamRoute& cr) -> const Route* {
             for (const auto& [idx, lit] : cr.literals) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
                 if (segs[idx] != lit) {
-                    ok = false;
-                    break;
+                    return nullptr;
                 }
-            }
-            if (!ok) {
-                continue;
             }
             if (cr.params.empty()) {
                 out_params.data.clear();
@@ -2760,15 +2758,39 @@ public:
             keys.reserve(cr.params.size());
             vals.reserve(cr.params.size());
             for (const auto& [idx, name] : cr.params) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
                 const std::string_view v = segs[idx];
                 keys.emplace_back(name);
                 vals.push_back(v.contains('%') ? sanitize::url_decode_path(v) : std::string(v));
             }
             out_params.data.replace(std::move(keys), std::move(vals));
             return &routes[cr.route_index];
+        };
+        const Filter& filter = filters_[n_segs];
+        if (filter.seg == Filter::k_none) {
+            for (const auto& cr : bucket) {
+                if (const Route* r = try_route(cr)) {
+                    return r;
+                }
+            }
+            return nullptr;
+        }
+        // Only routes whose literal at filter.seg is this path's segment, and routes with a parameter
+        // there, can match. Both lists are in bucket order, so taking the lower position first tries
+        // the candidates in the order the whole bucket would have.
+        static const std::vector<std::uint32_t> k_no_routes;
+        const auto hit = filter.exact.find(segs[filter.seg]);
+        const std::vector<std::uint32_t>& exact = hit != filter.exact.end() ? hit->second : k_no_routes;
+        std::size_t e = 0;
+        std::size_t w = 0;
+        while (e < exact.size() || w < filter.wild.size()) {
+            const bool take_exact = w == filter.wild.size() || (e < exact.size() && exact[e] < filter.wild[w]);
+            const std::uint32_t at = take_exact ? exact[e++] : filter.wild[w++];
+            if (const Route* r = try_route(bucket[at])) {
+                return r;
+            }
         }
         return nullptr;
+        // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
     }
 
     static auto signature_of(const std::vector<Route>& routes) noexcept -> std::uint64_t {
@@ -2807,7 +2829,58 @@ private:
     std::uint64_t sig_ = 0;
     bool has_param_routes_ = false;
     std::unordered_map<std::string_view, std::size_t> static_map_;
+    // Narrows one depth's routes by the segment where they differ most. `exact` maps a literal at that
+    // segment to the bucket positions that have it, `wild` lists the positions with a parameter there.
+    struct Filter {
+        static constexpr std::size_t k_none = static_cast<std::size_t>(-1);
+        static constexpr std::size_t k_min_routes = 8; // below this a filter costs more than the scan
+        std::size_t seg = k_none;
+        std::unordered_map<std::string_view, std::vector<std::uint32_t>> exact;
+        std::vector<std::uint32_t> wild;
+    };
+
+    static void build_filter(const std::vector<CompiledParamRoute>& bucket, Filter& out, std::size_t depth) {
+        if (bucket.size() < Filter::k_min_routes) {
+            return;
+        }
+        // The segment with the most different literals splits the bucket into the smallest groups.
+        std::size_t best_seg = Filter::k_none;
+        std::size_t best_distinct = 1; // one literal shared by every route narrows nothing
+        for (std::size_t seg = 0; seg < depth; ++seg) {
+            std::vector<std::string_view> lits;
+            for (const auto& cr : bucket) {
+                for (const auto& [idx, lit] : cr.literals) {
+                    if (idx == seg) {
+                        lits.push_back(lit);
+                    }
+                }
+            }
+            std::ranges::sort(lits);
+            const auto dup = std::ranges::unique(lits);
+            const auto distinct = static_cast<std::size_t>(std::ranges::distance(lits.begin(), dup.begin()));
+            if (distinct > best_distinct) {
+                best_distinct = distinct;
+                best_seg = seg;
+            }
+        }
+        if (best_seg == Filter::k_none) {
+            return;
+        }
+        out.seg = best_seg;
+        for (std::uint32_t at = 0; at < bucket.size(); ++at) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+            const auto& lits = bucket[at].literals;
+            const auto lit = std::ranges::find(lits, best_seg, [](const auto& l) -> std::size_t { return l.first; });
+            if (lit != lits.end()) {
+                out.exact[lit->second].push_back(at);
+            } else {
+                out.wild.push_back(at);
+            }
+        }
+    }
+
     std::array<std::vector<CompiledParamRoute>, kMaxInlineSegs> by_depth_;
+    std::array<Filter, kMaxInlineSegs> filters_;
     std::vector<CompiledParamRoute> overflow_routes_;
 };
 
