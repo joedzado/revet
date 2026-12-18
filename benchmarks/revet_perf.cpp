@@ -1098,11 +1098,13 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
     // The route matched is the last of its depth: a trie would not care how many come before it.
     cases.push_back({"cx_route_index last of 20 at one depth", [&] {
                          web::ParamMap params;
-                         do_not_optimize(fx.param_index_20->find(fx.param_routes_20, "/r19/42/items/7", params));
+                         do_not_optimize(fx.param_index_20->find(fx.param_routes_20, "/r19/42/items/7", params,
+                                                                 web::detail::RouteIndex::Params::borrowed));
                      }});
     cases.push_back({"cx_route_index last of 200 at one depth", [&] {
                          web::ParamMap params;
-                         do_not_optimize(fx.param_index_200->find(fx.param_routes_200, "/r199/42/items/7", params));
+                         do_not_optimize(fx.param_index_200->find(fx.param_routes_200, "/r199/42/items/7", params,
+                                                                  web::detail::RouteIndex::Params::borrowed));
                      }});
 
     // The same 2 KB leaf wrapped in 4 or 64 divs. One buffer would copy the leaf once either way.

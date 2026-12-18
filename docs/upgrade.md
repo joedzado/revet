@@ -53,6 +53,13 @@ New: users, login sessions, passkeys, magic links and auth rate limits (see [aut
 - **CBOR arrays and maps are capped at 256 entries**; a larger attestation is rejected.
 - **`register_finish` must come from the caller that started the ceremony.** A client adding a passkey sends its bearer token to `register_finish` as well as `register_options`; one without a token can only finish a new-account ceremony. `register_finish` also checks an `Authorization` header the way `register_options` does: a stale or invalid bearer on a new-account finish is refused with 401, so clients should send no header until they hold a valid token. Library callers of `finish_registration` pass `Expect::user(id)` or `Expect::new_account()` (see [auth.md](auth.md)); the default `Expect::any()` accepts any challenge, as before.
 
+## 0.4.1 → next (faster routing and static files)
+
+Apps build as they are. Two things a handler sees have changed:
+
+- **A file `serve_file` caches comes with an empty `body`.** Its bytes are sent from the cache; read them with `r.payload()`. To change the file before it is sent, copy it first: `r.body = r.payload();`, then edit `body`. A non-empty `body` is sent in place of the file. A status with no body (1xx, 204, 304) never sends the file. Only compressible files in the cache's size range are cached, so images still come with their bytes in `body`.
+- **Route params are views into the request.** `req.params` reads as before, but a copy of it is only good while the request lives. To keep params past the request (a background job, a cache), take `req.params.owned()`. `web::find_route` still copies, as before.
+
 ## Cookie key behavior across upgrades
 
 The framework uses `REVET_COOKIE_KEY` for AEAD on state cookies and the CSRF cookie. Upgrades **do not** rotate this key — old cookies remain valid. The same key produces the same ciphertext format across framework versions.

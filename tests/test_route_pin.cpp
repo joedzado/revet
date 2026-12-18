@@ -68,7 +68,6 @@ auto fetch(const std::string& path) -> std::string {
     const auto body = out.find("\r\n\r\n");
     return body == std::string::npos ? out : out.substr(body + 4);
 }
-} // namespace
 
 auto free_port() -> int {
     const int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -83,6 +82,7 @@ auto free_port() -> int {
     close(fd);
     return ntohs(a.sin_port);
 }
+} // namespace
 
 TEST_CASE("route pin: a running server routes static and parameterized paths", "[router]") {
     g_port = free_port();
