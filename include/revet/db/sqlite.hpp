@@ -15,6 +15,7 @@
 #include <format>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -231,7 +232,6 @@ public:
     struct Entry {
         sqlite3_stmt* stmt = nullptr; // null for a script
         bool script = false;          // more than one statement: only sqlite3_exec runs all of it
-        std::uint64_t used = 0;
     };
 
     explicit StmtCache(std::size_t capacity) : capacity_(capacity) {}
@@ -253,48 +253,53 @@ public:
             return;
         }
         generation_ = now;
-        std::erase_if(map_, [](const auto& item) -> bool {
-            const Entry& entry = item.second;
-            if (entry.stmt != nullptr && sqlite3_stmt_busy(entry.stmt) != 0) {
-                return false; // mid-run: it stays until its run ends
+        for (auto it = order_.begin(); it != order_.end();) {
+            if (!idle(it->entry)) {
+                ++it; // mid-run: it stays until its run ends
+                continue;
             }
-            sqlite3_finalize(entry.stmt);
-            return true;
-        });
+            it = drop(it);
+        }
     }
     auto find(std::string_view sql) -> Entry* {
         const auto it = map_.find(sql);
         if (it == map_.end()) {
             return nullptr;
         }
-        it->second.used = ++tick_;
-        return &it->second;
+        if (it->second != order_.begin()) {
+            order_.splice(order_.begin(), order_, it->second);
+        }
+        return &it->second->entry;
     }
     // Keeps stmt and owns it from then on. At capacity the least recently used idle statement
     // makes room; false, with stmt left to the caller, when every statement is mid-run.
     [[nodiscard]] auto put(std::string_view sql, sqlite3_stmt* stmt, bool script) -> bool {
         if (map_.size() >= capacity_) {
-            auto victim = map_.end();
-            for (auto it = map_.begin(); it != map_.end(); ++it) {
-                const bool idle = it->second.stmt == nullptr || sqlite3_stmt_busy(it->second.stmt) == 0;
-                if (idle && (victim == map_.end() || it->second.used < victim->second.used)) {
+            // `order_` runs from the statement used last to the one used longest ago, so the victim is
+            // the first idle one from its end: the last node itself unless that one is mid-run.
+            auto victim = order_.end();
+            for (auto it = order_.end(); it != order_.begin();) {
+                --it;
+                if (idle(it->entry)) {
                     victim = it;
+                    break;
                 }
             }
-            if (victim == map_.end()) {
+            if (victim == order_.end()) {
                 return false;
             }
-            sqlite3_finalize(victim->second.stmt);
-            map_.erase(victim);
+            (void)drop(victim);
         }
-        map_.emplace(std::string(sql), Entry{.stmt = stmt, .script = script, .used = ++tick_});
+        order_.push_front(Node{.sql = std::string(sql), .entry = Entry{.stmt = stmt, .script = script}});
+        map_.insert_or_assign(std::string_view(order_.front().sql), order_.begin());
         return true;
     }
     void clear() noexcept {
-        for (auto& [sql, entry] : map_) {
-            sqlite3_finalize(entry.stmt);
+        for (auto& node : order_) {
+            sqlite3_finalize(node.entry.stmt);
         }
         map_.clear();
+        order_.clear();
     }
 
 private:
@@ -304,9 +309,29 @@ private:
             return std::hash<std::string_view>{}(sql);
         }
     };
-    std::unordered_map<std::string, Entry, SqlHash, std::equal_to<>> map_;
+    // A list node never moves, so the Entry that find() hands out and the text the map's key views
+    // both stay where they are while the node is moved to the front.
+    struct Node {
+        std::string sql;
+        Entry entry;
+    };
+    using Order = std::list<Node>;
+
+    static auto idle(const Entry& entry) noexcept -> bool {
+        return entry.stmt == nullptr || sqlite3_stmt_busy(entry.stmt) == 0;
+    }
+    // Finalizes a node's statement and forgets it; returns the node after it.
+    auto drop(Order::iterator node) -> Order::iterator {
+        sqlite3_finalize(node->entry.stmt);
+        if (const auto it = map_.find(std::string_view(node->sql)); it != map_.end() && it->second == node) {
+            map_.erase(it);
+        }
+        return order_.erase(node);
+    }
+
+    Order order_; // most recently used first
+    std::unordered_map<std::string_view, Order::iterator, SqlHash, std::equal_to<>> map_;
     std::size_t capacity_;
-    std::uint64_t tick_ = 0;
     std::uint64_t generation_ = schema_generation().load(std::memory_order_relaxed);
 };
 
