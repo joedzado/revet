@@ -1691,9 +1691,15 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
         // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
         const auto word = [](std::string_view s) noexcept -> std::uint64_t {
             std::uint64_t w = 0;
-            // Short keys are zero-padded after their bytes, so both lengths share one byte layout.
-            std::memcpy(&w, s.data(), std::min(s.size(), sizeof(w)));
-            return std::endian::native == std::endian::little ? std::byteswap(w) : w;
+            if (s.size() >= sizeof(w)) {
+                std::memcpy(&w, s.data(), sizeof(w));
+                return std::endian::native == std::endian::little ? std::byteswap(w) : w;
+            }
+            // A short key is built big-endian directly, zero-padded after its bytes, on any host.
+            for (std::size_t i = 0; i < s.size(); ++i) {
+                w |= static_cast<std::uint64_t>(static_cast<unsigned char>(s[i])) << (56U - (i * 8U));
+            }
+            return w;
         };
         if (v.size() <= 24) {
             // What a browser sends, about 20 headers. Walking back from the end is the cheapest way to
