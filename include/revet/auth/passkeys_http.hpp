@@ -36,6 +36,7 @@
 #include "../json_write.hpp"
 #include "../log.hpp"
 #include "../web.hpp"
+#include "http_common.hpp"
 #include "passkeys.hpp"
 #include "tokens.hpp"
 
@@ -134,21 +135,6 @@ inline auto login_failure(const Failure& f) -> web::Response {
     return web::api::error(web::status::unauthorized, "login_failed");
 }
 
-// No Authorization header: nullopt, fine. One that does not verify: an error response.
-inline auto optional_user(const web::Request& req) -> std::expected<std::optional<tokens::Principal>, web::Response> {
-    const auto header = req.headers.get("authorization");
-    if (header.empty()) {
-        return std::optional<tokens::Principal>{};
-    }
-    if (!std::string_view(header).starts_with("Bearer ")) {
-        return std::unexpected(web::api::error(web::status::unauthorized, "unauthorized"));
-    }
-    auto p = tokens::verify_access(std::string_view(header).substr(7));
-    if (!p) {
-        return std::unexpected(web::api::error(web::status::unauthorized, "unauthorized"));
-    }
-    return p;
-}
 
 inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
     if (s.size() <= max_bytes) {
@@ -165,7 +151,7 @@ inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
 
 template<typename Open>
 auto register_options(const web::Request& req, Open open) -> web::Response {
-    const auto who = detail::optional_user(req);
+    const auto who = http_detail::optional_user(req);
     if (!who) {
         return who.error();
     }
@@ -197,7 +183,7 @@ auto register_options(const web::Request& req, Open open) -> web::Response {
 
 template<typename Open>
 auto register_finish(const web::Request& req, Open open) -> web::Response {
-    const auto who = detail::optional_user(req);
+    const auto who = http_detail::optional_user(req);
     if (!who) {
         return who.error();
     }

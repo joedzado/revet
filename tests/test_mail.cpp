@@ -2,6 +2,8 @@
 // retrying outbox.
 #include <algorithm>
 #include <atomic>
+#include <mutex>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <csignal>
 #include <random>
@@ -304,6 +306,42 @@ TEST_CASE("mail: the outbox retries through a real server that refuses at first"
     box.drain();
     REQUIRE(sink.connections() == 3);
     REQUIRE(sink.messages().size() == 1);
+}
+
+// Regression: the single worker slept through a failed message's backoff holding it, so one bad
+// recipient delayed every other queued mail by up to 10 minutes per retry.
+TEST_CASE("mail: a message waiting to retry does not hold up the mail behind it", "[mail]") {
+    std::mutex mu;
+    std::vector<std::string> delivered;
+    std::atomic<int> bad_calls{0};
+    mail::Outbox box(
+        [&](const mail::Message& m, std::string& e) -> bool {
+            if (m.to == "bad@example.com") {
+                ++bad_calls;
+                e = "mailbox unavailable";
+                return false;
+            }
+            const std::scoped_lock l(mu);
+            delivered.push_back(m.to);
+            return true;
+        },
+        2, 10s);
+    box.enqueue({.to = "bad@example.com", .subject = "s", .text = "t"});
+    box.enqueue({.to = "ann@example.com", .subject = "s", .text = "t"});
+    box.enqueue({.to = "bob@example.com", .subject = "s", .text = "t"});
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        {
+            const std::scoped_lock l(mu);
+            if (delivered.size() == 2) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    const std::scoped_lock l(mu);
+    REQUIRE(delivered == std::vector<std::string>{"ann@example.com", "bob@example.com"});
+    REQUIRE(bad_calls == 1); // its retry is 10 s away
 }
 
 TEST_CASE("mail: destroying an outbox with work pending does not hang", "[mail]") {

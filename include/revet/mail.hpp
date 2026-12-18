@@ -326,7 +326,7 @@ public:
             if (!worker_.joinable()) {
                 worker_ = std::thread([this] -> void { run(); });
             }
-            queue_.push_back({.message = std::move(m), .attempts = 0});
+            queue_.push_back({.message = std::move(m), .attempts = 0, .due = Clock::now()});
         }
         cv_.notify_all();
     }
@@ -338,23 +338,50 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
     struct Item {
         Message message;
         int attempts;
+        Clock::time_point due; // a failed message waits here; others are sent meanwhile
     };
 
+    // The wait before retry number `attempts`: pause_, then x4 each time, capped at 10 minutes.
+    [[nodiscard]] auto backoff(int attempts) const -> std::chrono::milliseconds {
+        static constexpr std::chrono::milliseconds k_max_backoff = std::chrono::minutes(10);
+        auto wait = std::max(pause_, std::chrono::milliseconds{0});
+        for (int i = 1; i < attempts; ++i) {
+            if (wait >= k_max_backoff / 4) {
+                return k_max_backoff;
+            }
+            wait *= 4;
+        }
+        return wait;
+    }
+
+    // Sends the earliest-due message whenever one is due. A message waiting to retry stays in the
+    // queue, so it never holds up mail behind it. On stop, what is due is still sent; retries not
+    // yet due are dropped, with a log line.
     void run() {
         std::unique_lock lock(mu_);
         while (true) {
-            cv_.wait(lock, [this] -> bool { return stop_ || !queue_.empty(); });
-            if (queue_.empty()) {
+            const auto next = std::ranges::min_element(queue_, {}, &Item::due); // first of equals: FIFO
+            const bool due = next != queue_.end() && next->due <= Clock::now();
+            if (!due) {
                 if (stop_) {
+                    if (!queue_.empty()) {
+                        log::warn("mail outbox stopping: {} message(s) waiting to retry are dropped", queue_.size());
+                    }
                     return;
+                }
+                if (next == queue_.end()) {
+                    cv_.wait(lock);
+                } else {
+                    cv_.wait_until(lock, next->due);
                 }
                 continue;
             }
-            auto item = std::move(queue_.front());
-            queue_.pop_front();
+            auto item = std::move(*next);
+            queue_.erase(next);
             busy_ = true;
             lock.unlock();
 
@@ -368,31 +395,16 @@ private:
             ++item.attempts;
             const auto at = item.message.to.rfind('@');
             const auto domain = at == std::string::npos ? std::string("?") : item.message.to.substr(at + 1);
-            if (!ok) {
-                if (item.attempts < attempts_) {
-                    log::warn("mail to @{} failed ({}), will retry", domain, error);
-                    static constexpr std::chrono::milliseconds k_max_backoff = std::chrono::minutes(10);
-                    auto wait = std::max(pause_, std::chrono::milliseconds{0});
-                    for (int i = 1; i < item.attempts; ++i) {
-                        if (wait >= k_max_backoff / 4) {
-                            wait = k_max_backoff;
-                            break;
-                        }
-                        wait *= 4;
-                    }
-                    lock.lock();
-                    const bool stopped = cv_.wait_for(lock, wait, [this] -> bool { return stop_; });
-                    if (!stopped) {
-                        queue_.push_front(std::move(item));
-                    }
-                    busy_ = false;
-                    idle_cv_.notify_all();
-                    continue;
-                }
-                log::error("mail to @{} given up after {} attempts: {}", domain, item.attempts, error);
-            }
+
             lock.lock();
             busy_ = false;
+            if (!ok && item.attempts < attempts_) {
+                log::warn("mail to @{} failed ({}), will retry", domain, error);
+                item.due = Clock::now() + backoff(item.attempts);
+                queue_.push_back(std::move(item));
+            } else if (!ok) {
+                log::error("mail to @{} given up after {} attempts: {}", domain, item.attempts, error);
+            }
             idle_cv_.notify_all();
         }
     }
