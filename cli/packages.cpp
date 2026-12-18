@@ -413,7 +413,8 @@ auto on_installed(State& st, const Event& e) -> bool {
         } else if (lat->second != *find_dep(st.installed, name)) {
             const std::string ref = lat->second;
             if (set_dep(st, name, ref)) {
-                st.status = {.text = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)", .ok = true};
+                st.status = {.text = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)",
+                             .ok = true};
             }
         } else {
             st.status = {.text = name + " is already at latest (" + ref_version(lat->second) + ")"};

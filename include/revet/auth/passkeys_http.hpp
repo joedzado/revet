@@ -131,8 +131,6 @@ inline auto login_failure(const Failure& f) -> web::Response {
     return web::api::error(web::status::unauthorized, "login_failed");
 }
 
-
-
 } // namespace detail
 
 template<typename Open>

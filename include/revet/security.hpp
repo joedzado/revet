@@ -6,8 +6,9 @@
 //   // Inside a route/layout:
 //   html::standard_head({.title = "Home", .nonce = web::security::current_nonce()});
 
-#include "html.hpp"
 #include "web.hpp"
+
+#include "html.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>

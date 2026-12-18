@@ -272,8 +272,8 @@ auto cmd_new(std::string_view name_view, bool empty) -> int {
     }
 
     write_file(dest / ".revet_version", framework_version());
-    write_file(dest / ".gitignore",
-               "# generated\nCMakeLists.txt\nbuild/\nprofiles/\n\n# runtime data\ndata/\n*.sqlite-shm\n*.sqlite-wal\n\n.DS_Store\n");
+    write_file(dest / ".gitignore", "# generated\nCMakeLists.txt\nbuild/\nprofiles/\n\n# runtime "
+                                    "data\ndata/\n*.sqlite-shm\n*.sqlite-wal\n\n.DS_Store\n");
 
     for (const auto& cmd : std::vector<std::vector<std::string>>{
              {"git", "init"}, {"git", "add", "."}, {"git", "commit", "-m", "Initial commit from revet template"}}) {

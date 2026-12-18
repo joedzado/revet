@@ -102,7 +102,8 @@ auto gen_states(const Ctx& ctx) -> int {
     const auto add_types = [&](const Lines& found) -> void { types.insert(found.begin(), found.end()); };
     for (const auto& f : files) {
         const std::string content = read_text(f);
-        // web::State<T> / web::Flash<T> arguments, ctx.state(T{...}) / ctx.flash(T{...}) writes, has / clear / require<T>.
+        // web::State<T> / web::Flash<T> arguments, ctx.state(T{...}) / ctx.flash(T{...}) writes, has / clear /
+        // require<T>.
         add_types(captures<R"RE(web::(State|Flash)<(\w+)>)RE", 2>(content));
         add_types(captures<R"RE(\.(?:state|flash)\((\w+)\s*\{)RE">(content));
         add_types(captures<R"RE((?:has|clear|require)<(\w+)>)RE">(content));

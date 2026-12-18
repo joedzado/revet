@@ -1,6 +1,5 @@
 #pragma once
 
-#include "detail/reactor.hpp"
 #include "states.hpp"
 
 #include <algorithm>
@@ -8,6 +7,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+
+#include "detail/reactor.hpp"
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -2327,7 +2328,8 @@ inline void send_all(int fd, std::string_view data) {
 // (test_keepalive_header checks the two agree).
 inline constexpr int kKeepAliveMaxRequests = 1000;
 inline constexpr int kKeepAliveIdleSec = 15;
-inline constexpr std::string_view kKeepAliveHeaders = "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n";
+inline constexpr std::string_view kKeepAliveHeaders =
+    "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n";
 
 inline void send_response(int fd, const Response& resp, bool head_only = false, bool keep_alive = false) {
     std::string head;

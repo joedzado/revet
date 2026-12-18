@@ -2,12 +2,12 @@
 // retrying outbox.
 #include <algorithm>
 #include <atomic>
-#include <mutex>
-#include <vector>
 #include <catch2/catch_test_macros.hpp>
 #include <csignal>
+#include <mutex>
 #include <random>
 #include <revet/mail.hpp>
+#include <vector>
 
 #include "smtp_sink.hpp"
 

@@ -1,10 +1,9 @@
 // Regression: keep-alive responses advertised "timeout=5, max=100" while the reactor kept idle
 // connections 15 s and served 1000 requests each, so clients closed sockets early.
-#include <catch2/catch_test_macros.hpp>
-#include <revet/web.hpp>
-
 #include <array>
+#include <catch2/catch_test_macros.hpp>
 #include <charconv>
+#include <revet/web.hpp>
 #include <string>
 #include <sys/socket.h>
 #include <unistd.h>

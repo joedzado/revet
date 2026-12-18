@@ -6,11 +6,11 @@
 #include <limits>
 #include <mutex>
 #include <revet/http_client.hpp>
-
-#include "curl_global.hpp"
 #include <span>
 #include <string>
 #include <string_view>
+
+#include "curl_global.hpp"
 
 namespace http {
 

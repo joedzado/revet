@@ -125,6 +125,6 @@ TEST_CASE("an argument with no placeholder throws") {
     CHECK_THROWS_AS(h.exec("INSERT INTO t (i) VALUES (1)", 42), std::invalid_argument);
     CHECK_THROWS_AS(h.query("SELECT i FROM t WHERE i = ?", 1, 2), std::invalid_argument);
     CHECK(h.query("SELECT count(*) FROM t").at(0).at(0) == "0"); // the bad insert never ran
-    h.exec("INSERT INTO t (i) VALUES (?)", 7); // the cached statement still works afterwards
+    h.exec("INSERT INTO t (i) VALUES (?)", 7);                   // the cached statement still works afterwards
     CHECK(h.scalar<int>("SELECT i FROM t") == 7);
 }

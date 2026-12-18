@@ -694,8 +694,8 @@ auto manage(const Request& req, H& h, const Page& page, const Done& done = {}) -
             html::p{html::b{"Copy this key now. "},
                     "It is shown only once; the server keeps only a hash. Paste it into the client that will use it."},
             html::input{html::attr.class_("ak-secret"), html::attr.type("text"), html::attr("readonly", ""),
-                        html::attr.value(done.issued->key), ui::js::select_on_focus(),
-                        html::attr("size", "70"), html::attr("autocomplete", "off"), html::attr("spellcheck", "false")},
+                        html::attr.value(done.issued->key), ui::js::select_on_focus(), html::attr("size", "70"),
+                        html::attr("autocomplete", "off"), html::attr("spellcheck", "false")},
             html::p{"Send it as ", html::code{"Authorization: Bearer <key>"}, "."}});
     } else if (!done.message.empty()) {
         notice.emplace_back(html::p{html::attr.class_(done.error ? "ak-error" : "ak-ok"), done.message});
@@ -750,8 +750,7 @@ auto manage(const Request& req, H& h, const Page& page, const Done& done = {}) -
                                       html::attr.value("revoke")},
                           html::input{html::attr.type("hidden"), html::attr.name("ak_id"), html::attr.value(k.id)},
                           html::button{html::attr.type("submit"),
-                                       ui::js::confirm("Revoke this key? Clients using it stop working."),
-                                       "Revoke"}}}
+                                       ui::js::confirm("Revoke this key? Clients using it stop working."), "Revoke"}}}
                     : html::Node{}}});
     }
     return html::div{

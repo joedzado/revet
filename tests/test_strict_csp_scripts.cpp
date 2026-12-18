@@ -4,17 +4,20 @@
 #include <revet/css.hpp>
 #include <revet/html.hpp>
 #include <revet/ui.hpp>
-
 #include <string>
 
 namespace {
 struct NonceScope {
-    explicit NonceScope(std::string n) { html::detail::csp_nonce() = std::move(n); }
+    explicit NonceScope(std::string n) {
+        html::detail::csp_nonce() = std::move(n);
+    }
     NonceScope(const NonceScope&) = delete;
     auto operator=(const NonceScope&) -> NonceScope& = delete;
     NonceScope(NonceScope&&) = delete;
     auto operator=(NonceScope&&) -> NonceScope& = delete;
-    ~NonceScope() { html::detail::csp_nonce().clear(); }
+    ~NonceScope() {
+        html::detail::csp_nonce().clear();
+    }
 };
 } // namespace
 
