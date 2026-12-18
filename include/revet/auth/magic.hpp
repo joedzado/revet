@@ -93,11 +93,17 @@ enum class CompleteError : std::uint8_t {
     email_taken,  // Purpose::link, and the address already belongs to another user
 };
 
+// What spending a token did: exactly one of these.
+enum class Outcome : std::uint8_t {
+    signed_in, // an existing account
+    signed_up, // the link created the account
+    linked,    // Purpose::link: the address was added to the signed-in user
+};
+
 struct Completed {
     std::string user_id;
     std::string email;
-    bool new_user = false; // the link created the account
-    bool linked = false;   // Purpose::link: the address was added to a user
+    Outcome outcome = Outcome::signed_in;
 };
 
 namespace detail {
@@ -283,7 +289,7 @@ auto complete(H& h, std::string_view token, long long now = web::auth::detail::n
                 return std::unexpected(CompleteError::invalid_link);
         }
         out.user_id = owner;
-        out.linked = true;
+        out.outcome = Outcome::linked;
     } else if (const auto existing = find_user(h, "email", email)) {
         out.user_id = *existing;
     } else {
@@ -291,7 +297,7 @@ auto complete(H& h, std::string_view token, long long now = web::auth::detail::n
         if (!create_user_within(h, out.user_id, "email", email)) {
             return std::unexpected(CompleteError::invalid_link); // lost a race: roll back, try again
         }
-        out.new_user = true;
+        out.outcome = Outcome::signed_up;
     }
     tx.commit();
     return out;

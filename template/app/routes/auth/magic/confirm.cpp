@@ -33,7 +33,7 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
         resp.headers.data["Cache-Control"] = "no-store";
         return resp;
     }
-    if (done->linked) {
+    if (done->outcome == magic::Outcome::linked) {
         return web::redirect(urls::account_passkeys);
     }
     return web::redirect(urls::index).state(Session{.user_id = done->user_id});
