@@ -2686,6 +2686,25 @@ struct Route {
 
 namespace detail {
 
+// A route has one handler per method, sync or async. Both set would leave the sync one dead
+// (the async one is dispatched), so it is refused at startup instead of ignored.
+inline void check_routes(const std::vector<Route>& routes) {
+    for (const auto& r : routes) {
+        const std::array<std::pair<const char*, bool>, 5> both{{
+            {"GET", r.get && r.async_get},
+            {"POST", r.post && r.async_post},
+            {"PUT", r.put && r.async_put},
+            {"DELETE", r.del && r.async_del},
+            {"PATCH", r.patch && r.async_patch},
+        }};
+        for (const auto& [method, clash] : both) {
+            if (clash) {
+                throw StartupError(std::format("route {} has both a sync and an async {} handler", r.path, method), 1);
+            }
+        }
+    }
+}
+
 inline void register_static_css_route(std::vector<Route>& out) {
     const auto& url = html::detail::static_css_url();
     if (url.empty() || html::detail::all_css_block().empty()) {
@@ -3855,6 +3874,8 @@ inline void listen(const std::vector<Route>& all_routes) {
 
     detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
     detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
+
+    detail::check_routes(all_routes);
 
     // Index the routes once before accepting traffic, and pin them for as long as this call serves.
     // The table must not change from here on: lookups no longer check it against its index.
