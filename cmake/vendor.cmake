@@ -68,7 +68,11 @@ else()
         PREFIX "${REVET_SODIUM_PREFIX}"
         BUILD_IN_SOURCE TRUE
         CONFIGURE_COMMAND ./configure --prefix=${REVET_SODIUM_PREFIX} --disable-shared --enable-static CC=${CMAKE_C_COMPILER} "CFLAGS=${REVET_SODIUM_CFLAGS}" "LDFLAGS=${REVET_SODIUM_LDFLAGS}"
-        BUILD_COMMAND make
+        # make does not notice changed flags: after a re-configure it would re-pack the old objects.
+        # That shipped an unoptimised libsodium (argon2 27x slow) for weeks. The build step runs only
+        # when configure has, so cleaning first costs nothing in a tree that is up to date.
+        BUILD_COMMAND make clean
+        COMMAND make
         INSTALL_COMMAND make install
         BUILD_BYPRODUCTS "${REVET_SODIUM_PREFIX}/lib/libsodium.a"
     )
