@@ -33,8 +33,9 @@ If you're iterating very heavily on framework code, point a test app's `CMakeLis
 ## Tests
 
 ```bash
-rm -rf build             # blow away build dir
-cmake --build build && ctest --test-dir build   # run the C++ (Catch2) suite
+cmake -B build -S . -G Ninja && cmake --build build   # configure and build
+ctest --test-dir build                                 # run the C++ (Catch2) suite
+ctest --test-dir build -LE slow                        # skip template_e2e (builds a fresh app)
 ```
 
 Run a single C++ test:
@@ -85,18 +86,18 @@ There's no formal style guide — the `.clang-format` and `.clang-tidy` files ar
 
 For new framework features, add tests in `tests/` (C++) or the codegen fixture in `tests/codegen/`. The bar for merging: full suite still green, new feature has at least one happy-path test and one sad-path test.
 
-## Adding a codegen script
+## Adding a generator
 
-See [codegen.md → "Adding a new codegen script"](./codegen.md#adding-a-new-codegen-script).
+See [codegen.md → "Adding a generator"](./codegen.md#adding-a-generator).
 
 ## Adding a `[[revet::*]]` attribute
 
 The existing attributes (`model`, `external`, `toggle`, `form`, `export`) follow a common pattern:
 
 1. **Decide what to scan and where to scan it.** `[[revet::model]]` is per-struct, scanned across `app/**/*.hpp`. `[[revet::external]]` is per-function-declaration, scanned in `app/apis/*.hpp` only. Pick the scope your attribute needs.
-2. **Write a parser script** in `cmake/codegen/gen_<thing>.cpp`. Most existing parsers are regex-based — fine for the surface we control. Use `cmake/codegen/common.hpp` helpers (namespace tracking, write-if-changed) so your script behaves like the others.
+2. **Write a generator** in `cmake/codegen/gen_<thing>.cpp`. Most existing parsers are regex-based — fine for the surface we control. Use `cmake/codegen/common.hpp` helpers (namespace tracking, write-if-changed) so it behaves like the others.
 3. **Emit a header** users can `#include`. Don't emit code into the user's TU directly; emit into `build/generated/<thing>.hpp` and `#include` from somewhere they already include (often the auto-included `routes.hpp` or `models.hpp`).
-4. **Wire into CMake** — see [codegen.md](./codegen.md#adding-a-new-codegen-script).
+4. **Wire into CMake** — see [codegen.md](./codegen.md#adding-a-generator).
 5. **Add tests** — cover it in `tests/codegen/fixture` (refresh `expected/`) and add a C++ behavior test that exercises the generated output against the runtime.
 6. **Document it** in the README's relevant section and add a row in `codegen.md`.
 
@@ -116,17 +117,6 @@ Planned shape (not done yet):
 - `install.sh --version vX.Y.Z` pins to that release.
 
 Until that's wired, version bumps don't ship anywhere except this repo.
-
-## Code review
-
-There's a `revet/ultrareview` workflow for multi-agent code review on PRs:
-
-```
-/ultrareview            # review the current branch
-/ultrareview <PR#>      # review a GitHub PR
-```
-
-Not a substitute for human review on anything security-sensitive.
 
 ## Reporting bugs
 
