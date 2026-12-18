@@ -182,6 +182,47 @@ auto hex_to_bytes(std::string_view h) -> std::string {
     return out;
 }
 
+// Script-like text of about `bytes`: words from a small vocabulary, so it compresses as a real script does.
+auto make_script(std::size_t bytes, std::uint32_t seed) -> std::string {
+    constexpr std::array<std::string_view, 16> words = {
+        "function", "return",  "const ", "element", "(event)", " => {",   "document.", "querySelector",
+        "if (",     "} else ", "this.",  "length",  "=== ",    "null;\n", "value",     "addEventListener"};
+    std::string js;
+    std::uint32_t x = seed;
+    while (js.size() < bytes) {
+        x = (x * 1664525U) + 1013904223U;
+        js += words.at((x >> 13U) % words.size());
+        js += static_cast<char>('a' + ((x >> 20U) % 26U));
+    }
+    return js;
+}
+
+// A CBOR map of `n` entries, n <= 256: keys 0..n-1, every value 0.
+auto make_cbor_map(std::size_t n) -> std::string {
+    std::string out;
+    if (n < 24) {
+        out.push_back(static_cast<char>(0xa0U | n));
+    } else {
+        out.push_back(static_cast<char>(0xb9U));
+        out.push_back(static_cast<char>(n >> 8U));
+        out.push_back(static_cast<char>(n & 0xffU));
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        if (i >= 24) {
+            out.push_back(static_cast<char>(0x18U));
+        }
+        out.push_back(static_cast<char>(i));
+        out.push_back('\0');
+    }
+    return out;
+}
+
+// One form field named "f" holding `value`.
+auto make_multipart(std::string_view boundary, std::string_view value) -> std::string {
+    return std::format("--{}\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\n{}\r\n--{}--\r\n", boundary, value,
+                       boundary);
+}
+
 struct Fixtures {
     std::string clean_64 = "The quick brown fox jumps over the lazy dog 0123456789 abcdefghi";
     std::string clean_1k = make_repeated(clean_64, 1024);
@@ -306,7 +347,38 @@ struct Fixtures {
     web::Request static_req;
     std::string js_path;
 
+    // cx_* inputs: each algorithm whose cost can grow faster than its input, at two sizes.
+    using Views = std::vector<std::pair<std::string_view, std::string_view>>;
+    std::vector<web::Route> static_routes_30;
+    std::vector<web::Route> static_routes_300;
+    std::vector<web::Route> param_routes_20;
+    std::vector<web::Route> param_routes_200;
+    std::optional<web::detail::RouteIndex> param_index_20;
+    std::optional<web::detail::RouteIndex> param_index_200;
+    std::string leaf_2k = make_repeated("<p>leaf text 0123456789</p>", 2048);
+    std::string json_1k = make_repeated(R"({"id":123,"name":"Alice","tags":["a","b"],"ok":true},)", 1100);
+    std::string json_16k = make_repeated(json_1k, 16384);
+    web::ParamMap headers_4;
+    web::ParamMap headers_32;
+    // A boundary of dashes against a value made of line breaks and dashes: every line is the part
+    // separator up to its last byte, the nearest a value can come to matching without matching.
+    std::string hostile_boundary = std::string(69, '-') + "x";
+    std::string hostile_multipart =
+        make_multipart(hostile_boundary, make_repeated("\r\n" + std::string(70, '-'), 48UL * 1024UL));
+    std::string plain_multipart = make_multipart(hostile_boundary, make_repeated("Body line 0123456789\n", 48UL * 1024UL));
+    std::string cbor_map_16 = make_cbor_map(16);
+    std::string cbor_map_256 = make_cbor_map(256);
+    std::vector<std::string> view_keys;
+    Views views_32_reversed;
+    Views views_33_reversed;
+    std::vector<std::string> churn_sql;
+    std::vector<std::string> cx_files; // serve 4 KB, serve 768 KB, pair a, pair b
+
     ~Fixtures() {
+        for (const auto& f : cx_files) {
+            std::error_code ec;
+            std::filesystem::remove(f, ec);
+        }
         if (!js_path.empty()) {
             std::error_code ec;
             std::filesystem::remove(js_path, ec);
@@ -362,6 +434,61 @@ struct Fixtures {
             routes.push_back(std::move(r));
         }
         route_index.emplace(routes);
+
+        const auto routes_of = [](std::size_t n, std::string_view pattern) -> std::vector<web::Route> {
+            std::vector<web::Route> out(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                out.at(i).path = std::vformat(pattern, std::make_format_args(i));
+            }
+            return out;
+        };
+        static_routes_30 = routes_of(30, "/section{0}/page{0}");
+        static_routes_300 = routes_of(300, "/section{0}/page{0}");
+        // Every route has four segments, so all of them land in one bucket of the index.
+        param_routes_20 = routes_of(20, "/r{}/:id/items/:item");
+        param_routes_200 = routes_of(200, "/r{}/:id/items/:item");
+        param_index_20.emplace(param_routes_20);
+        param_index_200.emplace(param_routes_200);
+
+        for (int i = 0; i < 32; ++i) {
+            (i < 4 ? headers_4 : headers_32).data[std::format("X-Custom-Header-{:02}", i)] = "value";
+        }
+        for (int i = 0; i < 4; ++i) {
+            headers_32.data[std::format("X-Custom-Header-{:02}", i)] = "value";
+        }
+
+        // 33 keys that share their first 8 bytes, given in descending order: the most moves an
+        // insertion sort can make, and no help from comparing a prefix word.
+        for (int i = 0; i < 33; ++i) {
+            view_keys.push_back(std::format("x-header-{:02}", i));
+        }
+        for (int i = 32; i >= 0; --i) {
+            views_33_reversed.emplace_back(view_keys.at(static_cast<std::size_t>(i)), "v");
+            if (i < 32) {
+                views_32_reversed.emplace_back(view_keys.at(static_cast<std::size_t>(i)), "v");
+            }
+        }
+
+        for (const std::string* m : {&cbor_map_16, &cbor_map_256}) {
+            if (!web::cbor::decode(*m)) {
+                std::println(stderr, "cx: the CBOR map fixture does not decode");
+                std::exit(1);
+            }
+        }
+
+        // Twice the statement cache's default capacity, so a round over them all never finds one kept.
+        for (int i = 0; i < 256; ++i) {
+            churn_sql.push_back(std::format("SELECT id FROM items WHERE id = ? AND {} > 0", 1000 + i));
+        }
+
+        const auto write_script = [&](std::string_view tag, std::size_t bytes, std::uint32_t seed) -> void {
+            cx_files.push_back(std::format("/tmp/revet_perf_cx_{}_{}.js", tag, ::getpid()));
+            std::ofstream(cx_files.back(), std::ios::binary) << make_script(bytes, seed);
+        };
+        write_script("4k", 4UL * 1024UL, 1);
+        write_script("768k", 768UL * 1024UL, 2);
+        write_script("a", 60UL * 1024UL, 3);
+        write_script("b", 60UL * 1024UL, 4);
 
         static_req.headers.data["accept-encoding"] = "gzip, deflate, br";
         (void)web::serve_static_asset(static_req, html_4k, "text/html", "public, max-age=3600");
@@ -939,6 +1066,172 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
         }
     };
     static E2E e2e;
+    // ── cx_*: cost against input size, for each algorithm that is not linear or constant ──────
+    // Each pair differs only in the size named, so the ratio between the two shows the growth.
+    // The helpers are copied into each case: the cases outlive this function.
+    const auto find_static = [](const std::vector<web::Route>& routes, std::string_view path) -> void {
+        web::ParamMap params;
+        do_not_optimize(web::find_route(routes, path, params));
+    };
+    // The index is checked against the route table on every call: constant work would cost the same at 300.
+    cases.push_back({"cx_find_route static, 30 routes", [&fx, find_static] { find_static(fx.static_routes_30, "/section7/page7"); }});
+    cases.push_back(
+        {"cx_find_route static, 300 routes", [&fx, find_static] { find_static(fx.static_routes_300, "/section7/page7"); }});
+
+    // The lookup the server makes for each request, on a static and a parameterized path among 300 routes.
+    cases.push_back({"cx_route_dispatch static, 300 routes", [&fx] {
+                         web::ParamMap params;
+                         do_not_optimize(web::detail::find_route_with(fx.static_routes_300, "/section7/page7", params,
+                                                                      web::detail::RouteIndex::Params::borrowed));
+                     }});
+
+    // The index alone, without the table check: a static path among 300.
+    cases.push_back({"cx_route_index static hit, 300 routes", [&fx] {
+                         static const web::detail::RouteIndex index(fx.static_routes_300);
+                         web::ParamMap params;
+                         do_not_optimize(index.find(fx.static_routes_300, "/section7/page7", params));
+                     }});
+
+    // The route matched is the last of its depth: a trie would not care how many come before it.
+    cases.push_back({"cx_route_index last of 20 at one depth", [&] {
+                         web::ParamMap params;
+                         do_not_optimize(fx.param_index_20->find(fx.param_routes_20, "/r19/42/items/7", params));
+                     }});
+    cases.push_back({"cx_route_index last of 200 at one depth", [&] {
+                         web::ParamMap params;
+                         do_not_optimize(fx.param_index_200->find(fx.param_routes_200, "/r199/42/items/7", params));
+                     }});
+
+    // The same 2 KB leaf wrapped in 4 or 64 divs. One buffer would copy the leaf once either way.
+    const auto nest = [&fx](int depth) -> void {
+        html::Node n = html::raw(fx.leaf_2k);
+        for (int i = 0; i < depth; ++i) {
+            n = html::div(std::move(n));
+        }
+        do_not_optimize(n.str);
+    };
+    cases.push_back({"cx_html_nest 2KB leaf, depth 4", [nest] { nest(4); }});
+    cases.push_back({"cx_html_nest 2KB leaf, depth 64", [nest] { nest(64); }});
+
+    // A file already in the cache: handing out the cached body would not depend on its size.
+    const auto serve = [&fx](const std::string& path) -> void {
+        auto resp = web::detail::read_file(path, "application/javascript");
+        web::detail::maybe_compress(fx.static_req, resp);
+        do_not_optimize(resp.body);
+    };
+    cases.push_back({"cx_serve_file cached, 4KB", [&fx, serve] { serve(fx.cx_files.at(0)); }});
+    cases.push_back({"cx_serve_file cached, 768KB", [&fx, serve] { serve(fx.cx_files.at(1)); }});
+
+    // Per byte, the 1 KB body should cost what the 16 KB one does. What it costs beyond that is per stream.
+    cases.push_back({"cx_gzip json 1KB", [&] { do_not_optimize(web::detail::gzip_compress(fx.json_1k)); }});
+    cases.push_back({"cx_gzip json 16KB", [&] { do_not_optimize(web::detail::gzip_compress(fx.json_16k)); }});
+
+    cases.push_back({"cx_has_header_ci miss, 4 headers",
+                     [&] { do_not_optimize(web::detail::has_header_ci(fx.headers_4, "Content-Encoding")); }});
+    cases.push_back({"cx_has_header_ci miss, 32 headers",
+                     [&] { do_not_optimize(web::detail::has_header_ci(fx.headers_32, "Content-Encoding")); }});
+
+    // Two bodies of one size and one boundary. The hostile one is near matches end to end; a search that
+    // stays linear costs a small multiple of the plain one, never one that grows with the boundary's length.
+    const auto multipart = [&fx](const std::string& body) -> void {
+        web::ParamMap form;
+        do_not_optimize(web::detail::parse_multipart(body, fx.hostile_boundary, "/tmp", form));
+    };
+    cases.push_back({"cx_multipart 48KB plain value", [&fx, multipart] { multipart(fx.plain_multipart); }});
+    cases.push_back({"cx_multipart 48KB hostile value", [&fx, multipart] { multipart(fx.hostile_multipart); }});
+
+    // 256 entries is the most the decoder accepts; each key is checked against the ones before it.
+    cases.push_back({"cx_cbor_decode map 16", [&] { do_not_optimize(web::cbor::decode(fx.cbor_map_16)); }});
+    cases.push_back({"cx_cbor_decode map 256", [&] { do_not_optimize(web::cbor::decode(fx.cbor_map_256)); }});
+
+    // 32 is the last size sorted by insertion, 33 the first sorted by stable_sort.
+    const auto sort_views = [](const Fixtures::Views& from) -> void {
+        static Fixtures::Views scratch; // reused: the copy must not allocate inside the measurement
+        scratch = from;
+        web::sort_dedup_views(scratch);
+        do_not_optimize(scratch.size());
+    };
+    cases.push_back({"cx_sort_headers 32 reversed", [&fx, sort_views] { sort_views(fx.views_32_reversed); }});
+    cases.push_back({"cx_sort_headers 33 reversed", [&fx, sort_views] { sort_views(fx.views_33_reversed); }});
+
+    // One statement text asked for again and again, then 256 texts in turn through a cache that keeps 128:
+    // the second pays a prepare and an eviction on every call.
+    cases.push_back({"cx_stmt_cache 1 text, always kept", [&] {
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         do_not_optimize(h.query(fx.churn_sql.front(), 1).size());
+                     }});
+    cases.push_back({"cx_stmt_cache 256 texts, never kept", [&] {
+                         static std::size_t next = 0;
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         do_not_optimize(h.query(fx.churn_sql.at(next++ % fx.churn_sql.size()), 1).size());
+                     }});
+
+    // The statement cache on its own, without SQLite preparing anything: 128 held, each asked for in
+    // turn (every lookup a hit that moves its entry to the front), and 256 scripts in turn through room for
+    // 128 (every call a miss, an eviction and an insert). Scripts hold no statement, so nothing is prepared.
+    const auto stmt_texts = [] -> const std::vector<std::string>& {
+        static const std::vector<std::string> texts = [] {
+            std::vector<std::string> out;
+            for (int i = 0; i < 256; ++i) {
+                out.push_back(std::format("SELECT id, kind, payload FROM items WHERE kind = 'k{}' AND id > ?;", i));
+            }
+            return out;
+        }();
+        return texts;
+    };
+    cases.push_back({"cx_stmt_cache lookup, 128 held", [stmt_texts] {
+                         static sqlite3* const conn = [] {
+                             sqlite3* c = nullptr;
+                             sqlite3_open(":memory:", &c);
+                             sqlite3_exec(c, "CREATE TABLE items (id INTEGER, kind TEXT, payload TEXT);", nullptr,
+                                          nullptr, nullptr);
+                             return c;
+                         }();
+                         static db::sqlite::detail::StmtCache cache(128);
+                         static const bool filled = [stmt_texts] {
+                             for (std::size_t i = 0; i < 128; ++i) {
+                                 sqlite3_stmt* stmt = nullptr;
+                                 const std::string& sql = stmt_texts().at(i);
+                                 sqlite3_prepare_v2(conn, sql.c_str(), -1, &stmt, nullptr);
+                                 (void)cache.put(sql, stmt, false);
+                             }
+                             return true;
+                         }();
+                         static std::size_t next = 0;
+                         do_not_optimize(filled);
+                         do_not_optimize(cache.find(stmt_texts()[next++ % 128]));
+                     }});
+    cases.push_back({"cx_stmt_cache evict, 256 through 128", [stmt_texts] {
+                         static db::sqlite::detail::StmtCache cache(128);
+                         static std::size_t next = 0;
+                         const std::string& sql = stmt_texts()[next++ % 256];
+                         if (cache.find(sql) == nullptr) {
+                             do_not_optimize(cache.put(sql, nullptr, true));
+                         }
+                     }});
+
+    cases.push_back({"cx_fnv1a64 4KB", [&] { do_not_optimize(web::detail::fnv1a64(fx.clean_4k)); }});
+    cases.push_back({"cx_fnv1a64 64KB", [&] { do_not_optimize(web::detail::fnv1a64(fx.clean_64k)); }});
+
+    // Two 60 KB scripts served in turn. Under a limit that holds only one, each store empties the cache,
+    // so both are read and compressed again every time.
+    cases.push_back({"cx_file_cache 2 files, limit holds both", [&fx, serve] {
+                         serve(fx.cx_files.at(2));
+                         serve(fx.cx_files.at(3));
+                     }});
+    cases.push_back({"cx_file_cache 2 files, limit holds one", [&fx, serve] {
+                         static bool emptied = false;
+                         if (!std::exchange(emptied, true)) {
+                             // A lower limit only acts when a file is stored, so start with nothing kept.
+                             web::detail::FileCache::instance().clear();
+                         }
+                         const std::size_t saved = web::config::file_cache_bytes();
+                         web::config::file_cache_bytes(100UL * 1024UL);
+                         serve(fx.cx_files.at(2));
+                         serve(fx.cx_files.at(3));
+                         web::config::file_cache_bytes(saved);
+                     }});
+
     cases.push_back({"e2e_rtt bare/plain", [&] { e2e.hit(e2e.get_plain_bare, 200); }});
     cases.push_back({"e2e_rtt app/plain", [&] { e2e.hit(e2e.get_plain_app, 200); }});
     cases.push_back({"e2e_rtt app/params", [&] { e2e.hit(e2e.get_params_app, 200); }});
