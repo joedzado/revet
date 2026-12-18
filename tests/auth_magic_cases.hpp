@@ -90,8 +90,7 @@ TEST_CASE("magic: the link signs in once and creates the account", "[auth][db][m
 
     const auto done = magic::complete(w, token, T0 + 60);
     REQUIRE(done.has_value());
-    REQUIRE(done->new_user);
-    REQUIRE_FALSE(done->linked);
+    REQUIRE(done->outcome == magic::Outcome::signed_up);
     REQUIRE(done->email == "ann@example.com");
     REQUIRE(done->user_id.size() == 32);
     REQUIRE(auth::find_user(w, "email", "ann@example.com") == done->user_id);
@@ -115,7 +114,7 @@ TEST_CASE("magic: a second link for the same address signs in the same user", "[
     REQUIRE(first.has_value());
     REQUIRE(second.has_value());
     REQUIRE(second->user_id == first->user_id);
-    REQUIRE_FALSE(second->new_user);
+    REQUIRE(second->outcome == magic::Outcome::signed_in);
 }
 
 TEST_CASE("magic: addresses are compared without case or surrounding spaces", "[auth][db][magic]") {
@@ -203,8 +202,7 @@ TEST_CASE("magic: a signed-in user adds an email address", "[auth][db][magic]") 
     REQUIRE(out.sent[0].subject == "Confirm your email address for Example");
     const auto done = magic::complete(w, token_in(out.sent[0]), T0 + 5, user);
     REQUIRE(done.has_value());
-    REQUIRE(done->linked);
-    REQUIRE_FALSE(done->new_user);
+    REQUIRE(done->outcome == magic::Outcome::linked);
     REQUIRE(done->user_id == user);
     REQUIRE(auth::find_user(w, "email", "ann@example.com") == user);
     REQUIRE(auth::identities_of(w, user).size() == 2);

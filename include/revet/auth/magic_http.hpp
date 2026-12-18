@@ -116,12 +116,12 @@ auto verify(const web::Request& req, Open open) -> web::Response {
     }
     revet::json::Writer w;
     w.object().key("user_id").value(done->user_id);
-    if (done->linked) {
+    if (done->outcome == Outcome::linked) {
         w.key("linked").value(true);
     } else {
         const auto t = tokens::issue(h, done->user_id, device);
         w.key("new_user")
-            .value(done->new_user)
+            .value(done->outcome == Outcome::signed_up)
             .key("tokens")
             .object()
             .key("access_token")
