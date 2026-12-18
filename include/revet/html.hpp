@@ -1135,9 +1135,71 @@ struct elem : Node {
     constexpr elem(Args&&... args) : Node{raw_tag{}, build_variadic(std::forward<Args>(args)...)} {}
 
 private:
+    // "<td>", "<td class=\"" and "</td>" as compile-time arrays: copying a piece whose length the
+    // compiler knows is a few stores, where tag_impl, given the name at run time, calls memcpy.
+    static constexpr std::size_t kNameLen = Tag.value.size() - 1;
+    template<std::size_t Extra>
+    static constexpr auto piece(std::string_view before, std::string_view after) -> std::array<char, kNameLen + Extra> {
+        std::array<char, kNameLen + Extra> out{};
+        auto it = std::ranges::copy(before, out.begin()).out;
+        it = std::ranges::copy(kTagName, it).out;
+        std::ranges::copy(after, it);
+        return out;
+    }
+    static constexpr auto kOpen = piece<2>("<", ">");
+    static constexpr auto kOpenClass = piece<9>("<", " class=\"");
+    static constexpr auto kClose = piece<3>("</", ">");
+    static constexpr bool kRawText = kTagName == "script" || kTagName == "style";
+
     template<typename... Args>
     static constexpr auto build_variadic(Args&&... args) -> std::string {
         const std::array<detail::NodeView, sizeof...(Args)> views{detail::NodeView(std::forward<Args>(args))...};
+        // The two commonest shapes, td("text") and td(" .cls", child), written the way tag_impl writes them.
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+        if !consteval {
+            if constexpr (!kRawText && sizeof...(Args) == 1) {
+                const std::string_view body = std::get<0>(views).sv;
+                if (body.empty() || body.front() != ' ') {
+                    std::string out;
+                    out.resize_and_overwrite(kOpen.size() + body.size() + kClose.size(),
+                                             [&](char* buf, size_t n) noexcept -> size_t {
+                                                 std::memcpy(buf, kOpen.data(), kOpen.size());
+                                                 if (!body.empty()) { // an empty view may hold no pointer
+                                                     std::memcpy(buf + kOpen.size(), body.data(), body.size());
+                                                 }
+                                                 std::memcpy(buf + kOpen.size() + body.size(), kClose.data(),
+                                                             kClose.size());
+                                                 return n;
+                                             });
+                    return out;
+                }
+            } else if constexpr (!kRawText && sizeof...(Args) == 2) {
+                const std::string_view cls = std::get<0>(views).sv;
+                const std::string_view body = std::get<1>(views).sv;
+                if (cls.size() > 2 && cls[0] == ' ' && cls[1] == '.' && (body.empty() || body.front() != ' ')) {
+                    const std::string_view name = cls.substr(2);
+                    std::string out;
+                    out.resize_and_overwrite(kOpenClass.size() + name.size() + 2 + body.size() + kClose.size(),
+                                             [&](char* buf, size_t n) noexcept -> size_t {
+                                                 char* p = buf;
+                                                 std::memcpy(p, kOpenClass.data(), kOpenClass.size());
+                                                 p += kOpenClass.size();
+                                                 std::memcpy(p, name.data(), name.size());
+                                                 p += name.size();
+                                                 *p++ = '"';
+                                                 *p++ = '>';
+                                                 if (!body.empty()) {
+                                                     std::memcpy(p, body.data(), body.size());
+                                                     p += body.size();
+                                                 }
+                                                 std::memcpy(p, kClose.data(), kClose.size());
+                                                 return n;
+                                             });
+                    return out;
+                }
+            }
+        }
+        // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
         return detail::tag_impl(kTagName, views);
     }
 };
