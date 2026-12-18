@@ -44,7 +44,7 @@ case "$OS" in
     fi
 
     info "Installing optional dependencies..."
-    brew install ninja sqlite ccache samply lldb clang-tools || warn "Some optional dependencies could not be installed"
+    brew install ninja ccache samply lldb clang-tools || warn "Some optional dependencies could not be installed"
 
     info "Initializing Conan profile..."
     conan profile path default >/dev/null 2>&1 || conan profile detect || warn "conan profile detect failed"
@@ -61,28 +61,28 @@ case "$OS" in
       sudo apt-get install -y cmake python3 build-essential python3-pip
       install_conan
       info "Installing optional dependencies..."
-      sudo apt-get install -y ninja-build sqlite3 libsqlite3-dev ccache clang-tools lldb || warn "Some optional dependencies could not be installed"
+      sudo apt-get install -y ninja-build ccache clang-tools lldb || warn "Some optional dependencies could not be installed"
 
     elif command -v dnf &> /dev/null; then
       info "Fedora/RHEL detected"
       sudo dnf install -y cmake python3 gcc-c++ python3-pip
       install_conan
       info "Installing optional dependencies..."
-      sudo dnf install -y ninja-build sqlite sqlite-devel ccache clang-tools-extra lldb || warn "Some optional dependencies could not be installed"
+      sudo dnf install -y ninja-build ccache clang-tools-extra lldb || warn "Some optional dependencies could not be installed"
 
     elif command -v pacman &> /dev/null; then
       info "Arch Linux detected"
       sudo pacman -S --noconfirm cmake python base-devel python-pip
       install_conan
       info "Installing optional dependencies..."
-      sudo pacman -S --noconfirm ninja sqlite ccache clang lldb || warn "Some optional dependencies could not be installed"
+      sudo pacman -S --noconfirm ninja ccache clang lldb || warn "Some optional dependencies could not be installed"
 
     else
       warn "Unsupported package manager. Install manually:"
       echo "  - cmake 3.20+"
       echo "  - C++ compiler with C++23 support"
       echo "  - conan (pip3 install conan or pipx install conan)"
-      echo "  - Optional: ninja, sqlite3, ccache, clang-tidy, lldb"
+      echo "  - Optional: ninja, ccache, clang-tidy, lldb"
       exit 1
     fi
 

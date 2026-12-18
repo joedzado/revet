@@ -1264,7 +1264,7 @@ All outputs land in `build/generated/`.
 
 **Required:** CMake ≥ 3.20, g++ ≥ 15, or clang++ ≥ 20 with libc++ ≥ 20 or libstdc++ ≥ 15 (for `<flat_map>`), Conan 2 (libsodium, simdjson, CTRE and FTXUI are vendored)
 
-**Optional:** Ninja (faster builds), Catch2 3 (testing), SQLite 3, ccache, clang-tidy, clang-format
+**Optional:** Ninja (faster builds), Catch2 3 (testing), ccache, clang-tidy, clang-format
 
 ## Contributing
 
