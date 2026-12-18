@@ -75,25 +75,12 @@ inline void get_key(Key& key) {
         if (hex_sv.size() != 64) {
             throw std::runtime_error("REVET_COOKIE_KEY must be 64 hex characters");
         }
-        struct EnvKeyCache {
-            std::array<char, 64> hex{};
-            Key parsed{};
-            bool valid = false;
-        };
-        thread_local EnvKeyCache cache;
-        if (cache.valid && std::memcmp(cache.hex.data(), hex_sv.data(), 64) == 0) {
-            key = cache.parsed;
-            return;
-        }
         size_t bin_len = 0;
         // Without this check, non-hex text silently gives a mostly empty key.
         if (sodium_hex2bin(key.data(), key.size(), hex_sv.data(), 64, nullptr, &bin_len, nullptr) != 0 ||
             bin_len != crypto_secretbox_KEYBYTES) {
             throw std::runtime_error("REVET_COOKIE_KEY must be 64 hex characters");
         }
-        std::memcpy(cache.hex.data(), hex_sv.data(), 64);
-        cache.parsed = key;
-        cache.valid = true;
     } else if (key_required()) {
         throw std::runtime_error(
             "REVET_COOKIE_KEY is not set, and REVET_REQUIRE_COOKIE_KEY=1 forbids the hostname fallback");
@@ -127,6 +114,11 @@ inline void get_key(Key& key) {
 // (crypto_pwhash, ~100 ms) from the first request to startup.
 inline void freeze_key() {
     auto& frozen = detail::frozen_key();
+    if (frozen.set.load(std::memory_order_acquire)) {
+        return;
+    }
+    static std::mutex mu; // two first callers must not both write frozen.key
+    const std::scoped_lock lock(mu);
     if (frozen.set.load(std::memory_order_acquire)) {
         return;
     }
