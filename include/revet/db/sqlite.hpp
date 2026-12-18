@@ -280,6 +280,10 @@ public:
     [[nodiscard]] auto put(std::string_view sql, sqlite3_stmt* stmt, bool script) -> bool {
         const std::uint64_t h = hash_of(sql);
         if (const std::uint32_t same = locate(sql, h); same != k_nil) {
+            // The statement it replaces may be stepping in an outer call: leave both to the caller.
+            if (!idle(slot(same).entry)) {
+                return false;
+            }
             drop(same);
         }
         if (count_ >= capacity_) {
@@ -407,7 +411,7 @@ private:
         index_[i] = 0;
     }
     void unlink(std::uint32_t at) noexcept {
-        Slot& s = slot(at);
+        const Slot& s = slot(at);
         (s.prev != k_nil ? slot(s.prev).next : head_) = s.next;
         (s.next != k_nil ? slot(s.next).prev : tail_) = s.prev;
     }

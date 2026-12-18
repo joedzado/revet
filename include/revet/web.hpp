@@ -341,6 +341,22 @@ struct ParamMap {
     std::array<std::pair<std::string_view, std::string_view>, 2> few{};
     std::uint8_t few_count = 0;
 
+    // `views` and `few` point into the request's bytes and the route table, so a plain copy of the map
+    // is only good while those live. owned() is a copy that holds its own strings, to keep past the
+    // request (a background job, a cache). Lookups answer the same from it.
+    [[nodiscard]] auto owned() const -> ParamMap {
+        ParamMap out;
+        out.data = data;
+        for (std::size_t i = 0; i < few_count; ++i) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): few_count <= few.size()
+            out.data.try_emplace(std::string(few[i].first), few[i].second);
+        }
+        for (const auto& [k, v] : views) {
+            out.data.try_emplace(std::string(k), v);
+        }
+        return out;
+    }
+
     [[nodiscard]] auto find_view(std::string_view key) const noexcept -> std::optional<std::string_view> {
         if (!data.empty()) {
             if (const auto it = data.find(key); it != data.end()) {
@@ -580,7 +596,9 @@ struct Response {
 
     // Set by serve_file for a file it keeps in its cache: the file, with its gzip form. Its bytes are
     // sent from the cache, not copied into `body`, which stays empty: read them with payload(). To
-    // send something else, set `body`; a non-empty body is sent instead of the file.
+    // change the file before it is sent, copy it first (`r.body = r.payload();`), then edit `body`.
+    // A non-empty body is sent instead of the file; to send nothing, reset cached_file too. A status
+    // that has no body (1xx, 204, 304) never sends the file.
     std::shared_ptr<const detail::CachedFile> cached_file;
     // Set by the server after every handler and middleware has run: send the file's gzip form.
     bool send_cached_gzip = false;
@@ -880,7 +898,8 @@ struct CachedFile {
 } // namespace detail
 
 inline auto Response::payload() const noexcept -> std::string_view {
-    if (cached_file && body.empty()) {
+    const bool may_have_body = status.code >= 200 && status.code != 204 && status.code != 304;
+    if (cached_file && body.empty() && may_have_body) {
         return send_cached_gzip ? std::string_view(cached_file->gzipped) : std::string_view(cached_file->raw);
     }
     return body;
@@ -906,7 +925,9 @@ public:
         if (it == files_.end() || it->second.file->size != size || it->second.file->mtime_ticks != mtime_ticks) {
             return nullptr;
         }
-        it->second.used.store(clock_.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        // A hit only reads the clock, so hits on many threads do not fight over one cache line: files
+        // used since the last store tie, which is all an eviction needs.
+        it->second.used.store(clock_.load(std::memory_order_relaxed), std::memory_order_relaxed);
         return it->second.file;
     }
     // Takes `raw` and compresses it. Returns nothing, with `raw` left as it was, when the cache is
@@ -932,17 +953,26 @@ public:
             bytes_ -= cost_of(*it->second.file);
             files_.erase(it);
         }
-        // Over the limit: drop the files used longest ago until this one fits. Responses in flight
-        // keep their file alive.
-        while (bytes_ + cost > limit && !files_.empty()) {
-            const auto oldest = std::ranges::min_element(files_, {}, [](const auto& kv) noexcept -> std::uint64_t {
-                return kv.second.used.load(std::memory_order_relaxed);
-            });
-            bytes_ -= cost_of(*oldest->second.file);
-            files_.erase(oldest);
+        // Over the limit: drop the files used longest ago until this one fits, ordered in one pass.
+        // Responses in flight keep their file alive.
+        if (bytes_ + cost > limit) {
+            std::vector<std::pair<std::uint64_t, Map::iterator>> by_age;
+            by_age.reserve(files_.size());
+            for (auto it = files_.begin(); it != files_.end(); ++it) {
+                by_age.emplace_back(it->second.used.load(std::memory_order_relaxed), it);
+            }
+            std::ranges::sort(by_age, {}, [](const auto& e) noexcept -> std::uint64_t { return e.first; });
+            for (const auto& [used, it] : by_age) {
+                if (bytes_ + cost <= limit) {
+                    break;
+                }
+                bytes_ -= cost_of(*it->second.file);
+                files_.erase(it);
+            }
         }
         bytes_ += cost;
-        files_.try_emplace(path, file, clock_.fetch_add(1, std::memory_order_relaxed));
+        // The clock moves past this stamp, so a later hit on any file ranks newer than this store.
+        files_.try_emplace(path, file, clock_.fetch_add(2, std::memory_order_relaxed) + 1);
         return file;
     }
     void clear() {
@@ -962,8 +992,10 @@ private:
         return f.raw.size() + f.gzipped.size();
     }
 
+    using Map = std::unordered_map<std::string, Entry>;
     std::shared_mutex mu_;
-    std::unordered_map<std::string, Entry> files_;
+    Map files_;
+    // Advanced by each store, under the unique lock; hits stamp its current value.
     std::atomic<std::uint64_t> clock_{0};
     std::size_t bytes_ = 0;
 };
@@ -1015,6 +1047,9 @@ inline auto read_file(const std::filesystem::path& full_path, std::string_view c
         // Only a whole read is kept: a file that changed size under the read is not.
         if (cacheable && body.size() == fsize) {
             cached = FileCache::instance().store(full_path.native(), fsize, ticks, body);
+            if (cached) {
+                body.clear(); // store() took it; a moved-from string is not promised to be empty
+            }
         }
     }
     Response r{.body = std::move(body), .content_type = std::string(content_type)};
@@ -1656,13 +1691,8 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
         // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
         const auto word = [](std::string_view s) noexcept -> std::uint64_t {
             std::uint64_t w = 0;
-            if (s.size() >= sizeof(w)) {
-                std::memcpy(&w, s.data(), sizeof(w));
-            } else {
-                for (std::size_t i = 0; i < s.size(); ++i) {
-                    w |= static_cast<std::uint64_t>(static_cast<unsigned char>(s[i])) << (i * 8U);
-                }
-            }
+            // Short keys are zero-padded after their bytes, so both lengths share one byte layout.
+            std::memcpy(&w, s.data(), std::min(s.size(), sizeof(w)));
             return std::endian::native == std::endian::little ? std::byteswap(w) : w;
         };
         if (v.size() <= 24) {
@@ -2764,7 +2794,7 @@ public:
     enum class Params : std::uint8_t { borrowed, owned };
 
     [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params,
-                            Params mode = Params::borrowed) const -> const Route* {
+                            Params mode = Params::owned) const -> const Route* {
         if (const std::size_t at = static_find(path); at != k_no_route) {
             out_params.data.clear();
             if (mode == Params::borrowed) {
@@ -2774,15 +2804,30 @@ public:
             return &routes[at];
         }
         if (!has_param_routes_) {
+            if (mode == Params::borrowed) {
+                forget_borrowed(out_params);
+            }
             return nullptr;
         }
         return find_param(routes, path, out_params, mode);
     }
 
+    // A borrowed lookup may reuse a map: what an earlier one left in it must not answer for this one.
+    static void forget_borrowed(ParamMap& out_params) noexcept {
+        out_params.few_count = 0;
+        out_params.data.clear();
+        out_params.views.clear();
+    }
+
     // The parameterized half of find(), kept out of line so that a static hit stays a short call.
     [[gnu::noinline]] auto find_param(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params,
                                       Params mode) const -> const Route* {
-        out_params.few_count = 0; // nothing from an earlier lookup may answer for this one
+        // Nothing from an earlier lookup may answer for this one.
+        if (mode == Params::borrowed) {
+            forget_borrowed(out_params);
+        } else {
+            out_params.few_count = 0;
+        }
         // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup). One
         // pass over the bytes finds every slash and whether any '%' needs decoding; a path is a few
         // dozen bytes, where a library search call per segment costs more than the bytes do.
@@ -3134,6 +3179,19 @@ inline auto route_pin() -> std::atomic<const RoutePin*>& {
     return pin;
 }
 
+// The index of a route table, shared by every thread: built again only when the table changed.
+inline auto shared_route_index(const std::vector<Route>& all_routes) -> std::shared_ptr<const RouteIndex> {
+    static std::mutex idx_mu;
+    static const std::vector<Route>* global_vec = nullptr;
+    static std::shared_ptr<const RouteIndex> global_idx;
+    const std::scoped_lock lk(idx_mu);
+    if (global_vec != &all_routes || !global_idx || !global_idx->matches_source(all_routes)) {
+        global_idx = std::make_shared<const RouteIndex>(all_routes);
+        global_vec = &all_routes;
+    }
+    return global_idx;
+}
+
 // The route for `path` through the route table's index, built once per table and thread.
 inline auto find_route_with(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params,
                             RouteIndex::Params mode) -> const Route* {
@@ -3149,20 +3207,7 @@ inline auto find_route_with(const std::vector<Route>& all_routes, std::string_vi
     if (tls.vec == &all_routes && tls.idx && tls.idx->matches_source(all_routes)) {
         return tls.idx->find(all_routes, path, out_params, mode);
     }
-    static std::mutex idx_mu;
-    static const std::vector<Route>* global_vec = nullptr;
-    static std::shared_ptr<const RouteIndex> global_idx;
-    std::shared_ptr<const RouteIndex> active;
-    {
-        const std::scoped_lock lk(idx_mu);
-        if (global_vec == &all_routes && global_idx && global_idx->matches_source(all_routes)) {
-            active = global_idx;
-        } else {
-            active = std::make_shared<const RouteIndex>(all_routes);
-            global_vec = &all_routes;
-            global_idx = active;
-        }
-    }
+    std::shared_ptr<const RouteIndex> active = shared_route_index(all_routes);
     tls.vec = &all_routes;
     tls.idx = active;
     return active->find(all_routes, path, out_params, mode);
@@ -3865,13 +3910,10 @@ inline void listen(const std::vector<Route>& all_routes) {
     detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
 
     // Index the routes once before accepting traffic, and pin them for as long as this call serves.
-    {
-        ParamMap dummy;
-        (void)find_route(all_routes, "/", dummy);
-    }
+    // The table must not change from here on: lookups no longer check it against its index.
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): never freed, see RoutePin
     detail::route_pin().store(
-        new detail::RoutePin{.routes = &all_routes, .index = std::make_shared<const detail::RouteIndex>(all_routes)},
+        new detail::RoutePin{.routes = &all_routes, .index = detail::shared_route_index(all_routes)},
         std::memory_order_release);
     struct Unpin {
         Unpin() = default;
