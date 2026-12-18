@@ -81,7 +81,7 @@ inline auto config() -> Config& {
 enum class Purpose : std::uint8_t { sign_in, link };
 
 enum class RequestResult : std::uint8_t {
-    sent,          // a mail was queued (or, for a throttled address, quietly not: see throttled)
+    sent,          // a mail was queued
     throttled,     // too many links for this address this hour; nothing was sent
     invalid_email, // not an address we can mail
     no_such_user,  // Purpose::link for a user that does not exist

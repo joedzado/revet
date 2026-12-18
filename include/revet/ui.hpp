@@ -11,9 +11,9 @@
 // ── ui:: CSS-only interactive components ──────────────────────────────────────
 //
 // All static CSS lives in the project stylesheet (fixed class names prefixed
-// ui-<component>-<role>). Only two things are generated at render time:
-//   1. Per-instance view-timeline bindings (scroll_pin)
-//   2. Per-instance body:has(#id:checked) blocks (theme_toggle CSS vars, tabs panels)
+// ui-<component>-<role>). Generated at render time: per-instance CSS (scroll_pin view-timelines,
+// body:has(#id:checked) blocks for theme_toggle and tabs), and the ui::js delegated listeners,
+// each emitted once per page.
 //
 // detail::cls() emits a fixed class name into the element tree without
 // injecting rules — the stylesheet already has them.
@@ -69,11 +69,6 @@ inline auto reduced_motion() -> html::Node {
 inline auto auto_dark() -> html::Node {
     html::detail::ui_css_registry().emplace("auto_dark", "@media(prefers-color-scheme:dark)"
                                                          "{.ui-modal,.ui-dropdown-menu{color-scheme:dark}}");
-    return {};
-}
-
-// scroll_animations() is a no-op — CSS lives in the project stylesheet.
-inline auto scroll_animations() -> html::Node {
     return {};
 }
 

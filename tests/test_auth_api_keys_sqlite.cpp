@@ -63,23 +63,3 @@ struct KeyDb {
 } // namespace
 
 #include "auth_api_keys_cases.hpp"
-
-namespace ak = web::auth::api_keys;
-
-TEST_CASE("api_keys: create_schema adds the owner column to a table made before owners", "[auth][db]") {
-    const DbFiles files{unique_path()};
-    db::sqlite::Pool pool{files.path, 1};
-    W h(pool);
-    h.exec("CREATE TABLE revet_api_keys (id TEXT PRIMARY KEY, name TEXT NOT NULL, secret_hash TEXT NOT NULL,"
-           " scopes TEXT NOT NULL, created_at BIGINT NOT NULL, expires_at BIGINT, last_used_at BIGINT,"
-           " last_used_ip TEXT, revoked_at BIGINT)");
-    const std::string secret(ak::detail::k_secret_len, 'q');
-    h.exec("INSERT INTO revet_api_keys (id, name, secret_hash, scopes, created_at) VALUES (?, ?, ?, ?, ?)",
-           std::string("0123456789ab"), std::string("old"), ak::detail::hash_secret(secret), std::string("a"), 1LL);
-    ak::create_schema(h);
-    ak::create_schema(h); // idempotent
-    const auto k = ak::verify(h, "rvk_0123456789ab_" + secret);
-    REQUIRE(k.has_value());
-    REQUIRE(k.value().owner.empty());
-    REQUIRE(ak::list(h, "").size() == 1);
-}

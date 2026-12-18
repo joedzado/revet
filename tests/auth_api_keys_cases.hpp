@@ -59,7 +59,7 @@ TEST_CASE("api_keys: an issued key verifies, and only the server's hash is store
     REQUIRE(k.value().last_used_ip == "10.0.0.5");
 }
 
-TEST_CASE("api_keys: the checksum rejects typos without a lookup; keys without one still work", "[auth][db]") {
+TEST_CASE("api_keys: the checksum rejects typos without a lookup", "[auth][db]") {
     if (!KeyDb::available()) {
         SKIP("database not configured");
     }
@@ -73,9 +73,9 @@ TEST_CASE("api_keys: the checksum rejects typos without a lookup; keys without o
     REQUIRE_FALSE(ak::detail::parse(typo).has_value());
     REQUIRE(ak::detail::crc32("123456789") == 0xCBF43926U); // the standard CRC32 check value
 
-    const auto unchecked = issued.key.substr(0, ak::detail::k_body_len); // a key made before checksums
+    const auto unchecked = issued.key.substr(0, ak::detail::k_body_len); // no checksum: not a key
     REQUIRE_FALSE(ak::well_formed(unchecked));
-    REQUIRE(ak::verify(h, unchecked).has_value());
+    REQUIRE_FALSE(ak::verify(h, unchecked).has_value());
 }
 
 TEST_CASE("api_keys: wrong, unknown and malformed keys are refused", "[auth][db]") {

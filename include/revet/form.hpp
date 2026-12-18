@@ -11,8 +11,6 @@
 
 namespace revet {
 
-static constexpr std::string_view k_error_color = "#e53e3e";
-
 // ── Field type tags ───────────────────────────────────────────────────────────
 
 struct Email {

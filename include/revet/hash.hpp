@@ -56,13 +56,6 @@ inline auto sha1(std::string_view message) -> Sha1Digest {
     return out;
 }
 
-inline void secure_wipe(std::string& s) {
-    volatile char* p = s.data();
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        p[i] = '\0';
-    }
-}
-
 inline void secure_wipe_bytes(void* data, std::size_t n) noexcept {
     auto* p = static_cast<volatile unsigned char*>(data);
     for (std::size_t i = 0; i < n; ++i) {
