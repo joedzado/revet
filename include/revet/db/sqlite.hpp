@@ -131,8 +131,8 @@ template<typename... Args>
 inline void bind_all(sqlite3_stmt* stmt, std::string_view sql, Args&&... args) {
     const int want = sqlite3_bind_parameter_count(stmt);
     if (std::cmp_greater(sizeof...(Args), want)) {
-        throw std::invalid_argument(std::format("db::sqlite: query takes {} parameters, {} given (SQL: {})", want,
-                                                sizeof...(Args), sql));
+        throw std::invalid_argument(
+            std::format("db::sqlite: query takes {} parameters, {} given (SQL: {})", want, sizeof...(Args), sql));
     }
     int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
     (bind_arg(stmt, idx++, std::forward<Args>(args)), ...);

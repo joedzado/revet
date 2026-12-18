@@ -436,18 +436,17 @@ inline auto char_counter(std::string_view counter_id) -> html::Node {
 // Asks before a form submits; put it on the form or on its submit button.
 // Works under strict CSP, unlike an inline onclick="return confirm(...)".
 inline auto confirm(std::string_view message) -> html::Node {
-    html::detail::ui_js_registry().emplace(
-        "confirm", "document.addEventListener('submit',e=>{"
-                   "const m=e.submitter?.dataset.confirm??e.target.dataset.confirm;"
-                   "if(m&&!window.confirm(m))e.preventDefault()},true);");
+    html::detail::ui_js_registry().emplace("confirm", "document.addEventListener('submit',e=>{"
+                                                      "const m=e.submitter?.dataset.confirm??e.target.dataset.confirm;"
+                                                      "if(m&&!window.confirm(m))e.preventDefault()},true);");
     return html::attr.data("confirm", message);
 }
 
 // Selects the field's whole text when it is clicked or focused (one-time secrets, share links).
 inline auto select_on_focus() -> html::Node {
-    html::detail::ui_js_registry().emplace(
-        "select_on_focus", "document.addEventListener('focusin',e=>{"
-                           "if(e.target.matches?.('[data-select-on-focus]'))e.target.select()});");
+    html::detail::ui_js_registry().emplace("select_on_focus",
+                                           "document.addEventListener('focusin',e=>{"
+                                           "if(e.target.matches?.('[data-select-on-focus]'))e.target.select()});");
     return html::Node{html::raw_tag{}, " data-select-on-focus=\"\""};
 }
 

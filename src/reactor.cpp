@@ -3,10 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
+#include <revet/detail/reactor.hpp>
 #include <string_view>
 #include <unistd.h>
-
-#include <revet/detail/reactor.hpp>
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
@@ -17,7 +16,6 @@
 #endif
 
 namespace web::detail {
-
 
 auto reactor_create() noexcept -> int {
 #if defined(REVET_HAS_KQUEUE)

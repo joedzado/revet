@@ -1,10 +1,9 @@
 // Logging: the level filters, and messages carry their tag and formatted text.
 #include <catch2/catch_test_macros.hpp>
-#include <revet/log.hpp>
-
 #include <cstdio>
 #include <fstream>
 #include <functional>
+#include <revet/log.hpp>
 #include <sstream>
 #include <string>
 #include <unistd.h>
@@ -31,12 +30,16 @@ auto stderr_of(const std::function<void()>& body) -> std::string {
 }
 
 struct LevelScope {
-    explicit LevelScope(web::log::Level l) { web::log::set_level(l); }
+    explicit LevelScope(web::log::Level l) {
+        web::log::set_level(l);
+    }
     LevelScope(const LevelScope&) = delete;
     auto operator=(const LevelScope&) -> LevelScope& = delete;
     LevelScope(LevelScope&&) = delete;
     auto operator=(LevelScope&&) -> LevelScope& = delete;
-    ~LevelScope() { web::log::set_level(web::log::Level::INFO); }
+    ~LevelScope() {
+        web::log::set_level(web::log::Level::INFO);
+    }
 };
 } // namespace
 

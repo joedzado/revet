@@ -24,9 +24,8 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
     }
 
     auto db = resources::users_db<db::Write>();
-    const auto done =
-        pk::finish_registration(db, challenge_id, client_data, attestation, label,
-                                session ? pk::Expect::user(session->user_id) : pk::Expect::new_account());
+    const auto done = pk::finish_registration(db, challenge_id, client_data, attestation, label,
+                                              session ? pk::Expect::user(session->user_id) : pk::Expect::new_account());
     if (!done) {
         const auto code =
             done.error().kind == pk::Failure::Kind::credential_taken ? "credential_taken" : "registration_failed";
