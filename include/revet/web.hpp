@@ -336,11 +336,21 @@ struct ParamMap {
     std::flat_map<std::string, std::string, std::less<>> data;
     // Zero-copy sorted (key, value) views backed by Request::raw_buf_; checked when not overridden in `data`.
     std::vector<std::pair<std::string_view, std::string_view>> views;
+    // Up to two more views held in place, so a route's parameters need no heap block. The router
+    // fills them; checked after `data` and before `views`.
+    std::array<std::pair<std::string_view, std::string_view>, 2> few{};
+    std::uint8_t few_count = 0;
 
     [[nodiscard]] auto find_view(std::string_view key) const noexcept -> std::optional<std::string_view> {
         if (!data.empty()) {
             if (const auto it = data.find(key); it != data.end()) {
                 return std::string_view(it->second);
+            }
+        }
+        for (std::size_t i = 0; i < few_count; ++i) {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index): few_count <= few.size()
+            if (few[i].first == key) {
+                return few[i].second; // NOLINT(cppcoreguidelines-pro-bounds-constant-array-index)
             }
         }
         if (!views.empty()) {
@@ -2722,6 +2732,7 @@ public:
         if (const std::size_t at = static_find(path); at != k_no_route) {
             out_params.data.clear();
             if (mode == Params::borrowed) {
+                out_params.few_count = 0;
                 out_params.views.clear();
             }
             return &routes[at];
@@ -2735,6 +2746,7 @@ public:
     // The parameterized half of find(), kept out of line so that a static hit stays a short call.
     [[gnu::noinline]] auto find_param(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params,
                                       Params mode) const -> const Route* {
+        out_params.few_count = 0; // nothing from an earlier lookup may answer for this one
         // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup). One
         // pass over the bytes finds every slash and whether any '%' needs decoding; a path is a few
         // dozen bytes, where a library search call per segment costs more than the bytes do.
@@ -2779,6 +2791,7 @@ public:
                     return nullptr;
                 }
             }
+            out_params.few_count = 0;
             if (cr.params.empty()) {
                 out_params.data.clear();
                 if (mode == Params::borrowed) {
@@ -2787,14 +2800,20 @@ public:
                 return &routes[cr.route_index];
             }
             if (mode == Params::borrowed) {
-                // cr.params is sorted by name with repeats removed, as find_view's search needs.
+                // cr.params is sorted by name with repeats removed, as find_view's search needs. Up to
+                // two go in the map's own room, more in its views.
                 out_params.data.clear();
                 out_params.views.clear();
-                out_params.views.reserve(cr.params.size());
+                const bool in_place = cr.params.size() <= out_params.few.size();
+                if (!in_place) {
+                    out_params.views.reserve(cr.params.size());
+                }
                 for (const auto& [idx, name] : cr.params) {
                     const std::string_view v = segs[idx];
                     if (has_escape && v.contains('%')) {
                         out_params.data.emplace(std::string(name), sanitize::url_decode_path(v));
+                    } else if (in_place) {
+                        out_params.few[out_params.few_count++] = {name, v};
                     } else {
                         out_params.views.emplace_back(name, v);
                     }
