@@ -30,10 +30,6 @@ namespace web::auth::magic::http {
 
 namespace detail {
 
-inline auto json_ok(std::string body) -> web::Response {
-    return web::Response{.body = std::move(body), .content_type = "application/json"};
-}
-
 // The JSON body's string fields, or an error response.
 inline auto fields(const web::Request& req, std::initializer_list<std::string_view> names)
     -> std::expected<std::vector<std::string>, web::Response> {
@@ -50,17 +46,6 @@ inline auto fields(const web::Request& req, std::initializer_list<std::string_vi
     } catch (const std::exception&) {
         return std::unexpected(web::api::error(web::status::bad_request, "bad_json"));
     }
-}
-
-inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
-    if (s.size() <= max_bytes) {
-        return;
-    }
-    std::size_t n = max_bytes;
-    while (n > 0 && (static_cast<unsigned char>(s.at(n)) & 0xC0U) == 0x80U) {
-        --n;
-    }
-    s.resize(n);
 }
 
 } // namespace detail
@@ -94,7 +79,7 @@ auto request(const web::Request& req, Open open) -> web::Response {
         case RequestResult::throttled:
             break; // the same answer, so the endpoint tells nobody which addresses exist or how often they were asked
     }
-    return detail::json_ok(R"({"ok":true})");
+    return http_detail::json_response(R"({"ok":true})");
 }
 
 template<typename Open>
@@ -105,7 +90,7 @@ auto verify(const web::Request& req, Open open) -> web::Response {
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
     auto device = (*f)[1];
-    detail::truncate_utf8(device, 128);
+    http_detail::truncate_utf8(device, 128);
 
     // A link token (adding an address) completes only for the account it was requested for, so the caller
     // must send that account's access token from an active session. A sign-in token needs no header.
@@ -152,7 +137,7 @@ auto verify(const web::Request& req, Open open) -> web::Response {
             .end();
     }
     w.end();
-    return detail::json_ok(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 } // namespace web::auth::magic::http

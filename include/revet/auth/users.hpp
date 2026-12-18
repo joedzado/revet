@@ -24,6 +24,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "../crypto.hpp"
 #include "../db.hpp"
 
 namespace web::auth {
@@ -74,14 +75,7 @@ inline auto now() -> long long {
 }
 
 inline auto new_user_id() -> std::string {
-    if (sodium_init() < 0) {
-        throw std::runtime_error("auth: libsodium failed to initialise");
-    }
-    std::array<unsigned char, 16> raw{};
-    randombytes_buf(raw.data(), raw.size());
-    std::array<char, 33> hex{};
-    sodium_bin2hex(hex.data(), hex.size(), raw.data(), raw.size());
-    return {hex.data()};
+    return web::crypto::random_hex(16);
 }
 
 } // namespace detail

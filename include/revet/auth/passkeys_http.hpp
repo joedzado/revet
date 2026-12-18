@@ -46,10 +46,6 @@ namespace detail {
 
 using web::auth::passkeys::Failure;
 
-inline auto json_response(std::string body, web::Status status = web::status::ok) -> web::Response {
-    return web::Response{.body = std::move(body), .content_type = "application/json", .status = status};
-}
-
 // The request body as JSON, or an error response. Missing fields read as "".
 class Body {
 public:
@@ -108,7 +104,7 @@ inline auto registration_failure(const Failure& f) -> web::Response {
             log::warn("passkey registration refused: {}", reason);
             revet::json::Writer w;
             w.object().key("error").value("verification_failed").key("reason").value(reason).end();
-            return json_response(std::move(w).str(), web::status::bad_request);
+            return http_detail::json_response(std::move(w).str(), web::status::bad_request);
         }
         case Failure::Kind::user_mismatch:
             // Not the caller the ceremony was started by: say nothing to the client, but leave a trace.
@@ -136,16 +132,6 @@ inline auto login_failure(const Failure& f) -> web::Response {
 }
 
 
-inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
-    if (s.size() <= max_bytes) {
-        return;
-    }
-    std::size_t n = max_bytes;
-    while (n > 0 && (static_cast<unsigned char>(s.at(n)) & 0xC0U) == 0x80U) {
-        --n;
-    }
-    s.resize(n);
-}
 
 } // namespace detail
 
@@ -178,7 +164,7 @@ auto register_options(const web::Request& req, Open open) -> web::Response {
     }
     revet::json::Writer w;
     w.object().key("challenge_id").value(opts->challenge_id).key("options").raw(opts->options_json).end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 template<typename Open>
@@ -192,7 +178,7 @@ auto register_finish(const web::Request& req, Open open) -> web::Response {
         return body.error();
     }
     auto label = body->str("label");
-    detail::truncate_utf8(label, 128);
+    http_detail::truncate_utf8(label, 128);
     // The caller that finishes a ceremony is the one that started it: a signed-in caller adds a passkey
     // to their own account (and only while their session is live), an anonymous one creates an account.
     auto h = open();
@@ -219,11 +205,11 @@ auto register_finish(const web::Request& req, Open open) -> web::Response {
         if (device.empty()) {
             device = label;
         }
-        detail::truncate_utf8(device, 128);
+        http_detail::truncate_utf8(device, 128);
         detail::tokens_json(w, tokens::issue(h, done->user_id, device));
     }
     w.end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 template<typename Open>
@@ -232,7 +218,7 @@ auto login_options(const web::Request& /*req*/, Open open) -> web::Response {
     const auto opts = begin_login(h);
     revet::json::Writer w;
     w.object().key("challenge_id").value(opts.challenge_id).key("options").raw(opts.options_json).end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 template<typename Open>
@@ -250,12 +236,12 @@ auto login_finish(const web::Request& req, Open open) -> web::Response {
     }
 
     auto device = body->str("device");
-    detail::truncate_utf8(device, 128);
+    http_detail::truncate_utf8(device, 128);
     revet::json::Writer w;
     w.object().key("user_id").value(in->user_id);
     detail::tokens_json(w, tokens::issue(h, in->user_id, device));
     w.end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 // Behind tokens::guard().
@@ -282,7 +268,7 @@ auto list(const web::Request& /*req*/, Open open) -> web::Response {
             .end();
     }
     w.end().end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 // Behind tokens::guard().
@@ -299,7 +285,7 @@ auto remove(const web::Request& req, Open open) -> web::Response {
     }
     switch (remove_passkey(h, who.user_id, body->str("credential_id"))) {
         case RemoveResult::removed:
-            return detail::json_response(R"({"removed":true})");
+            return http_detail::json_response(R"({"removed":true})");
         case RemoveResult::not_found:
             return web::api::error(web::status::not_found, "not_found");
         case RemoveResult::last_login_method:
@@ -336,7 +322,7 @@ inline auto apple_app_site_association(const web::Request& /*req*/) -> web::Resp
         w.end().end().end().end();
     }
     w.end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 // Serves /.well-known/assetlinks.json. Android reads it to let the app use this site's passkeys
@@ -369,7 +355,7 @@ inline auto asset_links(const web::Request& /*req*/) -> web::Response {
         w.end().end().end();
     }
     w.end();
-    return detail::json_response(std::move(w).str());
+    return http_detail::json_response(std::move(w).str());
 }
 
 } // namespace web::auth::passkeys::http

@@ -37,6 +37,7 @@
 #include <string>
 #include <string_view>
 
+#include "../crypto.hpp"
 #include "../mail.hpp"
 #include "../webauthn.hpp"
 #include "users.hpp"
@@ -101,19 +102,6 @@ struct Completed {
 
 namespace detail {
 
-inline auto sha256_hex(std::string_view s) -> std::string {
-    if (sodium_init() < 0) {
-        throw std::runtime_error("auth: libsodium failed to initialise");
-    }
-    std::array<unsigned char, crypto_hash_sha256_BYTES> d{};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    crypto_hash_sha256(d.data(), reinterpret_cast<const unsigned char*>(s.data()), s.size());
-    std::string hex((d.size() * 2) + 1, '\0');
-    sodium_bin2hex(hex.data(), hex.size(), d.data(), d.size());
-    hex.pop_back();
-    return hex;
-}
-
 inline auto new_token() -> std::string {
     if (sodium_init() < 0) {
         throw std::runtime_error("auth: libsodium failed to initialise");
@@ -121,32 +109,6 @@ inline auto new_token() -> std::string {
     std::string raw(32, '\0');
     randombytes_buf(raw.data(), raw.size());
     return webauthn::base64url_encode(raw);
-}
-
-inline auto html_escape(std::string_view s) -> std::string {
-    std::string out;
-    for (const char c : s) {
-        switch (c) {
-            case '&':
-                out += "&amp;";
-                break;
-            case '<':
-                out += "&lt;";
-                break;
-            case '>':
-                out += "&gt;";
-                break;
-            case '"':
-                out += "&quot;";
-                break;
-            case '\'':
-                out += "&#39;";
-                break;
-            default:
-                out += c;
-        }
-    }
-    return out;
 }
 
 inline auto is_local_host(std::string_view u, std::string_view prefix) -> bool {
@@ -192,8 +154,8 @@ inline auto build_message(const std::string& to, const std::string& link, Purpos
     m.text = lead + "\n\n" + link + "\n\nThe link works once and expires in " + std::to_string(minutes) +
              " minutes.\nIf you did not ask for it, you can ignore this message; nothing happens until the link is "
              "opened.\n";
-    m.html = "<p>" + html_escape(lead) + "</p><p><a href=\"" + html_escape(link) + "\">" +
-             html_escape(adding ? "Confirm email address" : "Sign in") +
+    m.html = "<p>" + sanitize::html_escape(lead) + "</p><p><a href=\"" + sanitize::html_escape(link) + "\">" +
+             sanitize::html_escape(adding ? "Confirm email address" : "Sign in") +
              "</a></p><p>The link works once and expires in " + std::to_string(minutes) +
              " minutes.<br>If you did not ask for it, you can ignore this message; nothing happens until the link is "
              "opened.</p>";
@@ -247,7 +209,7 @@ auto request(H& h, std::string_view email_raw, Purpose purpose = Purpose::sign_i
         token = detail::new_token();
         h.exec("INSERT INTO auth_magic_links (token_hash, email, purpose, user_id, created_at, expires_at, used_at) "
                "VALUES (?, ?, ?, ?, ?, ?, NULL)",
-               detail::sha256_hex(token), *email, std::string(purpose == Purpose::link ? "link" : "sign_in"),
+               web::crypto::sha256_hex(token), *email, std::string(purpose == Purpose::link ? "link" : "sign_in"),
                std::string(user_id), now, now + config().ttl.count());
         tx.commit();
     }
@@ -276,7 +238,7 @@ auto peek(H& h, std::string_view token, long long now = web::auth::detail::now()
     }
     const auto rows = h.template query_as<std::string, std::string>(
         "SELECT email, purpose FROM auth_magic_links WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-        detail::sha256_hex(token), now);
+        web::crypto::sha256_hex(token), now);
     if (rows.empty()) {
         return std::nullopt;
     }
@@ -297,7 +259,7 @@ auto complete(H& h, std::string_view token, long long now = web::auth::detail::n
     const auto rows = h.template query_as<std::string, std::string, std::string>(
         "UPDATE auth_magic_links SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? RETURNING "
         "email, purpose, user_id",
-        now, detail::sha256_hex(token), now);
+        now, web::crypto::sha256_hex(token), now);
     if (rows.empty()) {
         return std::unexpected(CompleteError::invalid_link);
     }

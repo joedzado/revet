@@ -6,6 +6,8 @@
 #include <limits>
 #include <mutex>
 #include <revet/http_client.hpp>
+
+#include "curl_global.hpp"
 #include <span>
 #include <string>
 #include <string_view>
@@ -109,11 +111,6 @@ auto iequals(std::string_view a, std::string_view b) -> bool {
     return true;
 }
 
-void init_curl_global() {
-    static std::once_flag flag;
-    std::call_once(flag, [] -> void { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
-
 class CurlPool {
 public:
     CurlPool() = default;
@@ -207,7 +204,9 @@ struct CurlHeaders {
 
 auto CurlClient::execute(const std::string& method, const std::string& url,
                          const std::map<std::string, std::string>& headers, const std::string& body) -> Response {
-    init_curl_global();
+    if (!web::detail::curl_ready()) {
+        return Response{.status_code = 0, .body = "curl failed to initialise", .headers = {}};
+    }
 
     const CurlHandle curl;
     if (!curl) {

@@ -103,17 +103,6 @@ using Tx = web::auth::detail::Tx<H>;
 constexpr std::string_view k_access_tag = "revet-at1";
 constexpr std::size_t k_max_token_len = 512;
 
-inline auto random_hex(std::size_t bytes) -> std::string {
-    web::crypto::init();
-    std::string raw(bytes, '\0');
-    randombytes_buf(raw.data(), raw.size());
-    std::string hex((bytes * 2) + 1, '\0');
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    sodium_bin2hex(hex.data(), hex.size(), reinterpret_cast<const unsigned char*>(raw.data()), raw.size());
-    hex.pop_back();
-    return hex;
-}
-
 inline auto random_secret() -> std::string {
     web::crypto::init();
     std::array<unsigned char, 32> raw{};
@@ -126,14 +115,7 @@ inline auto random_secret() -> std::string {
 
 // The server keeps only this. The secret is 256 random bits, so a fast hash is enough.
 inline auto hash_secret(std::string_view secret) -> std::string {
-    web::crypto::init();
-    std::array<unsigned char, crypto_hash_sha256_BYTES> digest{};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    crypto_hash_sha256(digest.data(), reinterpret_cast<const unsigned char*>(secret.data()), secret.size());
-    std::string hex((digest.size() * 2) + 1, '\0');
-    sodium_bin2hex(hex.data(), hex.size(), digest.data(), digest.size());
-    hex.pop_back();
-    return hex;
+    return web::crypto::sha256_hex(secret);
 }
 
 // Keyed BLAKE2b over the token body, under a key derived from REVET_COOKIE_KEY. base64url, 16 bytes.
@@ -289,7 +271,7 @@ template<typename H>
 auto issue(H& h, std::string_view user_id, std::string_view device_label = "",
            long long now = detail::unix_now()) -> TokenPair {
     const auto cfg = config();
-    const auto session_id = detail::random_hex(16);
+    const auto session_id = web::crypto::random_hex(16);
     const auto secret = detail::random_secret();
     const long long refresh_exp = now + cfg.refresh_ttl.count();
     h.exec(

@@ -4,12 +4,29 @@
 
 #include <expected>
 #include <optional>
+#include <string>
 #include <string_view>
 
 #include "../web.hpp"
 #include "tokens.hpp"
 
 namespace web::auth::http_detail {
+
+inline auto json_response(std::string body, web::Status status = web::status::ok) -> web::Response {
+    return web::Response{.body = std::move(body), .content_type = "application/json", .status = status};
+}
+
+// Cuts s to at most max_bytes without splitting a UTF-8 sequence.
+inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return;
+    }
+    std::size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s.at(n)) & 0xC0U) == 0x80U) {
+        --n;
+    }
+    s.resize(n);
+}
 
 // No Authorization header: nullopt, fine. One that is not a Bearer token that verifies: a 401,
 // never a quiet downgrade to anonymous.
