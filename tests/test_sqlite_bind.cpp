@@ -116,3 +116,15 @@ TEST_CASE("named params: repeated param passed multiple times") {
     REQUIRE(rows.size() == 1);
     REQUIRE(rows.at(0).at(0) == "5");
 }
+
+// Regression: SQLITE_RANGE used to be ignored, so an argument with no placeholder was dropped
+// without a word and a wrong query or call went unnoticed.
+TEST_CASE("an argument with no placeholder throws") {
+    TempDb db;
+    auto h = db::sqlite::Handle<db::Write>(db.pool);
+    CHECK_THROWS_AS(h.exec("INSERT INTO t (i) VALUES (1)", 42), std::invalid_argument);
+    CHECK_THROWS_AS(h.query("SELECT i FROM t WHERE i = ?", 1, 2), std::invalid_argument);
+    CHECK(h.query("SELECT count(*) FROM t").at(0).at(0) == "0"); // the bad insert never ran
+    h.exec("INSERT INTO t (i) VALUES (?)", 7); // the cached statement still works afterwards
+    CHECK(h.scalar<int>("SELECT i FROM t") == 7);
+}

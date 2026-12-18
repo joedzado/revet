@@ -244,7 +244,7 @@ void print_keys() {
     dim("  r=rebuild  t=routes  d=debug  q=quit");
 }
 
-// Copies the server's stderr to build/.server.log and to the terminal.
+// Copies the server's stderr to log_path and to the terminal.
 void tee_server_log(int fd, const fs::path& log_path) {
     // Only allocation failure can throw in here.
     // NOLINTNEXTLINE(bugprone-exception-escape)
@@ -347,23 +347,15 @@ void rebuild(const DevOptions& o, const std::string& reason) {
         write_pid(c.pid);
         ok("● profiling  " + url + "  → " + out);
     } else {
-        SpawnOptions so;
-        so.new_session = true;
-        so.out = Io::Null;
-        const bool logging = std::getenv("LOG_LEVEL") != nullptr;
-        so.err = logging ? Io::Pipe : Io::Null;
-        const Child c = spawn({bin, "--port", port}, so);
+        const fs::path log_path = fs::path(k_build_dir) / ".server.log";
+        const Child c = spawn_dev_server({bin, "--port", port}, log_path);
         server().own_group = true;
         server().pid = c.pid;
         if (c.pid <= 0) {
             err("cannot start " + bin);
             return;
         }
-        if (logging) {
-            const fs::path log_path = fs::path(k_build_dir) / ".server.log";
-            tee_server_log(c.err_fd, log_path);
-            dim("  logs → " + log_path.string());
-        }
+        dim("  logs → " + log_path.string());
         write_pid(c.pid);
         ok(std::string(o.asan ? "● running [asan]" : "● running") + "  " + url);
     }
@@ -378,6 +370,20 @@ auto changed_reason(const std::vector<std::string>& files) -> std::string {
 }
 
 } // namespace
+
+// stderr always goes to the log and the terminal: crashes and ASan/UBSan reports land there,
+// and they matter most when nobody asked for logging.
+auto spawn_dev_server(const std::vector<std::string>& argv, const fs::path& log_path) -> Child {
+    SpawnOptions so;
+    so.new_session = true;
+    so.out = Io::Null;
+    so.err = Io::Pipe;
+    Child c = spawn(argv, so);
+    if (c.pid > 0) {
+        tee_server_log(c.err_fd, log_path);
+    }
+    return c;
+}
 
 auto cmd_dev(const DevOptions& o) -> int {
     if (o.logging) {

@@ -64,7 +64,8 @@ TEST_CASE("sqlite: SQL need not be NUL-terminated", "[sqlite]") {
     db::sqlite::Handle<db::Read> h(pool);
     const std::string text = "select 1 garbage that must not be read";
     CHECK(h.query(std::string_view(text).substr(0, 8)).at(0).at(0) == "1");
-    CHECK(h.query(std::string_view(text).substr(0, 8), std::nullopt).size() == 1);
+    const std::string with_param = "select ?1 garbage that must not be read";
+    CHECK(h.query(std::string_view(with_param).substr(0, 9), 2).at(0).at(0) == "2");
 }
 
 TEST_CASE("sqlite: the path can come from the environment", "[sqlite]") {

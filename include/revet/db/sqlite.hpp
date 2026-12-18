@@ -70,8 +70,7 @@ using NullableResult = std::vector<NullableRow>;
 }
 
 inline void check_bind(sqlite3_stmt* stmt, int rc) {
-    // SQLITE_RANGE is allowed so existing callers that pass a dummy arg to a 0-placeholder query keep working.
-    if (rc != SQLITE_OK && rc != SQLITE_RANGE) {
+    if (rc != SQLITE_OK) {
         const char* msg = sqlite3_errmsg(sqlite3_db_handle(stmt));
         throw std::runtime_error(std::format("db::sqlite: bind failed ({}): {}", rc, msg != nullptr ? msg : "unknown"));
     }
@@ -124,6 +123,19 @@ inline void bind_arg(sqlite3_stmt* stmt, int idx, T&& arg) {
         check_bind(stmt, sqlite3_bind_text(stmt, idx, web::c_api::non_null_cstr(s), static_cast<int>(s.size()),
                                            SQLITE_TRANSIENT));
     }
+}
+
+// Binds args to ?1..?N. A parameter left out is NULL; an argument with no parameter is an error
+// (it used to be dropped silently, hiding a wrong query or a wrong call).
+template<typename... Args>
+inline void bind_all(sqlite3_stmt* stmt, std::string_view sql, Args&&... args) {
+    const int want = sqlite3_bind_parameter_count(stmt);
+    if (std::cmp_greater(sizeof...(Args), want)) {
+        throw std::invalid_argument(std::format("db::sqlite: query takes {} parameters, {} given (SQL: {})", want,
+                                                sizeof...(Args), sql));
+    }
+    int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
+    (bind_arg(stmt, idx++, std::forward<Args>(args)), ...);
 }
 
 // Runs on every connection a pool opens, for custom functions and collations. Register
@@ -1044,8 +1056,7 @@ private:
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, ErrorText::with_sql);
         const detail::StmtLease stmt(raw_stmt, cached);
-        int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
-        (bind_arg(stmt.get(), idx++, std::forward<Args>(args)), ...);
+        bind_all(stmt.get(), sql, std::forward<Args>(args)...);
         int rc = SQLITE_OK;
         while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
             // Counted after the step: a reused statement is re-prepared there if the schema changed.
@@ -1068,8 +1079,7 @@ private:
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, errors);
         const detail::StmtLease stmt(raw_stmt, cached);
-        int idx = 1; // NOLINT(misc-const-correctness): incremented by the pack expansion
-        (bind_arg(stmt.get(), idx++, std::forward<Args>(args)), ...);
+        bind_all(stmt.get(), sql, std::forward<Args>(args)...);
         std::vector<RowT> result;
         int rc = SQLITE_OK;
         while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {

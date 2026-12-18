@@ -246,8 +246,12 @@ TEST_CASE("api_keys: handle() and manage() create, show once, and revoke within 
     const auto html = ak::manage(req, h, page, done).str;
     REQUIRE(html.find(issued.key) != std::string::npos); // shown once, on this response
     REQUIRE(html.find("someone else") == std::string::npos);
+    // Strict CSP blocks inline handlers: the revoke confirm must be a data attribute.
+    REQUIRE(html.find("onclick") == std::string::npos);
     const auto later = ak::manage(req, h, page).str;
     REQUIRE(later.find(issued.key) == std::string::npos); // never again
+    REQUIRE(later.find("onclick") == std::string::npos);
+    REQUIRE(later.find("data-confirm=") != std::string::npos);
     REQUIRE(later.find(issued.info.id) != std::string::npos);
 
     web::Request rev;

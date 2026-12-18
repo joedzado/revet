@@ -73,6 +73,8 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd = {}, int tim
          const std::stop_token& stop = {}) -> Result;
 // Runs with the terminal attached; returns the exit status (-1 if it could not start).
 auto run_inherit(const std::vector<std::string>& argv, const fs::path& cwd = {}) -> int;
+// Starts the dev server in its own session, copying its stderr to log_path and the terminal.
+auto spawn_dev_server(const std::vector<std::string>& argv, const fs::path& log_path) -> Child;
 
 auto which(std::string_view name) -> std::optional<fs::path>;
 auto cpu_count() -> unsigned;

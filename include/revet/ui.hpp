@@ -438,8 +438,23 @@ inline auto char_counter(std::string_view counter_id) -> html::Node {
     return html::attr.data("char-counter", counter_id);
 }
 
-// Note: click_outside() and focus_trap() were removed — use native
-// popover="auto" and <dialog closedby="any"> (showModal()) instead.
+// Asks before a form submits; put it on the form or on its submit button.
+// Works under strict CSP, unlike an inline onclick="return confirm(...)".
+inline auto confirm(std::string_view message) -> html::Node {
+    html::detail::ui_js_registry().emplace(
+        "confirm", "document.addEventListener('submit',e=>{"
+                   "const m=e.submitter?.dataset.confirm??e.target.dataset.confirm;"
+                   "if(m&&!window.confirm(m))e.preventDefault()},true);");
+    return html::attr.data("confirm", message);
+}
+
+// Selects the field's whole text when it is clicked or focused (one-time secrets, share links).
+inline auto select_on_focus() -> html::Node {
+    html::detail::ui_js_registry().emplace(
+        "select_on_focus", "document.addEventListener('focusin',e=>{"
+                           "if(e.target.matches?.('[data-select-on-focus]'))e.target.select()});");
+    return html::Node{html::raw_tag{}, " data-select-on-focus=\"\""};
+}
 
 // Fires a 'debounced' event after user stops typing for `ms` milliseconds.
 // Use with hx-trigger="debounced" for HTMX live search without spamming requests.
@@ -540,7 +555,7 @@ inline auto paste_zone() -> html::Node {
 } // namespace js
 
 // ── clipboard ─────────────────────────────────────────────────────────────────
-// Returns an attribute bundle (data-* + onclick) applicable to any element.
+// Returns a data-* attribute, handled by a delegated listener; applies to any element.
 // The text/url is stored in a data attribute — never embedded in the JS — so
 // no escaping or injection issues regardless of content.
 //

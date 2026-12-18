@@ -466,7 +466,9 @@ struct html_doc : Node {
                 js += snippet;
             }
             if (!js.empty()) {
-                const auto script = "<script>" + detail::escape_closing_tag(js, "script") + "</script>";
+                const auto& nonce = detail::csp_nonce();
+                const auto script = (nonce.empty() ? std::string("<script>") : "<script nonce=\"" + nonce + "\">") +
+                                    detail::escape_closing_tag(js, "script") + "</script>";
                 const auto body = out.rfind("</body>");
                 if (body != std::string::npos) {
                     out.insert(body, script);

@@ -2358,6 +2358,12 @@ inline void send_all(int fd, std::string_view data) {
     }
 }
 
+// Keep-alive limits: the reactor enforces them and every keep-alive response advertises them
+// (test_keepalive_header checks the two agree).
+inline constexpr int kKeepAliveMaxRequests = 1000;
+inline constexpr int kKeepAliveIdleSec = 15;
+inline constexpr std::string_view kKeepAliveHeaders = "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n";
+
 inline void send_response(int fd, const Response& resp, bool head_only = false, bool keep_alive = false) {
     std::string head;
     head.reserve(240 + (resp.headers.data.size() * 64) + (resp.cookies.data.size() * 100));
@@ -2382,7 +2388,7 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
         }
     }
     if (keep_alive) {
-        head.append("\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5, max=100\r\n");
+        head.append(kKeepAliveHeaders);
     } else {
         head.append("\r\nConnection: close\r\n");
     }
@@ -3761,8 +3767,8 @@ struct ParkedConn {
 // Idle connections never pin worker threads; workers are only dispatched when bytes are ready.
 class KeepAliveReactor {
 public:
-    static constexpr int kMaxKeepAliveReqs = 1000;
-    static constexpr int kIdleTimeoutSec = 15;
+    static constexpr int kMaxKeepAliveReqs = kKeepAliveMaxRequests;
+    static constexpr int kIdleTimeoutSec = kKeepAliveIdleSec;
     static constexpr std::size_t kMaxParkedConns = 4096;
 
     KeepAliveReactor() : ev_fd_(reactor_create()) {}
@@ -3869,48 +3875,6 @@ inline void serve_client_reactor(ParkedConn conn, const std::vector<Route>& all_
     ::close(conn.fd);
 }
 
-inline void serve_client_keepalive(int client_fd, const std::vector<Route>& all_routes, std::string peer,
-                                   std::atomic<int>& active_workers, int max_workers) {
-    struct ActiveGuard {
-        std::atomic<int>& count;
-        explicit ActiveGuard(std::atomic<int>& c) noexcept : count(c) {
-            count.fetch_add(1, std::memory_order_relaxed);
-        }
-        ~ActiveGuard() {
-            count.fetch_sub(1, std::memory_order_relaxed);
-        }
-        ActiveGuard(const ActiveGuard&) = delete;
-        auto operator=(const ActiveGuard&) -> ActiveGuard& = delete;
-        ActiveGuard(ActiveGuard&&) = delete;
-        auto operator=(ActiveGuard&&) -> ActiveGuard& = delete;
-    };
-    const ActiveGuard guard(active_workers);
-
-    constexpr int kMaxKeepAliveReqs = 100;
-    std::string io_buf;
-    for (int req_num = 1; req_num <= kMaxKeepAliveReqs; ++req_num) {
-        const bool allow_ka = (req_num < kMaxKeepAliveReqs);
-        if (!handle_client_request(client_fd, all_routes, &peer, io_buf, allow_ka)) {
-            return;
-        }
-        if (!io_buf.empty()) {
-            continue;
-        }
-        // Adaptive idle timeout: 5s when spare worker threads exist, 5ms when all workers are busy
-        // so idle keep-alive sockets never starve newly accepted connections.
-        const int idle_ms = (active_workers.load(std::memory_order_relaxed) >= max_workers) ? 5 : 5000;
-        pollfd pfd{.fd = client_fd, .events = POLLIN, .revents = 0};
-        int prc = 0;
-        do {
-            prc = ::poll(&pfd, 1, idle_ms);
-        } while (prc < 0 && errno == EINTR);
-        if (prc <= 0 || (pfd.revents & POLLIN) == 0) { // NOLINT(*-signed-bitwise)
-            close(client_fd);
-            return;
-        }
-    }
-}
-
 } // namespace detail
 
 // One accepted connection (single-request mode; tests call this with a socketpair).
@@ -3972,145 +3936,108 @@ inline void listen(const std::vector<Route>& all_routes) {
                  ithreads);
 
     detail::KeepAliveReactor reactor;
-    if (reactor.valid()) {
-        std::vector<int> listener_fds;
-        listener_fds.reserve(listeners.size());
-        for (const auto& l : listeners) {
-            (void)reactor.add_listener(l.fd);
-            listener_fds.push_back(l.fd);
-        }
-        const auto is_listener = [&listener_fds](int fd) noexcept -> bool {
-            return std::ranges::contains(listener_fds, fd);
-        };
-        // Drains the listener's backlog (it is non-blocking), parks each new connection, then re-arms it.
-        const auto accept_all = [&](int lfd) -> void {
-            while (true) {
-                sockaddr_storage peer_ss{};
-                socklen_t peer_len = sizeof(peer_ss);
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-                const int client_fd = accept(lfd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
-                if (client_fd < 0) {
-                    if (errno == EINTR || errno == ECONNABORTED) {
-                        continue;
-                    }
-                    break; // EAGAIN: backlog empty (or EMFILE: retried on the next readiness)
-                }
-                // BSD/macOS accept() inherits O_NONBLOCK from the listener; request I/O is blocking.
-                // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
-                if (const int fl = ::fcntl(client_fd, F_GETFL, 0); fl >= 0 && (fl & O_NONBLOCK) != 0) {
-                    (void)::fcntl(client_fd, F_SETFL, fl & ~O_NONBLOCK);
-                }
-                // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
-                const int nodelay = 1;
-                (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-                const int timeout_sec = config::socket_timeout_sec();
-                if (timeout_sec > 0) {
-                    timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
-                    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-                }
-                const int init_timeout = timeout_sec > 0 ? timeout_sec : detail::KeepAliveReactor::kIdleTimeoutSec;
-                reactor.park(detail::ParkedConn{
-                    .fd = client_fd,
-                    .peer = detail::format_sockaddr(peer_ss),
-                    .req_num = 1,
-                    .deadline = std::chrono::steady_clock::now() + std::chrono::seconds(init_timeout),
-                });
-            }
-            (void)detail::reactor_rearm_listener(reactor.fd(), lfd);
-        };
-
-        // Leader/followers: one request thread (the leader) waits on the queue; when a socket becomes
-        // readable it hands leadership to the next thread and serves that connection itself. The
-        // request is handled by the thread the kernel woke, with no reactor-thread -> pool handoff
-        // (mutex + condvar wakeup) on its path. Only the leader waits because kqueue wakes every
-        // thread blocked in kevent() on the same queue. One-shot registrations guarantee a
-        // connection is served by one thread at a time.
-        std::mutex leader_mu;
-        const auto event_loop = [&] -> void {
-            std::array<detail::ReactorEvent, 1> events{};
-            while (true) {
-                {
-                    const std::scoped_lock leader(leader_mu);
-                    while (detail::reactor_wait(reactor.fd(), events.data(), events.size(), 1000) <= 0) {
-                    }
-                } // next follower becomes leader while this thread serves
-                const auto& ev = events.front();
-                if (is_listener(ev.fd)) {
-                    accept_all(ev.fd);
-                    continue;
-                }
-                auto conn = reactor.take(ev.fd);
-                if (!conn) {
-                    continue;
-                }
-                if (ev.peer_closed_empty) {
-                    ::close(conn->fd);
-                    continue;
-                }
-                try {
-                    detail::serve_client_reactor(std::move(*conn), all_routes, reactor);
-                } catch (const std::exception& e) {
-                    std::println(stderr, "connection error: {}", e.what());
-                } catch (...) {
-                    std::println(stderr, "connection error: unknown exception");
-                }
-            }
-        };
-        for (const int lfd : listener_fds) {
-            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
-            if (const int fl = ::fcntl(lfd, F_GETFL, 0); fl >= 0) {
-                (void)::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
-            }
-            // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
-        }
-        for (int i = 0; i < rthreads; ++i) {
-            detail::request_pool()->submit(event_loop);
-        }
-        // This thread only expires idle keep-alive connections.
-        while (true) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
-            reactor.sweep_expired(std::chrono::steady_clock::now());
-        }
+    if (!reactor.valid()) {
+        throw StartupError(std::format("cannot create the event queue (kqueue/epoll): {}", std::strerror(errno)), 1);
     }
-
-    std::atomic<int> active_workers{0};
-    while (true) {
-        if (poll(listeners.data(), static_cast<nfds_t>(listeners.size()), -1) <= 0) {
-            continue;
-        }
-        for (const auto& listener : listeners | std::views::filter([](const pollfd& l) -> bool {
-                                        // POSIX poll flags are int.
-                                        return (l.revents & POLLIN) != 0; // NOLINT(*-signed-bitwise)
-                                    })) {
+    std::vector<int> listener_fds;
+    listener_fds.reserve(listeners.size());
+    for (const auto& l : listeners) {
+        (void)reactor.add_listener(l.fd);
+        listener_fds.push_back(l.fd);
+    }
+    const auto is_listener = [&listener_fds](int fd) noexcept -> bool {
+        return std::ranges::contains(listener_fds, fd);
+    };
+    // Drains the listener's backlog (it is non-blocking), parks each new connection, then re-arms it.
+    const auto accept_all = [&](int lfd) -> void {
+        while (true) {
             sockaddr_storage peer_ss{};
             socklen_t peer_len = sizeof(peer_ss);
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            const int client_fd = accept(listener.fd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
+            const int client_fd = accept(lfd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
             if (client_fd < 0) {
-                continue;
+                if (errno == EINTR || errno == ECONNABORTED) {
+                    continue;
+                }
+                break; // EAGAIN: backlog empty (or EMFILE: retried on the next readiness)
             }
+            // BSD/macOS accept() inherits O_NONBLOCK from the listener; request I/O is blocking.
+            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
+            if (const int fl = ::fcntl(client_fd, F_GETFL, 0); fl >= 0 && (fl & O_NONBLOCK) != 0) {
+                (void)::fcntl(client_fd, F_SETFL, fl & ~O_NONBLOCK);
+            }
+            // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
             const int nodelay = 1;
             (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            if (const int timeout_sec = config::socket_timeout_sec(); timeout_sec > 0) {
+            const int timeout_sec = config::socket_timeout_sec();
+            if (timeout_sec > 0) {
                 timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
                 setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
                 setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
             }
-            std::string peer = detail::format_sockaddr(peer_ss);
-
-            detail::request_pool()->submit(
-                [client_fd, &all_routes, peer = std::move(peer), &active_workers, rthreads]() mutable -> void {
-                    detail::serve_client_keepalive(client_fd, all_routes, std::move(peer), active_workers, rthreads);
-                });
+            const int init_timeout = timeout_sec > 0 ? timeout_sec : detail::KeepAliveReactor::kIdleTimeoutSec;
+            reactor.park(detail::ParkedConn{
+                .fd = client_fd,
+                .peer = detail::format_sockaddr(peer_ss),
+                .req_num = 1,
+                .deadline = std::chrono::steady_clock::now() + std::chrono::seconds(init_timeout),
+            });
         }
-    }
-}
+        (void)detail::reactor_rearm_listener(reactor.fd(), lfd);
+    };
 
-// Compat overload: explicit port overrides config
-inline void listen(const std::vector<Route>& routes, int port) {
-    detail::server_config().port = port;
-    listen(routes);
+    // Leader/followers: one request thread (the leader) waits on the queue; when a socket becomes
+    // readable it hands leadership to the next thread and serves that connection itself. The
+    // request is handled by the thread the kernel woke, with no reactor-thread -> pool handoff
+    // (mutex + condvar wakeup) on its path. Only the leader waits because kqueue wakes every
+    // thread blocked in kevent() on the same queue. One-shot registrations guarantee a
+    // connection is served by one thread at a time.
+    std::mutex leader_mu;
+    const auto event_loop = [&] -> void {
+        std::array<detail::ReactorEvent, 1> events{};
+        while (true) {
+            {
+                const std::scoped_lock leader(leader_mu);
+                while (detail::reactor_wait(reactor.fd(), events.data(), events.size(), 1000) <= 0) {
+                }
+            } // next follower becomes leader while this thread serves
+            const auto& ev = events.front();
+            if (is_listener(ev.fd)) {
+                accept_all(ev.fd);
+                continue;
+            }
+            auto conn = reactor.take(ev.fd);
+            if (!conn) {
+                continue;
+            }
+            if (ev.peer_closed_empty) {
+                ::close(conn->fd);
+                continue;
+            }
+            try {
+                detail::serve_client_reactor(std::move(*conn), all_routes, reactor);
+            } catch (const std::exception& e) {
+                std::println(stderr, "connection error: {}", e.what());
+            } catch (...) {
+                std::println(stderr, "connection error: unknown exception");
+            }
+        }
+    };
+    for (const int lfd : listener_fds) {
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
+        if (const int fl = ::fcntl(lfd, F_GETFL, 0); fl >= 0) {
+            (void)::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
+        }
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
+    }
+    for (int i = 0; i < rthreads; ++i) {
+        detail::request_pool()->submit(event_loop);
+    }
+    // This thread only expires idle keep-alive connections.
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        reactor.sweep_expired(std::chrono::steady_clock::now());
+    }
 }
 
 } // namespace web
