@@ -2633,11 +2633,15 @@ public:
     static constexpr std::size_t kMaxInlineSegs = 16;
 
     explicit RouteIndex(const std::vector<Route>& routes) : count_(routes.size()), sig_(signature_of(routes)) {
-        static_map_.reserve(routes.size());
+        std::size_t static_count = 0;
+        for (const auto& r : routes) {
+            static_count += r.path.contains(':') ? 0 : 1;
+        }
+        static_slots_.assign(std::bit_ceil((static_count * 2) + 1), StaticSlot{});
         for (std::size_t i = 0; i < routes.size(); ++i) {
             const std::string_view p = routes[i].path;
             if (!p.contains(':')) {
-                static_map_.try_emplace(p, i);
+                static_insert(p, i);
                 continue;
             }
             CompiledParamRoute cr;
@@ -2706,9 +2710,9 @@ public:
 
     [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params) const
         -> const Route* {
-        if (const auto it = static_map_.find(path); it != static_map_.end()) {
+        if (const std::size_t at = static_find(path); at != k_no_route) {
             out_params.data.clear();
-            return &routes[it->second];
+            return &routes[at];
         }
         if (!has_param_routes_) {
             return nullptr;
@@ -2853,7 +2857,47 @@ private:
     std::size_t count_ = 0;
     std::uint64_t sig_ = 0;
     bool has_param_routes_ = false;
-    std::unordered_map<std::string_view, std::size_t> static_map_;
+    // Static paths in an open-addressed table, at most half full: a lookup hashes the path, reads one
+    // or two adjacent cells and compares the path it finds there.
+    struct StaticSlot {
+        std::uint64_t hash = 0;
+        std::string_view path;
+        std::size_t route = k_no_route;
+    };
+    static constexpr std::size_t k_no_route = static_cast<std::size_t>(-1);
+
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+    [[nodiscard]] auto static_find(std::string_view path) const noexcept -> std::size_t {
+        const std::uint64_t h = std::hash<std::string_view>{}(path);
+        const std::size_t mask = static_slots_.size() - 1;
+        for (std::size_t i = h & mask;; i = (i + 1) & mask) {
+            const StaticSlot& slot = static_slots_[i];
+            if (slot.route == k_no_route) {
+                return k_no_route;
+            }
+            if (slot.hash == h && slot.path == path) {
+                return slot.route;
+            }
+        }
+    }
+    // The first route declared with a path keeps it, as before.
+    void static_insert(std::string_view path, std::size_t route) noexcept {
+        const std::uint64_t h = std::hash<std::string_view>{}(path);
+        const std::size_t mask = static_slots_.size() - 1;
+        for (std::size_t i = h & mask;; i = (i + 1) & mask) {
+            StaticSlot& slot = static_slots_[i];
+            if (slot.route == k_no_route) {
+                slot = {.hash = h, .path = path, .route = route};
+                return;
+            }
+            if (slot.hash == h && slot.path == path) {
+                return;
+            }
+        }
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+
+    std::vector<StaticSlot> static_slots_;
     // Narrows one depth's routes by the segment where they differ most. `exact` maps a literal at that
     // segment to the bucket positions that have it, `wild` lists the positions with a parameter there.
     struct Filter {
