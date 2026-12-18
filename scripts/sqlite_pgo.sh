@@ -13,7 +13,7 @@ build=${1:-$root/build-sqlite-pgo}
 profdata=$(command -v llvm-profdata || xcrun -f llvm-profdata)
 
 cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=OFF \
-    -DREVET_SQLITE_ENGINE=sqlite -DREVET_SQLITE_SYSTEM=OFF -DREVET_SQLITE_PGO_GENERATE=ON >/dev/null
+    -DREVET_SQLITE_ENGINE=sqlite -DREVET_SQLITE_PGO_GENERATE=ON >/dev/null
 tests=()
 for f in "$root"/tests/test_*sqlite*.cpp; do
     tests+=("$(basename "$f" .cpp)")

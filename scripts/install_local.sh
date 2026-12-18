@@ -42,7 +42,7 @@ fi
 # Framework deps (curl, catch2) from Conan, with the same "revet" profile the CLI uses.
 conan profile path revet >/dev/null 2>&1 || conan profile detect --name revet >/dev/null
 conan install . --output-folder="$BUILD_DIR/conan" --build=missing -s build_type=Release -pr:h=revet -pr:b=revet
-cmake "${GEN[@]}" -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF
+cmake "${GEN[@]}" -S . -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$BUILD_DIR" --target revet_cli revet_codegen_tool revet_core
 
 # ── install ───────────────────────────────────────────────────────────────────

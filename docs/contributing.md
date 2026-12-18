@@ -7,7 +7,7 @@ How to set up, test, and ship changes against the framework itself (not an app b
 ```bash
 git clone https://github.com/joedzado/revet ~/revet
 cd ~/revet
-bash scripts/install_deps.sh        # cmake, conan, ninja, sqlite and optional tools
+bash scripts/install_deps.sh        # cmake, conan, ninja and optional tools
 ./install.sh       # populate ~/.revet/current and install /usr/local/bin/revet
 ```
 

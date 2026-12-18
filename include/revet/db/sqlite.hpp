@@ -55,7 +55,7 @@ using NullableResult = std::vector<NullableRow>;
 #endif
 }
 // The SQLite version this build bundles (cmake/sqlite_bundled.cmake), or "" when it links another
-// library: the system's (-DREVET_SQLITE_SYSTEM=ON), libsql or turso.
+// engine: libsql or turso.
 [[nodiscard]] constexpr auto bundled_version() noexcept -> std::string_view {
 #ifdef REVET_SQLITE_BUNDLED
     return REVET_SQLITE_BUNDLED;

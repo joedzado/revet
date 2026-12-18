@@ -1,5 +1,5 @@
 # Bundled SQLite: the official 3.55.0 amalgamation (vendor/sqlite), built static. Included by
-# sqlite_engine.cmake for engine "sqlite" unless REVET_SQLITE_SYSTEM is ON.
+# sqlite_engine.cmake for engine "sqlite".
 #
 # Revet links this one SQLite everywhere rather than whatever a system provides: macOS's
 # libsqlite3 used to be picked up silently, with Apple's defaults and an Apple page cache that

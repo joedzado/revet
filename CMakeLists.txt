@@ -67,14 +67,6 @@ endif()
 target_compile_options(revet_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 install(TARGETS revet_core ARCHIVE DESTINATION lib)  # prebuilt/lib: apps link it instead of compiling src/*.cpp
 
-option(REVET_CLANG_TIDY "Run clang-tidy during compilation" OFF)
-if(REVET_CLANG_TIDY)
-    find_program(CLANG_TIDY_EXE NAMES "clang-tidy")
-    if(CLANG_TIDY_EXE)
-        set(CMAKE_CXX_CLANG_TIDY "${CLANG_TIDY_EXE};--checks=-*,modernize-*")
-    endif()
-endif()
-
 if(APPLE)
     target_link_options(revet_core INTERFACE -Wl,-dead_strip)
 elseif(UNIX)
@@ -175,7 +167,7 @@ set_tests_properties(template_e2e PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LAB
 # The engine behind the sqlite tests and benchmarks: -DREVET_SQLITE_ENGINE=sqlite|libsql|turso.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite_engine.cmake)
 # The bundled SQLite goes to prebuilt/ with the other vendored libs, for app builds to link.
-if(NOT REVET_SQLITE_SYSTEM AND NOT REVET_SQLITE_PGO_GENERATE)
+if(NOT REVET_SQLITE_PGO_GENERATE)
     revet_sqlite_bundled()
     add_dependencies(revet_core sqlite3_revet_static) # built whenever revet_core is (scripts/install_local.sh)
     install(TARGETS sqlite3_revet_static ARCHIVE DESTINATION lib)
@@ -184,7 +176,6 @@ endif()
 
 find_package(Catch2 3 QUIET)
 if(Catch2_FOUND)
-    include(CTest)
     revet_sqlite_engine("")
     file(GLOB test_sources "${CMAKE_CURRENT_SOURCE_DIR}/tests/*.cpp")
 
