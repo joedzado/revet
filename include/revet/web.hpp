@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <any>
 #include <array>
+#include <bit>
 #include <atomic>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -1603,10 +1604,37 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
     if (v.size() <= 32) {
         // A request's headers, cookies or query: an insertion sort is stable and needs no
         // scratch allocation, which stable_sort makes.
-        const auto before = [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; };
-        for (auto it = std::next(v.begin()); it != v.end(); ++it) {
-            std::rotate(std::upper_bound(v.begin(), it, *it, before), it, std::next(it));
+        // Keys are ordered by their first 8 bytes read as one big-endian word, which sorts the same
+        // way the bytes do; only keys whose words tie (sec-fetch-dest, sec-fetch-mode) are compared in full.
+        // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+        const auto word = [](std::string_view s) noexcept -> std::uint64_t {
+            std::uint64_t w = 0;
+            if (s.size() >= sizeof(w)) {
+                std::memcpy(&w, s.data(), sizeof(w));
+            } else {
+                for (std::size_t i = 0; i < s.size(); ++i) {
+                    w |= static_cast<std::uint64_t>(static_cast<unsigned char>(s[i])) << (i * 8U);
+                }
+            }
+            return std::endian::native == std::endian::little ? std::byteswap(w) : w;
+        };
+        std::array<std::uint64_t, 32> words{};
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            words[i] = word(v[i].first);
         }
+        for (std::size_t i = 1; i < v.size(); ++i) {
+            const auto cur = v[i];
+            const std::uint64_t w = words[i];
+            std::size_t j = i;
+            while (j > 0 && (words[j - 1] > w || (words[j - 1] == w && cur.first < v[j - 1].first))) {
+                v[j] = v[j - 1];
+                words[j] = words[j - 1];
+                --j;
+            }
+            v[j] = cur;
+            words[j] = w;
+        }
+        // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
     } else {
         std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
     }
