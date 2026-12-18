@@ -5,7 +5,7 @@
 #include "json_models.hpp"
 
 // POST /passkey/login/finish: verify the passkey and start a cookie session.
-// The Session cookie holds the user id (Session::username).
+// The Session cookie holds the user id (Session::user_id).
 static auto render_post(const web::Request& req) -> web::Response {
     namespace pk = web::auth::passkeys;
     std::string challenge_id, credential_id, client_data, auth_data, signature, handle;
@@ -30,7 +30,7 @@ static auto render_post(const web::Request& req) -> web::Response {
     }
 
     web::Response resp{.body = R"({"ok":true})", .content_type = "application/json"};
-    resp.state(Session{.username = in->user_id});
+    resp.state(Session{.user_id = in->user_id});
     return resp;
 }
 

@@ -15,7 +15,7 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
     std::expected<magic::Completed, magic::CompleteError> done = std::unexpected(magic::CompleteError::invalid_link);
     {
         auto db = resources::users_db<db::Write>();
-        done = magic::complete(db, req.form.get("token"), web::auth::detail::now(), session ? session->username : "");
+        done = magic::complete(db, req.form.get("token"), session ? std::string_view(session->user_id) : std::string_view());
     }
     if (!done) {
         const bool taken = done.error() == magic::CompleteError::email_taken;
@@ -36,5 +36,5 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
     if (done->linked) {
         return web::redirect(urls::account_passkeys);
     }
-    return web::redirect(urls::index).state(Session{.username = done->user_id});
+    return web::redirect(urls::index).state(Session{.user_id = done->user_id});
 }

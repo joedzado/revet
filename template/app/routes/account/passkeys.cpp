@@ -6,12 +6,7 @@
 
 // GET /account/passkeys: the signed-in user's passkeys, with add and remove.
 static auto route_guards() -> std::vector<web::Middleware> {
-    return {[](const web::Request& req, web::Next next) -> web::Response {
-        if (!web::states::has<Session>(req.cookies)) {
-            return web::redirect(urls::login);
-        }
-        return next();
-    }};
+    return {web::states::require<Session>(web::redirect(urls::login))};
 }
 
 static auto render_get(const web::Request& req, web::State<Session> session) -> web::Response {
@@ -21,13 +16,13 @@ static auto render_get(const web::Request& req, web::State<Session> session) -> 
         html::attr("data-csrf", web::csrf::token_from(req)),
         html::h1{styles::page_title, "Passkeys"},
         html::p{"Your passkeys sign you in without a password. Keep at least one."},
-        passkey_list(session->username),
+        passkey_list(session->user_id),
         html::div{styles::form_actions, html::button{styles::btn, html::attr.type("button"),
                                                      html::attr("data-passkey", "add"), "Add a passkey"}},
         html::p{html::attr.id("passkey-status"), styles::passkey_status, html::attr("aria-live", "polite")},
         html::h2{styles::page_subtitle, "Email addresses"},
         html::p{"An email address is a second way to sign in. It is how you get back in if you lose your passkeys."},
-        email_list(session->username),
+        email_list(session->user_id),
         html::form{
             htmx::attr::post(urls::auth_magic_request), htmx::attr::target("#magic-status"),
             htmx::attr::swap_outer_html(),

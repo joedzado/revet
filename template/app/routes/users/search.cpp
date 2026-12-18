@@ -15,20 +15,8 @@ auto render_get(const web::Request& req) -> web::Task<web::Response> {
     const auto db = resources::users_db();
     const auto rows = co_await (q.empty() ? queries::users::all(db) : queries::users::search(db, {.q = q}));
 
-    const auto items = rows.empty()
-                           ? html::Node{html::div{styles::empty_state, html::p{"No users match "
-                                                                               " + q + "
-                                                                               "."}}}
-                           : html::list(rows, [](const auto& u) -> html::Node {
-                                 const std::string initial = u.name.empty() ? "?" : std::string{u.name.at(0)};
-                                 return html::a{styles::user_row,
-                                                html::attr.href(urls::users__id_(u.id)),
-                                                html::div{styles::user_avatar, initial},
-                                                html::div{styles::user_info, html::div{styles::user_name, u.name},
-                                                          html::div{styles::user_email, u.email}},
-                                                html::span{styles::user_id, "#" + u.id},
-                                                html::span{styles::user_row_arrow, "→"}};
-                             });
+    const auto items = rows.empty() ? html::Node{html::div{styles::empty_state, html::p{"No users match “", q, "”."}}}
+                                    : html::list(rows, user_row);
 
     const auto list = html::div{
         USER_RESULTS,

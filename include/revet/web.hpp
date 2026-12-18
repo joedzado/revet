@@ -4008,6 +4008,17 @@ inline auto Response::flash(const T& val) -> Response& {
 }
 } // namespace web
 
+namespace web::states {
+// A route guard that lets the request through when the T state cookie is present, else answers
+// `otherwise`: route_guards() { return {web::states::require<Session>(web::redirect(urls::login))}; }
+template<typename T>
+auto require(Response otherwise) -> Middleware {
+    return [otherwise = std::move(otherwise)](const Request& req, const Next& next) -> Response {
+        return has<T>(req.cookies) ? next() : otherwise;
+    };
+}
+} // namespace web::states
+
 namespace web::api {
 // JSON error response — {"error":"<msg>"} with the given status
 inline auto error(Status s, std::string_view msg) -> Response {
