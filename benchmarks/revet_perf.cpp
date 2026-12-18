@@ -372,7 +372,7 @@ struct Fixtures {
     Views views_32_reversed;
     Views views_33_reversed;
     std::vector<std::string> churn_sql;
-    std::vector<std::string> cx_files; // serve 4 KB, serve 768 KB, pair a, pair b
+    std::vector<std::string> cx_files; // serve 4 KB, serve 768 KB, pair a, pair b, third c
 
     ~Fixtures() {
         for (const auto& f : cx_files) {
@@ -489,6 +489,7 @@ struct Fixtures {
         write_script("768k", 768UL * 1024UL, 2);
         write_script("a", 60UL * 1024UL, 3);
         write_script("b", 60UL * 1024UL, 4);
+        write_script("c", 60UL * 1024UL, 5);
 
         static_req.headers.data["accept-encoding"] = "gzip, deflate, br";
         (void)web::serve_static_asset(static_req, html_4k, "text/html", "public, max-age=3600");
@@ -1229,6 +1230,22 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                          web::config::file_cache_bytes(100UL * 1024UL);
                          serve(fx.cx_files.at(2));
                          serve(fx.cx_files.at(3));
+                         web::config::file_cache_bytes(saved);
+                     }});
+
+    // Three 60 KB scripts under a limit that holds two, one of them asked for every other time. A cache
+    // that drops the file used longest ago keeps the busy one; one that empties itself reads it again.
+    cases.push_back({"cx_file_cache 3 files, limit holds two, one busy", [&fx, serve] {
+                         static bool emptied = false;
+                         if (!std::exchange(emptied, true)) {
+                             web::detail::FileCache::instance().clear();
+                         }
+                         const std::size_t saved = web::config::file_cache_bytes();
+                         web::config::file_cache_bytes(180UL * 1024UL);
+                         serve(fx.cx_files.at(2));
+                         serve(fx.cx_files.at(3));
+                         serve(fx.cx_files.at(2));
+                         serve(fx.cx_files.at(4));
                          web::config::file_cache_bytes(saved);
                      }});
 
