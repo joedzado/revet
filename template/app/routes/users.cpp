@@ -23,16 +23,7 @@ auto render_get(const web::Request& req, web::Flash<Toast> flash) -> web::Task<w
                                    html::attr.role(flash->kind == "error" ? "alert" : "status"), flash->message}}
             : html::Node{};
 
-    const auto items = html::list(rows, [](const auto& u) -> html::Node {
-        const std::string initial = u.name.empty() ? "?" : std::string{u.name.at(0)};
-        return html::a{
-            styles::user_row,
-            html::attr.href(urls::users__id_(u.id)),
-            html::div{styles::user_avatar, initial},
-            html::div{styles::user_info, html::div{styles::user_name, u.name}, html::div{styles::user_email, u.email}},
-            html::span{styles::user_id, "#" + u.id},
-            html::span{styles::user_row_arrow, "→"}};
-    });
+    const auto items = html::list(rows, user_row);
 
     const auto content =
         html::div{styles::container,

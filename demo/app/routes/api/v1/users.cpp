@@ -22,7 +22,5 @@ static auto render_post(const CreateUser& body) -> User {
 }
 
 static auto api_guards() -> std::vector<web::Middleware> {
-    return { web::api::bearer([](std::string_view tok) {
-        return tok == "demo-key";
-    })};
+    return {web::api::bearer_static("demo-key")}; // constant-time compare; never `tok == key`
 }

@@ -56,17 +56,6 @@ auto get_started_card() -> html::Node {
                                          "running  http://localhost:8080"}}};
 }
 
-auto user_row(const User& u) -> html::Node {
-    const std::string initial = u.name.empty() ? "?" : std::string{u.name.at(0)};
-    return html::a{
-        styles::user_row,
-        html::attr.href(urls::users__id_(u.id)),
-        html::div{styles::user_avatar, initial},
-        html::div{styles::user_info, html::div{styles::user_name, u.name}, html::div{styles::user_email, u.email}},
-        html::span{styles::user_id, "#" + u.id},
-        html::span{styles::user_row_arrow, "→"}};
-}
-
 auto recent_users_section(const std::vector<User>& users) -> html::Node {
     return html::div{html::div{styles::dash_section_header,
                                html::div{html::h2{styles::dash_section_title, "Recent Users"}, badge("live · sqlite")},

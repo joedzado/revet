@@ -2,5 +2,5 @@
 #include <string>
 
 struct [[revet::model]] Session {
-    std::string username;
+    std::string user_id;
 };

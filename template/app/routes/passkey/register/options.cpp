@@ -22,7 +22,7 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
 
     auto db = resources::users_db<db::Write>();
     const auto opts =
-        pk::begin_registration(db, session ? std::optional<std::string>(session->username) : std::nullopt, name);
+        pk::begin_registration(db, session ? std::optional<std::string>(session->user_id) : std::nullopt, name);
     if (!opts) {
         return web::api::error(web::status::unauthorized, "unauthorized");
     }

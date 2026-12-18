@@ -15,7 +15,7 @@ static auto render_post(const web::Request& req, web::State<Session> session) ->
     {
         auto db = resources::users_db<db::Write>();
         result = magic::request(db, req.form.get("email"), session ? magic::Purpose::link : magic::Purpose::sign_in,
-                                session ? std::string_view(session->username) : std::string_view());
+                                session ? std::string_view(session->user_id) : std::string_view());
     }
     html::Node msg;
     if (result == magic::RequestResult::invalid_email) {

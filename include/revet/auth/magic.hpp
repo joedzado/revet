@@ -335,4 +335,11 @@ auto complete(H& h, std::string_view token, long long now = web::auth::detail::n
     return out;
 }
 
+// The same, at the current time: what a route calls.
+template<typename H>
+auto complete(H& h, std::string_view token, std::string_view signed_in_user)
+    -> std::expected<Completed, CompleteError> {
+    return complete(h, token, web::auth::detail::now(), signed_in_user);
+}
+
 } // namespace web::auth::magic

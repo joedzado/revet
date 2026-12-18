@@ -45,5 +45,17 @@ check "nav on /users" "Users" "$(current /users)"
 check "nav on /about" "About" "$(current /about)"
 check "nav on /" "Dashboard" "$(current /)"
 check "nav on /login lights nothing" "" "$(current /login)"
+check "nav links are htmx-boosted (no full page loads)" 1 "$(curl -s "localhost:$PORT/" | grep -c '<nav[^>]*hx-boost="true"')"
+
+# Search echoed the literal text "+ q +" instead of the query.
+check "search shows the query" 1 "$(curl -s "localhost:$PORT/users/search?q=zzqx" | grep -c 'No users match “zzqx”')"
+
+# Signed-out guards (web::states::require): pages redirect to sign-in, fragments answer 401.
+check "GET /account/passkeys signed out redirects" 303 "$(code "localhost:$PORT/account/passkeys")"
+check "GET /account/passkeys/list signed out is 401" 401 "$(code "localhost:$PORT/account/passkeys/list")"
+
+# The generated .gitignore keeps the app's database and build output out of git.
+check "data/ is ignored" "data/app.db" "$(git check-ignore data/app.db)"
+check "build/ is ignored" "build/revet" "$(git check-ignore build/revet)"
 
 [ "$fails" -eq 0 ] || { echo "--- server log"; tail -20 "$WORK/server.log"; exit 1; }

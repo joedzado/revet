@@ -12,7 +12,7 @@ INSERT OR IGNORE INTO users (name, email) VALUES
     ('Charlie', 'charlie@example.com');
 
 -- @revet:name: count
--- @revet:raw
+-- @revet:scalar: int64
 SELECT COUNT(*) FROM users;
 
 -- @revet:name: all
