@@ -903,10 +903,11 @@ public:
         -> std::shared_ptr<const CachedFile> {
         const std::shared_lock lk(mu_);
         const auto it = files_.find(path);
-        if (it == files_.end() || it->second->size != size || it->second->mtime_ticks != mtime_ticks) {
+        if (it == files_.end() || it->second.file->size != size || it->second.file->mtime_ticks != mtime_ticks) {
             return nullptr;
         }
-        return it->second;
+        it->second.used.store(clock_.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+        return it->second.file;
     }
     // Takes `raw` and compresses it. Returns nothing, with `raw` left as it was, when the cache is
     // off or the file cannot fit.
@@ -928,16 +929,20 @@ public:
         file->gzipped = std::move(gzipped);
         const std::unique_lock lk(mu_);
         if (const auto it = files_.find(path); it != files_.end()) {
-            bytes_ -= it->second->raw.size() + it->second->gzipped.size();
+            bytes_ -= cost_of(*it->second.file);
             files_.erase(it);
         }
-        if (bytes_ + cost > limit) {
-            // Over the limit: start again. Responses in flight keep their file alive.
-            files_.clear();
-            bytes_ = 0;
+        // Over the limit: drop the files used longest ago until this one fits. Responses in flight
+        // keep their file alive.
+        while (bytes_ + cost > limit && !files_.empty()) {
+            const auto oldest = std::ranges::min_element(files_, {}, [](const auto& kv) noexcept -> std::uint64_t {
+                return kv.second.used.load(std::memory_order_relaxed);
+            });
+            bytes_ -= cost_of(*oldest->second.file);
+            files_.erase(oldest);
         }
         bytes_ += cost;
-        files_.emplace(path, file);
+        files_.try_emplace(path, file, clock_.fetch_add(1, std::memory_order_relaxed));
         return file;
     }
     void clear() {
@@ -947,8 +952,17 @@ public:
     }
 
 private:
+    struct Entry {
+        Entry(std::shared_ptr<const CachedFile> f, std::uint64_t now) noexcept : file(std::move(f)), used(now) {}
+        std::shared_ptr<const CachedFile> file;
+        // When it was last asked for, on clock_; a hit updates it under the shared lock.
+        std::atomic<std::uint64_t> used;
+    };
+    static auto cost_of(const CachedFile& f) noexcept -> std::size_t { return f.raw.size() + f.gzipped.size(); }
+
     std::shared_mutex mu_;
-    std::unordered_map<std::string, std::shared_ptr<const CachedFile>> files_;
+    std::unordered_map<std::string, Entry> files_;
+    std::atomic<std::uint64_t> clock_{0};
     std::size_t bytes_ = 0;
 };
 
