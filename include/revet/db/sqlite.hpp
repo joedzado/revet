@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -15,7 +16,6 @@
 #include <format>
 #include <functional>
 #include <limits>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -227,6 +227,11 @@ private:
 
 // One connection's prepared statements, keyed by SQL text, least recently used evicted.
 // A connection serves one thread at a time, so there is no locking.
+//
+// Everything lives in two arrays: `slots_` holds each statement with its text and its links in the
+// order of use, and `index_` maps a text's hash to its slot. A lookup reads one index cell and one
+// slot, a full cache drops the slot at the end of the order and reuses it in place, and a slot's
+// text keeps its buffer, so a cache that churns allocates nothing once it has filled.
 class StmtCache {
 public:
     struct Entry {
@@ -253,84 +258,190 @@ public:
             return;
         }
         generation_ = now;
-        for (auto it = order_.begin(); it != order_.end();) {
-            if (!idle(it->entry)) {
-                ++it; // mid-run: it stays until its run ends
-                continue;
+        for (std::uint32_t at = head_; at != k_nil;) {
+            const std::uint32_t next = slot(at).next;
+            if (idle(slot(at).entry)) {
+                drop(at); // a statement mid-run stays until its run ends
             }
-            it = drop(it);
+            at = next;
         }
     }
+    // The entry for sql, now the most recently used, or nullptr. The pointer holds until the next put().
     auto find(std::string_view sql) -> Entry* {
-        const auto it = map_.find(sql);
-        if (it == map_.end()) {
+        const std::uint32_t at = locate(sql, hash_of(sql));
+        if (at == k_nil) {
             return nullptr;
         }
-        if (it->second != order_.begin()) {
-            order_.splice(order_.begin(), order_, it->second);
-        }
-        return &it->second->entry;
+        to_front(at);
+        return &slot(at).entry;
     }
     // Keeps stmt and owns it from then on. At capacity the least recently used idle statement
     // makes room; false, with stmt left to the caller, when every statement is mid-run.
     [[nodiscard]] auto put(std::string_view sql, sqlite3_stmt* stmt, bool script) -> bool {
-        if (map_.size() >= capacity_) {
-            // `order_` runs from the statement used last to the one used longest ago, so the victim is
-            // the first idle one from its end: the last node itself unless that one is mid-run.
-            auto victim = order_.end();
-            for (auto it = order_.end(); it != order_.begin();) {
-                --it;
-                if (idle(it->entry)) {
-                    victim = it;
-                    break;
-                }
+        const std::uint64_t h = hash_of(sql);
+        if (const std::uint32_t same = locate(sql, h); same != k_nil) {
+            drop(same);
+        }
+        if (count_ >= capacity_) {
+            // The order runs from the statement used last to the one used longest ago, so the victim
+            // is the first idle one from its end: the last slot itself unless that one is mid-run.
+            std::uint32_t victim = tail_;
+            while (victim != k_nil && !idle(slot(victim).entry)) {
+                victim = slot(victim).prev;
             }
-            if (victim == order_.end()) {
+            if (victim == k_nil) {
                 return false;
             }
-            (void)drop(victim);
+            drop(victim);
         }
-        order_.push_front(Node{.sql = std::string(sql), .entry = Entry{.stmt = stmt, .script = script}});
-        map_.insert_or_assign(std::string_view(order_.front().sql), order_.begin());
+        std::uint32_t at = free_;
+        if (at != k_nil) {
+            free_ = slot(at).next;
+        } else {
+            if (slots_.empty()) {
+                slots_.reserve(std::min<std::size_t>(capacity_, k_reserve_max));
+            }
+            at = static_cast<std::uint32_t>(slots_.size());
+            slots_.emplace_back();
+        }
+        Slot& s = slot(at);
+        s.sql.assign(sql); // a reused slot keeps its buffer
+        s.entry = Entry{.stmt = stmt, .script = script};
+        s.hash = h;
+        s.prev = k_nil;
+        s.next = head_;
+        if (head_ != k_nil) {
+            slot(head_).prev = at;
+        } else {
+            tail_ = at;
+        }
+        head_ = at;
+        ++count_;
+        if ((count_ * 2) > index_.size()) {
+            rehash(std::max<std::size_t>(16, std::bit_ceil(count_ * 4)));
+        } else {
+            index_insert(at);
+        }
         return true;
     }
     void clear() noexcept {
-        for (auto& node : order_) {
-            sqlite3_finalize(node.entry.stmt);
+        for (std::uint32_t at = head_; at != k_nil; at = slot(at).next) {
+            sqlite3_finalize(slot(at).entry.stmt);
         }
-        map_.clear();
-        order_.clear();
+        slots_.clear();
+        index_.clear();
+        head_ = tail_ = free_ = k_nil;
+        count_ = 0;
     }
 
 private:
-    struct SqlHash {
-        using is_transparent = void;
-        auto operator()(std::string_view sql) const noexcept -> std::size_t {
-            return std::hash<std::string_view>{}(sql);
-        }
-    };
-    // A list node never moves, so the Entry that find() hands out and the text the map's key views
-    // both stay where they are while the node is moved to the front.
-    struct Node {
+    static constexpr std::uint32_t k_nil = std::numeric_limits<std::uint32_t>::max();
+    // Slots are reserved up front to this many, so the entry find() hands out does not move while the
+    // cache fills; past it the array grows like any vector.
+    static constexpr std::size_t k_reserve_max = 4096;
+
+    struct Slot {
         std::string sql;
         Entry entry;
+        std::uint64_t hash = 0;
+        std::uint32_t prev = k_nil; // toward the most recently used
+        std::uint32_t next = k_nil; // toward the least recently used; the free list reuses it
     };
-    using Order = std::list<Node>;
 
+    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
+    auto slot(std::uint32_t at) noexcept -> Slot& {
+        return slots_[at];
+    }
+    static auto hash_of(std::string_view sql) noexcept -> std::uint64_t {
+        return std::hash<std::string_view>{}(sql);
+    }
     static auto idle(const Entry& entry) noexcept -> bool {
         return entry.stmt == nullptr || sqlite3_stmt_busy(entry.stmt) == 0;
     }
-    // Finalizes a node's statement and forgets it; returns the node after it.
-    auto drop(Order::iterator node) -> Order::iterator {
-        sqlite3_finalize(node->entry.stmt);
-        if (const auto it = map_.find(std::string_view(node->sql)); it != map_.end() && it->second == node) {
-            map_.erase(it);
-        }
-        return order_.erase(node);
+    [[nodiscard]] auto mask() const noexcept -> std::size_t {
+        return index_.size() - 1;
     }
+    // The slot holding sql, or k_nil. Index cells hold a slot number plus one; zero is empty.
+    auto locate(std::string_view sql, std::uint64_t h) noexcept -> std::uint32_t {
+        if (index_.empty()) {
+            return k_nil;
+        }
+        for (std::size_t i = h & mask();; i = (i + 1) & mask()) {
+            const std::uint32_t cell = index_[i];
+            if (cell == 0) {
+                return k_nil;
+            }
+            const Slot& s = slots_[cell - 1];
+            if (s.hash == h && s.sql == sql) {
+                return cell - 1;
+            }
+        }
+    }
+    void index_insert(std::uint32_t at) noexcept {
+        std::size_t i = slot(at).hash & mask();
+        while (index_[i] != 0) {
+            i = (i + 1) & mask();
+        }
+        index_[i] = at + 1;
+    }
+    void rehash(std::size_t size) {
+        index_.assign(size, 0);
+        for (std::uint32_t at = head_; at != k_nil; at = slot(at).next) {
+            index_insert(at);
+        }
+    }
+    // Removes a slot's cell and moves later cells of the same run back, so no lookup stops early.
+    void index_erase(std::uint32_t at) noexcept {
+        std::size_t i = slot(at).hash & mask();
+        while (index_[i] != at + 1) {
+            i = (i + 1) & mask();
+        }
+        for (std::size_t j = (i + 1) & mask(); index_[j] != 0; j = (j + 1) & mask()) {
+            const std::size_t home = slots_[index_[j] - 1].hash & mask();
+            // The cell at j may move to the hole at i only if its home is not inside (i, j].
+            if (((j - home) & mask()) >= ((j - i) & mask())) {
+                index_[i] = index_[j];
+                i = j;
+            }
+        }
+        index_[i] = 0;
+    }
+    void unlink(std::uint32_t at) noexcept {
+        Slot& s = slot(at);
+        (s.prev != k_nil ? slot(s.prev).next : head_) = s.next;
+        (s.next != k_nil ? slot(s.next).prev : tail_) = s.prev;
+    }
+    void to_front(std::uint32_t at) noexcept {
+        if (at == head_) {
+            return;
+        }
+        unlink(at);
+        Slot& s = slot(at);
+        s.prev = k_nil;
+        s.next = head_;
+        slot(head_).prev = at;
+        head_ = at;
+    }
+    // Finalizes a slot's statement and puts the slot on the free list.
+    void drop(std::uint32_t at) noexcept {
+        sqlite3_finalize(slot(at).entry.stmt);
+        index_erase(at);
+        unlink(at);
+        Slot& s = slot(at);
+        s.entry = Entry{};
+        s.prev = k_nil;
+        s.next = free_;
+        free_ = at;
+        --count_;
+    }
+    // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
 
-    Order order_; // most recently used first
-    std::unordered_map<std::string_view, Order::iterator, SqlHash, std::equal_to<>> map_;
+    std::vector<Slot> slots_;
+    std::vector<std::uint32_t> index_;
+    std::uint32_t head_ = k_nil; // most recently used
+    std::uint32_t tail_ = k_nil; // least recently used
+    std::uint32_t free_ = k_nil; // slots left by dropped statements
+    std::size_t count_ = 0;
     std::size_t capacity_;
     std::uint64_t generation_ = schema_generation().load(std::memory_order_relaxed);
 };
@@ -670,8 +781,8 @@ public:
     // values without a text copy of every cell in between.
     //   auto names = h.query_map("select name from t", [](const auto& c) { return std::string(c.text(0)); });
     template<typename Fn, typename... Args>
-    auto query_map(std::string_view sql, Fn fn, Args&&... args) const
-        -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
+    auto query_map(std::string_view sql, Fn fn,
+                   Args&&... args) const -> std::vector<std::invoke_result_t<Fn&, const Columns&>> {
         std::vector<std::invoke_result_t<Fn&, const Columns&>> out;
         run_typed<>(
             sql,
