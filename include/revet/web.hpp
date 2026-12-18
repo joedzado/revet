@@ -2793,32 +2793,57 @@ public:
         // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access)
     }
 
+    // A hash of every route's path: where it is stored, how long it is, and its bytes, so that a path
+    // edited in place, a string that moved and a reordered table all change it. find_route runs this
+    // on every lookup, so each path is hashed on its own (two multiplies for up to 16 bytes) and the
+    // processor overlaps one path's work with the next; only a rotate and an add chain the routes.
     static auto signature_of(const std::vector<Route>& routes) noexcept -> std::uint64_t {
-        std::uint64_t h = 14695981039346656037ULL ^ routes.size();
+        __extension__ using Wide = unsigned __int128;
+        constexpr std::uint64_t k_a = 0x9e3779b97f4a7c15ULL;
+        constexpr std::uint64_t k_b = 0xbf58476d1ce4e5b9ULL;
+        const auto fold = [](std::uint64_t x, std::uint64_t y) noexcept -> std::uint64_t {
+            const Wide m = static_cast<Wide>(x) * y;
+            return static_cast<std::uint64_t>(m) ^ static_cast<std::uint64_t>(m >> 64U);
+        };
         // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
+        const auto load8 = [](const char* p) noexcept -> std::uint64_t {
+            std::uint64_t w = 0;
+            std::memcpy(&w, p, sizeof(w));
+            return w;
+        };
+        const auto load4 = [](const char* p) noexcept -> std::uint64_t {
+            std::uint32_t w = 0;
+            std::memcpy(&w, p, sizeof(w));
+            return w;
+        };
+        std::uint64_t h = k_a ^ routes.size();
         for (const auto& r : routes) {
-            // Mix pointer address, length, and path bytes (8 bytes at a time) so in-place SSO mutations invalidate.
             const char* p = r.path.data();
             std::size_t n = r.path.size();
-            h ^= static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p)) ^
-                 (static_cast<std::uint64_t>(n) << 48U);
-            h *= 1099511628211ULL;
-            while (n >= 8) {
-                std::uint64_t w = 0;
-                std::memcpy(&w, p, 8);
-                h ^= w;
-                h *= 1099511628211ULL;
-                p += 8;
-                n -= 8;
+            std::uint64_t one = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(p)) ^ k_a;
+            const std::uint64_t len = static_cast<std::uint64_t>(n) ^ k_b;
+            while (n > 16) {
+                one = fold(load8(p) ^ one, load8(p + 8) ^ k_b);
+                p += 16;
+                n -= 16;
             }
-            if (n > 0) {
-                std::uint64_t tail = 0;
-                for (std::size_t k = 0; k < n; ++k) {
-                    tail = (tail << 8U) | static_cast<unsigned char>(p[k]);
-                }
-                h ^= tail;
-                h *= 1099511628211ULL;
+            // The last 1 to 16 bytes as two words. They overlap when there are fewer bytes than the two
+            // loads cover; the length, mixed in below, tells such tails apart.
+            std::uint64_t lo = 0;
+            std::uint64_t hi = 0;
+            if (n >= 8) {
+                lo = load8(p);
+                hi = load8(p + n - 8);
+            } else if (n >= 4) {
+                lo = load4(p);
+                hi = load4(p + n - 4);
+            } else if (n > 0) {
+                lo = (static_cast<std::uint64_t>(static_cast<unsigned char>(p[0])) << 16U) |
+                     (static_cast<std::uint64_t>(static_cast<unsigned char>(p[n / 2])) << 8U) |
+                     static_cast<std::uint64_t>(static_cast<unsigned char>(p[n - 1]));
             }
+            one = fold(lo ^ one, hi ^ len);
+            h = std::rotl(h, 23) + fold(one ^ k_b, len);
         }
         // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
         return h;
