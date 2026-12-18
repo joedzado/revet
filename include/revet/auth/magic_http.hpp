@@ -22,6 +22,7 @@
 #include "../json.hpp"
 #include "../json_write.hpp"
 #include "../web.hpp"
+#include "http_common.hpp"
 #include "magic.hpp"
 #include "tokens.hpp"
 
@@ -71,24 +72,16 @@ auto request(const web::Request& req, Open open) -> web::Response {
         return f.error();
     }
 
-    Purpose purpose = Purpose::sign_in;
-    std::string user_id;
-    std::string session_id;
-    if (const auto header = req.headers.get("authorization"); !header.empty()) {
-        // A token that does not verify is an error, not a quiet downgrade to creating a new account.
-        const auto who = std::string_view(header).starts_with("Bearer ")
-                             ? tokens::verify_access(std::string_view(header).substr(7))
-                             : std::nullopt;
-        if (!who) {
-            return web::api::error(web::status::unauthorized, "unauthorized");
-        }
-        purpose = Purpose::link;
-        user_id = who->user_id;
-        session_id = who->session_id;
+    // A signed-in caller links an address to their account; a token that does not verify is an error.
+    const auto who = http_detail::optional_user(req);
+    if (!who) {
+        return who.error();
     }
+    const Purpose purpose = *who ? Purpose::link : Purpose::sign_in;
+    const std::string user_id = *who ? (*who)->user_id : std::string{};
 
     auto h = open();
-    if (purpose == Purpose::link && !tokens::session_active(h, session_id)) {
+    if (*who && !tokens::session_active(h, (*who)->session_id)) {
         return web::api::error(web::status::unauthorized, "unauthorized");
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
@@ -116,16 +109,19 @@ auto verify(const web::Request& req, Open open) -> web::Response {
 
     // A link token (adding an address) completes only for the account it was requested for, so the caller
     // must send that account's access token from an active session. A sign-in token needs no header.
-    std::optional<tokens::Principal> caller;
-    if (const auto header = req.headers.get("authorization");
-        !header.empty() && std::string_view(header).starts_with("Bearer ")) {
-        caller = tokens::verify_access(std::string_view(header).substr(7));
+    // A token that is sent must verify, and its session must be active: refused, not ignored.
+    const auto caller = http_detail::optional_user(req);
+    if (!caller) {
+        return caller.error();
     }
 
     auto h = open();
     std::string signed_in;
-    if (caller && tokens::session_active(h, caller->session_id)) {
-        signed_in = caller->user_id;
+    if (*caller) {
+        if (!tokens::session_active(h, (*caller)->session_id)) {
+            return web::api::error(web::status::unauthorized, "unauthorized");
+        }
+        signed_in = (*caller)->user_id;
     }
     // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access): index checked above
     const auto done = magic::complete(h, (*f)[0], web::auth::detail::now(), signed_in);

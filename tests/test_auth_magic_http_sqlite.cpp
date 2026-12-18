@@ -199,6 +199,32 @@ TEST_CASE("magic http: an unusable token on the request is refused, not ignored"
     REQUIRE(fx.sent.empty());
 }
 
+// Regression: verify() used to drop a bad or signed-out Bearer token and carry on as anonymous,
+// while request() refused it; a sign-in link then signed the caller in as someone else.
+TEST_CASE("magic http: verify refuses an unusable token instead of ignoring it", "[auth][magic][http]") {
+    Fixture fx;
+    REQUIRE(http::request(post(R"({"email":"ann@example.com"})"), fx.open()).status.code == 200);
+    const auto body = R"({"token":")" + fx.last_token() + R"("})";
+
+    REQUIRE(http::verify(post(body, "garbage"), fx.open()).status.code == 401);
+    web::Request basic = post(body);
+    basic.headers.data["authorization"] = "Basic abc";
+    REQUIRE(http::verify(basic, fx.open()).status.code == 401);
+
+    std::string access;
+    {
+        W w(fx.pool);
+        const auto user = auth::find_or_create_user(w, "passkey", "signed-out");
+        const auto issued = tok::issue(w, user, "phone", tok::detail::unix_now());
+        access = issued.access_token;
+        REQUIRE(tok::revoke_session(w, user, issued.session_id));
+    }
+    REQUIRE(http::verify(post(body, access), fx.open()).status.code == 401);
+
+    // None of that spent the link.
+    REQUIRE(http::verify(post(body), fx.open()).status.code == 200);
+}
+
 TEST_CASE("magic http: adding an address that is someone else's is a 409", "[auth][magic][http]") {
     Fixture fx;
     http::request(post(R"({"email":"ann@example.com"})"), fx.open());
