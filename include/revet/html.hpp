@@ -206,6 +206,13 @@ auto fragment(Args&&... args) -> Node {
 }
 
 namespace detail {
+// The strict-CSP nonce for the request being rendered on this thread; empty when strict CSP is off.
+// web::security::middleware fills it; page rendering stamps it on the scripts it adds.
+inline auto csp_nonce() -> std::string& {
+    thread_local std::string nonce;
+    return nonce;
+}
+
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 constexpr std::array<std::uint8_t, 256> kValidAttrChar = [] constexpr -> std::array<std::uint8_t, 256> {
     std::array<std::uint8_t, 256> t{};

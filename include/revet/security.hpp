@@ -6,6 +6,7 @@
 //   // Inside a route/layout:
 //   html::standard_head({.title = "Home", .nonce = web::security::current_nonce()});
 
+#include "html.hpp"
 #include "web.hpp"
 
 #include <algorithm>
@@ -32,8 +33,7 @@ struct Options {
 
 namespace detail {
 inline auto nonce_slot() -> std::string& {
-    thread_local std::string nonce;
-    return nonce;
+    return html::detail::csp_nonce();
 }
 
 inline auto generate_nonce() -> std::string {

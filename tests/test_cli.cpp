@@ -264,3 +264,22 @@ TEST_CASE("strip_pch drops precompiled-header flags only") {
     CHECK(strip_pch(db) == R"("command": "c++ -Wall -Xclang -include -Xclang /b/cmake_pch.hxx -c a.cpp")");
     CHECK(strip_pch("c++ -c a.cpp") == "c++ -c a.cpp");
 }
+
+// Regression: `revet dev` used to send the server's stderr to /dev/null unless --logging was given,
+// so crashes and ASan/UBSan reports from a plain `revet dev --asan` vanished.
+TEST_CASE("spawn_dev_server keeps the server's stderr without --logging") {
+    ::unsetenv("LOG_LEVEL");
+    const fs::path dir = fs::temp_directory_path() / ("revet_dev_log_" + std::to_string(::getpid()));
+    fs::create_directories(dir);
+    const fs::path log = dir / ".server.log";
+    const Child c = spawn_dev_server({"/bin/sh", "-c", "echo 'AddressSanitizer: heap-use-after-free' >&2"}, log);
+    REQUIRE(c.pid > 0);
+    CHECK(wait_child(c.pid) == 0);
+    std::string got;
+    for (int i = 0; i < 200 && got.find("heap-use-after-free") == std::string::npos; ++i) {
+        ::usleep(10000);
+        got = read_file(log).value_or("");
+    }
+    CHECK(got.find("AddressSanitizer: heap-use-after-free") != std::string::npos);
+    fs::remove_all(dir);
+}

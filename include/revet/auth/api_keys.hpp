@@ -59,6 +59,7 @@
 #include "../html.hpp"
 #include "../log.hpp"
 #include "../rate_limit.hpp"
+#include "../ui.hpp"
 #include "../web.hpp"
 
 namespace web::auth::api_keys {
@@ -701,7 +702,7 @@ auto manage(const Request& req, H& h, const Page& page, const Done& done = {}) -
             html::p{html::b{"Copy this key now. "},
                     "It is shown only once; the server keeps only a hash. Paste it into the client that will use it."},
             html::input{html::attr.class_("ak-secret"), html::attr.type("text"), html::attr("readonly", ""),
-                        html::attr.value(done.issued->key), html::attr("onclick", "this.select()"),
+                        html::attr.value(done.issued->key), ui::js::select_on_focus(),
                         html::attr("size", "70"), html::attr("autocomplete", "off"), html::attr("spellcheck", "false")},
             html::p{"Send it as ", html::code{"Authorization: Bearer <key>"}, "."}});
     } else if (!done.message.empty()) {
@@ -757,8 +758,7 @@ auto manage(const Request& req, H& h, const Page& page, const Done& done = {}) -
                                       html::attr.value("revoke")},
                           html::input{html::attr.type("hidden"), html::attr.name("ak_id"), html::attr.value(k.id)},
                           html::button{html::attr.type("submit"),
-                                       html::attr("onclick",
-                                                  "return confirm('Revoke this key? Clients using it stop working.')"),
+                                       ui::js::confirm("Revoke this key? Clients using it stop working."),
                                        "Revoke"}}}
                     : html::Node{}}});
     }
