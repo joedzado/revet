@@ -578,8 +578,15 @@ struct Response {
         return *this;
     }
 
-    // Set by serve_file: the cached file the body was copied from, with its gzip form.
+    // Set by serve_file for a file it keeps in its cache: the file, with its gzip form. Its bytes are
+    // sent from the cache, not copied into `body`, which stays empty: read them with payload(). To
+    // send something else, set `body`; a non-empty body is sent instead of the file.
     std::shared_ptr<const detail::CachedFile> cached_file;
+    // Set by the server after every handler and middleware has run: send the file's gzip form.
+    bool send_cached_gzip = false;
+
+    // The bytes that go on the wire after the headers.
+    [[nodiscard]] inline auto payload() const noexcept -> std::string_view;
 };
 
 struct Context {
@@ -870,6 +877,17 @@ struct CachedFile {
     std::string gzipped;
 };
 
+} // namespace detail
+
+inline auto Response::payload() const noexcept -> std::string_view {
+    if (cached_file && body.empty()) {
+        return send_cached_gzip ? std::string_view(cached_file->gzipped) : std::string_view(cached_file->raw);
+    }
+    return body;
+}
+
+namespace detail {
+
 // Files serve_file has read, by path. An entry answers only for the size and modification
 // time it was read at, the same pair the ETag is made of, so a changed file is read again.
 class FileCache {
@@ -890,21 +908,24 @@ public:
         }
         return it->second;
     }
-    // Keeps `raw` and compresses it. Returns nothing when the cache is off or the file cannot fit.
+    // Takes `raw` and compresses it. Returns nothing, with `raw` left as it was, when the cache is
+    // off or the file cannot fit.
     [[nodiscard]] auto store(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks,
-                             std::string_view raw) -> std::shared_ptr<const CachedFile> {
+                             std::string& raw) -> std::shared_ptr<const CachedFile> {
         const std::size_t limit = config::file_cache_bytes();
-        auto file = std::make_shared<CachedFile>();
-        file->size = size;
-        file->mtime_ticks = mtime_ticks;
-        file->raw.assign(raw);
+        std::string gzipped;
         if (auto gz = gzip_compress(raw); gz && gz->size() < raw.size()) {
-            file->gzipped = std::move(*gz);
+            gzipped = std::move(*gz);
         }
-        const std::size_t cost = file->raw.size() + file->gzipped.size();
+        const std::size_t cost = raw.size() + gzipped.size();
         if (cost > limit) {
             return nullptr;
         }
+        auto file = std::make_shared<CachedFile>();
+        file->size = size;
+        file->mtime_ticks = mtime_ticks;
+        file->raw = std::move(raw);
+        file->gzipped = std::move(gzipped);
         const std::unique_lock lk(mu_);
         if (const auto it = files_.find(path); it != files_.end()) {
             bytes_ -= it->second->raw.size() + it->second->gzipped.size();
@@ -962,10 +983,8 @@ inline auto read_file(const std::filesystem::path& full_path, std::string_view c
     const std::int64_t ticks = ec ? 0 : static_cast<std::int64_t>(mtime.time_since_epoch().count());
     std::shared_ptr<const CachedFile> cached =
         cacheable ? FileCache::instance().find(full_path.native(), fsize, ticks) : nullptr;
-    std::string body;
-    if (cached) {
-        body = cached->raw;
-    } else {
+    std::string body; // stays empty when the file is in the cache: its bytes are sent from there
+    if (!cached) {
         std::ifstream f(full_path, std::ios::binary);
         if (!f) {
             return {.body = "Not Found", .status = status::not_found};
@@ -1020,7 +1039,7 @@ inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool
 
 inline void maybe_compress(const Request& req, Response& resp, bool is_head = false) {
     constexpr std::size_t kMinCompressBytes = 1024;
-    if (is_head || resp.body.size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
+    if (is_head || resp.payload().size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
         !is_compressible_mime(resp.content_type)) {
         return;
     }
@@ -1037,10 +1056,11 @@ inline void maybe_compress(const Request& req, Response& resp, bool is_head = fa
             resp.headers["Vary"] = std::string(vary) + ", Accept-Encoding";
         }
     };
-    // A file from the cache was compressed when it was read, unless the handler changed the body since.
-    if (resp.cached_file && resp.body == resp.cached_file->raw) {
+    // A file from the cache was compressed when it was read; it is sent from there unless the handler
+    // set a body of its own.
+    if (resp.cached_file && resp.body.empty()) {
         if (!resp.cached_file->gzipped.empty()) {
-            resp.body = resp.cached_file->gzipped;
+            resp.send_cached_gzip = true;
             mark_gzip();
         }
         return;
@@ -2280,7 +2300,7 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
     head.append("\r\nContent-Length: ");
     {
         std::array<char, 24> len_buf{};
-        const auto [p, ec] = std::to_chars(len_buf.data(), len_buf.data() + len_buf.size(), resp.body.size());
+        const auto [p, ec] = std::to_chars(len_buf.data(), len_buf.data() + len_buf.size(), resp.payload().size());
         if (ec == std::errc{}) {
             head.append(len_buf.data(), static_cast<std::size_t>(p - len_buf.data()));
         }
@@ -2354,13 +2374,13 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
         }
     }
     head.append("\r\n");
-    if (head_only || resp.body.empty()) {
+    if (head_only || resp.payload().empty()) {
         send_all(fd, head);
         return;
     }
     // Single-syscall scatter-gather write for headers + body (avoids Nagle/delayed-ACK stalls).
     std::string_view h(head);
-    std::string_view b(resp.body);
+    std::string_view b = resp.payload();
     while (!h.empty() || !b.empty()) {
         std::array<iovec, 2> iov{};
         int iovcnt = 0;

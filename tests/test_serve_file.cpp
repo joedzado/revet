@@ -135,17 +135,17 @@ TEST_CASE("serve_file: a cached file is served and compressed the same as a fres
     for (int round = 0; round < 3; ++round) {
         auto r = web::serve_file(req, "app.js");
         REQUIRE(r.status.code == 200);
-        CHECK(r.body == text);
+        CHECK(r.payload() == text);
         CHECK(static_cast<bool>(r.cached_file));
         web::detail::maybe_compress(req, r);
         CHECK(r.headers.get_view("Content-Encoding") == "gzip");
         CHECK(r.headers.get_view("Vary") == "Accept-Encoding");
-        CHECK(r.body == web::detail::gzip_compress(text).value_or(""));
+        CHECK(r.payload() == web::detail::gzip_compress(text).value_or(""));
     }
     // A client that does not take gzip gets the plain file.
     auto plain = web::serve_file("app.js");
     web::detail::maybe_compress(web::Request{}, plain);
-    CHECK(plain.body == text);
+    CHECK(plain.payload() == text);
     CHECK(plain.headers.get_view("Content-Encoding").empty());
 }
 
@@ -157,28 +157,28 @@ TEST_CASE("serve_file: a changed file is never served from the cache", "[static]
 
     const std::string first = script_text('a', 5000);
     write(path, first);
-    CHECK(web::serve_file(req, "app.js").body == first);
+    CHECK(web::serve_file(req, "app.js").payload() == first);
 
     // Another size.
     const std::string longer = script_text('b', 6000);
     write(path, longer);
     auto r = web::serve_file(req, "app.js");
-    CHECK(r.body == longer);
+    CHECK(r.payload() == longer);
     web::detail::maybe_compress(req, r);
-    CHECK(r.body == web::detail::gzip_compress(longer).value_or(""));
+    CHECK(r.payload() == web::detail::gzip_compress(longer).value_or(""));
 
     // The same size at another time.
     const std::string same_size = script_text('c', 6000);
     write(path, same_size);
     std::filesystem::last_write_time(path, std::filesystem::last_write_time(path) + std::chrono::seconds(5));
-    CHECK(web::serve_file(req, "app.js").body == same_size);
+    CHECK(web::serve_file(req, "app.js").payload() == same_size);
 
     // Gone.
     std::filesystem::remove(path);
     CHECK(web::serve_file(req, "app.js").status.code == 404);
 }
 
-TEST_CASE("serve_file: a body the handler changed is compressed as it now is", "[static][cache]") {
+TEST_CASE("serve_file: a cached file is sent from the cache, not copied into the body", "[static][cache]") {
     const Tree t;
     web::detail::FileCache::instance().clear();
     const std::string text = script_text('a', 5000);
@@ -188,10 +188,31 @@ TEST_CASE("serve_file: a body the handler changed is compressed as it now is", "
 
     auto r = web::serve_file(req, "app.js");
     REQUIRE(static_cast<bool>(r.cached_file));
+    CHECK(r.body.empty());
+    CHECK(r.payload().data() == r.cached_file->raw.data());
+    web::detail::maybe_compress(req, r);
+    CHECK(r.body.empty());
+    CHECK(r.payload().data() == r.cached_file->gzipped.data());
+}
+
+TEST_CASE("serve_file: a body the handler sets is sent and compressed instead of the file", "[static][cache]") {
+    const Tree t;
+    web::detail::FileCache::instance().clear();
+    const std::string text = script_text('a', 5000);
+    write(t.base / "public" / "app.js", text);
+    const auto req = gzip_request();
+    (void)web::serve_file(req, "app.js");
+
+    // To change the file's bytes, a handler copies them out of the cache first.
+    auto r = web::serve_file(req, "app.js");
+    REQUIRE(static_cast<bool>(r.cached_file));
+    r.body = std::string(r.payload());
     r.body.replace(0, 8, "FUNCTION");
     const std::string changed = r.body;
     web::detail::maybe_compress(req, r);
-    CHECK(r.body == web::detail::gzip_compress(changed).value_or(""));
+    CHECK(r.payload() == web::detail::gzip_compress(changed).value_or(""));
+    // The cached file itself is untouched.
+    CHECK(web::serve_file("app.js").payload() == text);
 }
 
 TEST_CASE("serve_file: what is not cached still serves", "[static][cache]") {
@@ -204,10 +225,10 @@ TEST_CASE("serve_file: what is not cached still serves", "[static][cache]") {
     write(t.base / "public" / "photo.jpg", script_text('j', 5000));
     for (int round = 0; round < 2; ++round) {
         const auto tiny = web::serve_file(req, "tiny.js");
-        CHECK(tiny.body == "let a = 1;");
+        CHECK(tiny.payload() == "let a = 1;");
         CHECK_FALSE(static_cast<bool>(tiny.cached_file));
         const auto photo = web::serve_file(req, "photo.jpg");
-        CHECK(photo.body == script_text('j', 5000));
+        CHECK(photo.payload() == script_text('j', 5000));
         CHECK_FALSE(static_cast<bool>(photo.cached_file));
     }
 
@@ -217,10 +238,10 @@ TEST_CASE("serve_file: what is not cached still serves", "[static][cache]") {
     const std::string text = script_text('a', 5000);
     write(t.base / "public" / "app.js", text);
     auto r = web::serve_file(req, "app.js");
-    CHECK(r.body == text);
+    CHECK(r.payload() == text);
     CHECK_FALSE(static_cast<bool>(r.cached_file));
     web::detail::maybe_compress(req, r);
-    CHECK(r.body == web::detail::gzip_compress(text).value_or(""));
+    CHECK(r.payload() == web::detail::gzip_compress(text).value_or(""));
 
     // A limit too small for the file: served, not kept. Then a limit one file fits in.
     web::config::file_cache_bytes(4000);
@@ -228,8 +249,8 @@ TEST_CASE("serve_file: what is not cached still serves", "[static][cache]") {
     web::config::file_cache_bytes(8000);
     write(t.base / "public" / "b.js", script_text('b', 5000));
     CHECK(static_cast<bool>(web::serve_file(req, "app.js").cached_file));
-    CHECK(web::serve_file(req, "b.js").body == script_text('b', 5000));
-    CHECK(web::serve_file(req, "app.js").body == text);
+    CHECK(web::serve_file(req, "b.js").payload() == script_text('b', 5000));
+    CHECK(web::serve_file(req, "app.js").payload() == text);
     web::config::file_cache_bytes(before);
 }
 
