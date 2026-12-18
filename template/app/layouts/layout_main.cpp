@@ -22,11 +22,11 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
                                ? std::stoi(count_rows.at(0).at(0))
                                : 0;
 
-    const bool is_users = title.contains("User");
-    const bool is_about = title.contains("About");
-    const bool is_home = !is_users && !is_about;
-
-    const auto nav_link = [](bool is_active, std::string_view href, std::string_view label) -> html::a {
+    // The section comes from the URL, not the page title: /users/7 is under Users whatever the user's name.
+    const std::string_view path = req.path;
+    const auto nav_link = [path](std::string_view href, std::string_view label) -> html::a {
+        const bool is_active =
+            path == href || (href != urls::index && path.starts_with(href) && path.substr(href.size()).starts_with('/'));
         if (is_active) {
             return html::a{styles::sidebar_link, styles::active, html::attr.href(href),
                            html::attr.aria("current", "page"), label};
@@ -38,8 +38,8 @@ auto layout_main(const web::Request& req, std::string_view title, html::Node inn
         styles::sidebar,
         html::div{styles::sidebar_brand, html::a{styles::brand_link, html::attr.href(urls::index), "{{name}}"}},
         html::nav{styles::sidebar_nav, html::attr.aria_label("Primary"), html::span{styles::sidebar_label, "Navigate"},
-                  nav_link(is_home, urls::index, "Dashboard"), nav_link(is_users, urls::users, "Users"),
-                  nav_link(is_about, urls::about, "About")},
+                  nav_link(urls::index, "Dashboard"), nav_link(urls::users, "Users"),
+                  nav_link(urls::about, "About")},
         html::div{styles::sidebar_stats, html::span{styles::sidebar_label, "Live Data"},
                   html::div{styles::sidebar_stat_box, html::div{styles::sidebar_stat_num, user_count},
                             html::div{styles::sidebar_stat_desc, "users in database"}}},

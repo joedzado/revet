@@ -166,6 +166,12 @@ add_test(NAME cli
             -DWORK=${CMAKE_BINARY_DIR}/cli_test -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/run.cmake)
 set_tests_properties(cli PROPERTIES TIMEOUT 120) # a step that wrongly starts `revet dev` must not hang the suite
 
+# The app template end to end: revet new, build, serve, and check routes over HTTP (skips without conan).
+add_test(NAME template_e2e
+    COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/template/run.sh ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}
+            ${CMAKE_BINARY_DIR}/template_e2e)
+set_tests_properties(template_e2e PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS slow)
+
 # The engine behind the sqlite tests and benchmarks: -DREVET_SQLITE_ENGINE=sqlite|libsql|turso.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite_engine.cmake)
 # The bundled SQLite goes to prebuilt/ with the other vendored libs, for app builds to link.
