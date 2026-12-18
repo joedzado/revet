@@ -1,5 +1,6 @@
 #pragma once
 
+#include "detail/reactor.hpp"
 #include "states.hpp"
 
 #include <algorithm>
@@ -45,6 +46,7 @@
 #include "c_api.hpp"
 #include "crypto.hpp"
 #include "css_utils.hpp"
+#include "json_write.hpp"
 #include "task.hpp"
 #include "websocket.hpp"
 // Network headers
@@ -610,7 +612,6 @@ struct Response {
 struct Context {
     std::flat_map<std::type_index, std::any> states;
     std::vector<UploadedFile> files;
-    std::filesystem::path upload_tmp;
     static auto current() -> Context& {
         thread_local Context ctx;
         return ctx;
@@ -620,7 +621,6 @@ struct Context {
     // that outlive this thread's turn keep their files until completion.
     void reset() {
         states.clear();
-        upload_tmp.clear();
         files.clear();
     }
 };
@@ -1127,15 +1127,6 @@ struct CachedEmbeddedAsset {
     std::string etag;
     std::string gzipped;
 };
-
-inline auto fnv1a64(std::string_view s) noexcept -> std::uint64_t {
-    std::uint64_t h = 14695981039346656037ULL;
-    for (const char c : s) {
-        h ^= static_cast<unsigned char>(c);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
 
 // Fast 64-bit non-cryptographic hash for embedded asset ETags (ARMv8 HW CRC32 or 64-bit mix).
 // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
@@ -2015,31 +2006,6 @@ inline auto is_header_tchar_all(std::string_view s) noexcept -> bool {
     return true;
 }
 
-inline auto ascii_lower_string(std::string_view s) -> std::string {
-    std::string out;
-    out.resize_and_overwrite(s.size(), [&](char* buf, std::size_t /*cap*/) noexcept -> std::size_t {
-        const char* p = s.data();
-        const std::size_t n = s.size();
-        std::size_t i = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint8x16_t v_A = vdupq_n_u8('A');
-        const uint8x16_t v_26 = vdupq_n_u8(26);
-        const uint8x16_t v_20 = vdupq_n_u8(0x20);
-        while (i + 16 <= n) {
-            const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
-            const uint8x16_t is_up = vcltq_u8(vsubq_u8(v, v_A), v_26);
-            vst1q_u8(reinterpret_cast<uint8_t*>(buf + i), vorrq_u8(v, vandq_u8(is_up, v_20)));
-            i += 16;
-        }
-#endif
-        for (; i < n; ++i) {
-            const auto u = static_cast<unsigned char>(p[i]);
-            buf[i] = static_cast<char>((u >= 'A' && u <= 'Z') ? (u | 0x20U) : u);
-        }
-        return n;
-    });
-    return out;
-}
 // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 } // namespace detail
 
@@ -2329,7 +2295,6 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
                 if (!boundary.empty()) {
                     auto guard = std::make_shared<detail::TempDirGuard>(detail::make_upload_tmp());
                     auto& ctx = Context::current();
-                    ctx.upload_tmp = guard->path;
                     ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
                     req.files = ctx.files;
                     req.upload_tmp_guard = std::move(guard);
@@ -3744,18 +3709,6 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     return true;
 }
 
-struct ReactorEvent {
-    int fd = -1;
-    bool is_listener = false;
-    bool peer_closed_empty = false;
-};
-
-auto reactor_create() noexcept -> int;
-auto reactor_add_listener(int ev_fd, int lfd) noexcept -> bool;
-auto reactor_rearm_listener(int ev_fd, int lfd) noexcept -> bool;
-auto reactor_arm_oneshot(int ev_fd, int fd) noexcept -> bool;
-auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int timeout_ms) noexcept -> int;
-
 struct ParkedConn {
     int fd = -1;
     std::string peer;
@@ -4058,43 +4011,9 @@ inline auto Response::flash(const T& val) -> Response& {
 namespace web::api {
 // JSON error response — {"error":"<msg>"} with the given status
 inline auto error(Status s, std::string_view msg) -> Response {
-    std::string body;
-    body.reserve(msg.size() + 16);
-    body += R"({"error":")";
-    for (const char c : msg) {
-        const auto u = static_cast<unsigned char>(c);
-        switch (c) {
-            case '"':
-                body += "\\\"";
-                break;
-            case '\\':
-                body += "\\\\";
-                break;
-            case '\b':
-                body += "\\b";
-                break;
-            case '\f':
-                body += "\\f";
-                break;
-            case '\n':
-                body += "\\n";
-                break;
-            case '\r':
-                body += "\\r";
-                break;
-            case '\t':
-                body += "\\t";
-                break;
-            default:
-                if (u < 0x20) {
-                    body += std::format("\\u{:04x}", static_cast<unsigned>(u));
-                } else {
-                    body += c;
-                }
-                break;
-        }
-    }
-    body += "\"}";
+    std::string body = R"({"error":)";
+    revet::json::append_quoted(body, msg);
+    body += '}';
     return {.body = std::move(body), .content_type = "application/json", .status = s};
 }
 

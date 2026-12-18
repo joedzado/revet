@@ -3,9 +3,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
-#include <simdjson.h>
 #include <string_view>
 #include <unistd.h>
+
+#include <revet/detail/reactor.hpp>
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
@@ -17,11 +18,6 @@
 
 namespace web::detail {
 
-struct ReactorEvent {
-    int fd = -1;
-    bool is_listener = false;
-    bool peer_closed_empty = false;
-};
 
 auto reactor_create() noexcept -> int {
 #if defined(REVET_HAS_KQUEUE)
@@ -111,7 +107,6 @@ auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int time
         const auto& ev = events[static_cast<std::size_t>(i)];
         out[i] = ReactorEvent{
             .fd = static_cast<int>(ev.ident),
-            .is_listener = (ev.udata == nullptr),
             .peer_closed_empty = ((ev.flags & EV_EOF) != 0 && ev.data == 0), // NOLINT(*-signed-bitwise)
         };
         // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -128,7 +123,6 @@ auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int time
         const auto& ev = events[static_cast<std::size_t>(i)];
         out[i] = ReactorEvent{
             .fd = ev.data.fd,
-            .is_listener = false,
             .peer_closed_empty = ((ev.events & (EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0 && (ev.events & EPOLLIN) == 0),
         };
         // NOLINTEND(cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -144,11 +138,3 @@ auto reactor_wait(int ev_fd, ReactorEvent* out, std::size_t max_events, int time
 }
 
 } // namespace web::detail
-
-namespace web::ws::detail {
-
-auto utf8_valid(std::string_view s) noexcept -> bool {
-    return simdjson::validate_utf8(s);
-}
-
-} // namespace web::ws::detail

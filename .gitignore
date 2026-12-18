@@ -39,3 +39,4 @@ profiles/
 .playwright*
 prebuilt/
 /build-*/
+test-results/

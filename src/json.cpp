@@ -346,3 +346,12 @@ auto Document::operator[](std::string_view key) -> Value {
 }
 
 } // namespace revet::json
+
+namespace web::ws::detail {
+
+// Declared in websocket.hpp; defined here so simdjson.h stays out of headers.
+auto utf8_valid(std::string_view s) noexcept -> bool {
+    return simdjson::validate_utf8(s);
+}
+
+} // namespace web::ws::detail
