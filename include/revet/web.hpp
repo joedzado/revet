@@ -535,6 +535,7 @@ struct Request {
     ParamMap cookies;
     ParamMap params;
     std::shared_ptr<std::string> raw_buf_;   // backs zero-copy string_views in headers/cookies/query
+    std::string_view raw_path_;              // the path as received, in raw_buf_; route params point into it
     mutable std::vector<UploadedFile> files; // populated at parse time; updated by upload guards
     bool body_too_large = false;
     std::string raw_body; // populated for Content-Type: application/json bodies (POST, PUT, PATCH, DELETE)
@@ -2052,11 +2053,13 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
 
     if (const size_t q_idx = full_path.find('?'); q_idx != std::string_view::npos) {
         req.path = Url(std::string(full_path.substr(0, q_idx)));
+        req.raw_path_ = full_path.substr(0, q_idx);
         req.query.views.reserve(8);
         parse_params_views_into(full_path.substr(q_idx + 1), req.query, '&', true);
         sort_dedup_views(req.query.views);
     } else {
         req.path = Url(std::string(full_path));
+        req.raw_path_ = full_path;
     }
 
     // Parse Headers & Cookies (zero-copy: lowercase header keys in-place in req.raw_buf_).
@@ -2708,21 +2711,30 @@ public:
         return routes.size() == count_ && signature_of(routes) == sig_;
     }
 
-    [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params) const
-        -> const Route* {
+    // How a match hands back its parameters. `borrowed` puts each as a view, its name into the route's
+    // path and its value into `path`, so nothing is copied; the caller keeps both alive as long as the
+    // parameters are read. `owned` copies them into ParamMap::data. A value with a '%' escape is
+    // decoded into ParamMap::data either way.
+    enum class Params : std::uint8_t { borrowed, owned };
+
+    [[nodiscard]] auto find(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params,
+                            Params mode = Params::borrowed) const -> const Route* {
         if (const std::size_t at = static_find(path); at != k_no_route) {
             out_params.data.clear();
+            if (mode == Params::borrowed) {
+                out_params.views.clear();
+            }
             return &routes[at];
         }
         if (!has_param_routes_) {
             return nullptr;
         }
-        return find_param(routes, path, out_params);
+        return find_param(routes, path, out_params, mode);
     }
 
     // The parameterized half of find(), kept out of line so that a static hit stays a short call.
-    [[gnu::noinline]] auto find_param(const std::vector<Route>& routes, std::string_view path,
-                                      ParamMap& out_params) const -> const Route* {
+    [[gnu::noinline]] auto find_param(const std::vector<Route>& routes, std::string_view path, ParamMap& out_params,
+                                      Params mode) const -> const Route* {
         // Stack buffer for up to 16 path segments (zero heap allocation on parameterized lookup). One
         // pass over the bytes finds every slash and whether any '%' needs decoding; a path is a few
         // dozen bytes, where a library search call per segment costs more than the bytes do.
@@ -2769,6 +2781,24 @@ public:
             }
             if (cr.params.empty()) {
                 out_params.data.clear();
+                if (mode == Params::borrowed) {
+                    out_params.views.clear();
+                }
+                return &routes[cr.route_index];
+            }
+            if (mode == Params::borrowed) {
+                // cr.params is sorted by name with repeats removed, as find_view's search needs.
+                out_params.data.clear();
+                out_params.views.clear();
+                out_params.views.reserve(cr.params.size());
+                for (const auto& [idx, name] : cr.params) {
+                    const std::string_view v = segs[idx];
+                    if (has_escape && v.contains('%')) {
+                        out_params.data.emplace(std::string(name), sanitize::url_decode_path(v));
+                    } else {
+                        out_params.views.emplace_back(name, v);
+                    }
+                }
                 return &routes[cr.route_index];
             }
             std::vector<std::string> keys;
@@ -3035,34 +3065,44 @@ private:
 
 } // namespace detail
 
-// Fast O(1) static / zero-alloc parameterized route lookup over `all_routes`.
-inline auto find_route(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params)
-    -> const Route* {
+namespace detail {
+// The route for `path` through the route table's index, built once per table and thread.
+inline auto find_route_with(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params,
+                            RouteIndex::Params mode) -> const Route* {
     struct Slot {
         const std::vector<Route>* vec = nullptr;
-        std::shared_ptr<const detail::RouteIndex> idx;
+        std::shared_ptr<const RouteIndex> idx;
     };
     thread_local Slot tls;
     if (tls.vec == &all_routes && tls.idx && tls.idx->matches_source(all_routes)) {
-        return tls.idx->find(all_routes, path, out_params);
+        return tls.idx->find(all_routes, path, out_params, mode);
     }
     static std::mutex idx_mu;
     static const std::vector<Route>* global_vec = nullptr;
-    static std::shared_ptr<const detail::RouteIndex> global_idx;
-    std::shared_ptr<const detail::RouteIndex> active;
+    static std::shared_ptr<const RouteIndex> global_idx;
+    std::shared_ptr<const RouteIndex> active;
     {
         const std::scoped_lock lk(idx_mu);
         if (global_vec == &all_routes && global_idx && global_idx->matches_source(all_routes)) {
             active = global_idx;
         } else {
-            active = std::make_shared<const detail::RouteIndex>(all_routes);
+            active = std::make_shared<const RouteIndex>(all_routes);
             global_vec = &all_routes;
             global_idx = active;
         }
     }
     tls.vec = &all_routes;
     tls.idx = active;
-    return active->find(all_routes, path, out_params);
+    return active->find(all_routes, path, out_params, mode);
+}
+
+} // namespace detail
+
+// Fast O(1) static / zero-alloc parameterized route lookup over `all_routes`. Parameters are copied
+// into out_params.data, so `path` need not outlive them.
+inline auto find_route(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params)
+    -> const Route* {
+    return detail::find_route_with(all_routes, path, out_params, detail::RouteIndex::Params::owned);
 }
 
 namespace detail {
@@ -3275,7 +3315,12 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     }
 
     const bool want_ka = allow_keep_alive && request_wants_keep_alive(req);
-    const Route* const it = find_route(all_routes, req.path.path, req.params);
+    // While the path is still the one received, its parameters point into the request's own buffer,
+    // which every copy of the Request shares; a path a middleware rewrote has its parameters copied.
+    const bool as_received = !req.raw_path_.empty() && req.raw_path_ == std::string_view(req.path.path);
+    const Route* const it =
+        as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params, detail::RouteIndex::Params::borrowed)
+                    : find_route(all_routes, req.path.path, req.params);
 
     if (it == nullptr) {
         Response resp;
