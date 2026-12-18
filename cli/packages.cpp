@@ -49,7 +49,10 @@ struct State {
     bool ver_loading = false;
     View ver_origin = View::Installed;
 
-    std::string status;
+    struct Status {
+        std::string text;
+        bool ok = false; // a change was made (green), not a note or a problem (yellow)
+    } status;
 };
 
 // Background work posts results back to the UI thread. The screen and state are never
@@ -173,7 +176,7 @@ void invalidate() {
 
 auto set_dep(State& st, const std::string& name, const std::string& ref) -> bool {
     if (!is_valid_package_name(name) || !is_valid_package_ref(ref)) {
-        st.status = "Invalid package reference: " + ref;
+        st.status = {.text = "Invalid package reference: " + ref};
         return false;
     }
     const std::string content = upsert_dep(read_toml(), name, ref);
@@ -309,8 +312,8 @@ auto render(const State& st) -> Element {
     }
 
     Element status = text("");
-    if (!st.status.empty()) {
-        status = text("  " + st.status) | color(starts_with(st.status, "✔") ? Color::Green : Color::Yellow);
+    if (!st.status.text.empty()) {
+        status = text("  " + st.status.text) | color(st.status.ok ? Color::Green : Color::Yellow);
     } else if (tui().bg_failed) {
         status = text("  a conan lookup failed; results may be incomplete") | color(Color::Yellow);
     }
@@ -335,7 +338,7 @@ auto render(const State& st) -> Element {
 // NOLINTBEGIN(bugprone-exception-escape)
 void schedule_search(State& st) {
     const unsigned gen = ++st.query_gen;
-    st.status.clear();
+    st.status = {};
     SearchDebouncer& d = tui().debouncer;
     bool need_spawn = false;
     {
@@ -395,7 +398,7 @@ auto on_installed(State& st, const Event& e) -> bool {
         tui().screen->Exit();
     } else if (e == Event::Tab) {
         st.view = View::Search;
-        st.status.clear();
+        st.status = {};
     } else if (e == Event::ArrowUp) {
         st.inst_cur = std::max(0, st.inst_cur - 1);
     } else if (e == Event::ArrowDown) {
@@ -406,14 +409,14 @@ auto on_installed(State& st, const Event& e) -> bool {
         const std::string name = st.installed.at(static_cast<size_t>(st.inst_cur)).first;
         const auto lat = st.latest.find(name);
         if (lat == st.latest.end()) {
-            st.status = "Still checking latest version for " + name + "…";
+            st.status = {.text = "Still checking latest version for " + name + "…"};
         } else if (lat->second != *find_dep(st.installed, name)) {
             const std::string ref = lat->second;
             if (set_dep(st, name, ref)) {
-                st.status = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)";
+                st.status = {.text = "✔ upgraded " + name + " → " + ref_version(ref) + "  (run revet build)", .ok = true};
             }
         } else {
-            st.status = name + " is already at latest (" + ref_version(lat->second) + ")";
+            st.status = {.text = name + " is already at latest (" + ref_version(lat->second) + ")"};
         }
     } else if (e == Event::Character('r') && n != 0) {
         const std::string name = st.installed.at(static_cast<size_t>(st.inst_cur)).first;
@@ -422,7 +425,7 @@ auto on_installed(State& st, const Event& e) -> bool {
         st.installed = deps_from_toml(content);
         invalidate();
         st.inst_cur = std::clamp(st.inst_cur, 0, std::max(0, static_cast<int>(st.installed.size()) - 1));
-        st.status = "✔ removed " + name + "  (run revet build)";
+        st.status = {.text = "✔ removed " + name + "  (run revet build)", .ok = true};
     } else {
         return false;
     }
@@ -433,7 +436,7 @@ auto on_search(State& st, const Event& e) -> bool {
     const auto n = static_cast<int>(st.results.size());
     if ((e == Event::Escape && st.query.empty()) || e == Event::Tab) {
         st.view = View::Installed;
-        st.status.clear();
+        st.status = {};
     } else if (e == Event::Escape) {
         st.query.clear(); // a second Esc goes back to Installed
         schedule_search(st);
@@ -450,7 +453,7 @@ auto on_search(State& st, const Event& e) -> bool {
         auto [name, ref] = st.results.at(static_cast<size_t>(st.srch_cur));
         if (set_dep(st, name, ref)) {
             drop_installed_from_results(st);
-            st.status = "✔ added " + ref + "  (run revet build to install)";
+            st.status = {.text = "✔ added " + ref + "  (run revet build to install)", .ok = true};
             bg_latest({name});
         }
     } else if (e == Event::Character('v') && n != 0) {
@@ -473,7 +476,7 @@ auto on_versions(State& st, const Event& e) -> bool {
     const auto n = static_cast<int>(st.versions.size());
     if (e == Event::Escape || e == Event::Character('q')) {
         st.view = st.ver_origin;
-        st.status.clear();
+        st.status = {};
     } else if (e == Event::ArrowUp) {
         st.ver_cur = std::max(0, st.ver_cur - 1);
     } else if (e == Event::ArrowDown) {
@@ -485,7 +488,7 @@ auto on_versions(State& st, const Event& e) -> bool {
                 drop_installed_from_results(st);
             }
             st.view = st.ver_origin;
-            st.status = "✔ set " + st.ver_pkg + " → " + ref_version(ref) + "  (run revet build)";
+            st.status = {.text = "✔ set " + st.ver_pkg + " → " + ref_version(ref) + "  (run revet build)", .ok = true};
         }
     } else {
         return false;

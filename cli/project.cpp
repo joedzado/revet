@@ -24,20 +24,23 @@ namespace revet::cli {
 
 namespace {
 
-// First line of revet.toml matching `key = <value>` (anywhere in the file, as the old CLI did).
+// The value of a top-level `key = <value>` in revet.toml: lines before the first [table] header,
+// so a `port` or `name` inside [resources.*] is never mistaken for the app's.
 template<ctll::fixed_string Pattern>
 auto toml_first(const fs::path& project) -> std::optional<std::string> {
     auto content = read_file(project / "revet.toml");
     if (!content) {
         return std::nullopt;
     }
-    auto lines = split_lines_keepends(*content);
-    const auto line = std::ranges::find_if(
-        lines, [](const std::string& l) -> bool { return static_cast<bool>(ctre::starts_with<Pattern>(l)); });
-    if (line == lines.end()) {
-        return std::nullopt;
+    for (const auto& line : split_lines_keepends(*content)) {
+        if (ctre::starts_with<R"RE(\s*\[)RE">(line)) {
+            return std::nullopt;
+        }
+        if (auto m = ctre::starts_with<Pattern>(line)) {
+            return m.template get<1>().to_string();
+        }
     }
-    return ctre::starts_with<Pattern>(*line).template get<1>().to_string();
+    return std::nullopt;
 }
 
 auto is_dep_section(std::string_view line) -> bool {
@@ -216,39 +219,19 @@ auto project_conanfile(const Deps& deps) -> fs::path {
     return out;
 }
 
-namespace {
-// A quoted string literal ('...' unless that needs escaping), the format deps_hash has always hashed, so
-// existing .revet_deps_hash markers stay valid.
-auto py_repr(std::string_view s) -> std::string {
-    const bool has_single = s.contains('\'');
-    const bool has_double = s.contains('"');
-    const char q = has_single && !has_double ? '"' : '\'';
-    return std::ranges::fold_left(s, std::string(1, q),
-                                  [q](std::string acc, char c) -> std::string {
-                                      if (c == '\\' || c == q) {
-                                          acc += '\\';
-                                      }
-                                      acc += c;
-                                      return acc;
-                                  }) +
-           q;
-}
-} // namespace
-
-// First 8 hex digits of md5 over the app's deps and the framework's requirements, so a
-// framework upgrade that changes conanfile.txt re-runs Conan too.
+// A hash of the app's deps and the framework's requirements, so a framework upgrade that
+// changes conanfile.txt re-runs Conan too.
 auto deps_hash(const Deps& deps) -> std::string {
     Deps sorted = deps;
     std::ranges::sort(sorted);
-    const auto pairs = sorted | std::views::transform([](const auto& d) -> std::string {
-                           return "(" + py_repr(d.first) + ", " + py_repr(d.second) + ")";
-                       }) |
-                       std::ranges::to<std::vector<std::string>>();
-    std::string s = "[" + join(pairs, ", ") + "]";
-    for (const auto& req : framework_requirements()) {
-        s += "\n" + req;
+    std::string s;
+    for (const auto& [name, ref] : sorted) {
+        s += name + '\0' + ref + '\n';
     }
-    return md5_hex(s).substr(0, 8);
+    for (const auto& req : framework_requirements()) {
+        s += req + '\n';
+    }
+    return hash_hex(s);
 }
 
 auto conan_needs_update(const Deps& deps, const fs::path& conan_dir) -> bool {
@@ -477,7 +460,7 @@ auto target_profile(const std::string& target) -> fs::path {
 auto build_dir_for(const std::string& target) -> fs::path {
     std::error_code ec;
     if (fs::is_regular_file(target, ec)) {
-        const std::string digest = sha1_hex(fs::canonical(target, ec).string()).substr(0, 8);
+        const std::string digest = hash_hex(fs::canonical(target, ec).string()).substr(0, 8);
         return fs::path(k_build_dir) / (fs::path(target).stem().string() + "-" + digest);
     }
     validate_target_name(target);
@@ -647,28 +630,35 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
         }
     }
 
-    if (need_configure) {
+    // CMake could not find a package or program: point at the installer.
+    const auto configure = [&] -> Result {
         Result cfg = run(make_configure_cmd());
+        const std::string all = cfg.out + cfg.err;
+        if (cfg.rc != 0 && (all.contains("Could NOT find") || all.contains("Could not find a package"))) {
+            cfg.err += "\n\nmissing dependency? Run: bash " + install_deps_script().string() +
+                       "\nThen: revet clean && revet dev\n";
+        }
+        return cfg;
+    };
+    if (need_configure) {
+        Result cfg = configure();
         if (cfg.rc != 0) {
             return cfg;
         }
     }
 
     Result result = run(build_cmd);
-    if (result.rc != 0 && !need_configure) {
-        // Fallback: if the cached build graph was stale (e.g. framework path moved), reconfigure once and retry.
-        if (const Result cfg = run(make_configure_cmd()); cfg.rc == 0) {
-            result = run(build_cmd);
+    // A stale build graph (the framework moved, a generated file vanished) reconfigures once and retries.
+    // An ordinary compile error does not: building twice would only double the wait and the output.
+    const bool stale_graph = result.err.contains("missing and no known rule to make it") ||
+                             result.out.contains("missing and no known rule to make it") ||
+                             result.err.contains("No rule to make target");
+    if (result.rc != 0 && !need_configure && stale_graph) {
+        Result cfg = configure();
+        if (cfg.rc != 0) {
+            return cfg;
         }
-    }
-    if (result.rc != 0) {
-        std::string lower = result.err;
-        std::ranges::transform(lower, lower.begin(), [](unsigned char c) -> int { return std::tolower(c); });
-        if (lower.contains("not found") || lower.contains("could not find")) {
-            result.err += "\n\n✗ Build failed — missing dependency?\n";
-            result.err += "Run: bash " + install_deps_script().string() + "\n";
-            result.err += "Then: revet clean && revet dev\n";
-        }
+        result = run(build_cmd);
     }
 
     // Debug symbols for lldb on macOS (~0.2 s): only when the binary changed.

@@ -318,7 +318,7 @@ auto cmd_upgrade(bool force) -> int {
 
 auto cmd_clean() -> int {
     std::error_code ec;
-    for (const char* p : {"build", "src/wrapped", "src/routes.cpp", "CMakeLists.txt"}) {
+    for (const char* p : {"build", "CMakeLists.txt"}) {
         fs::remove_all(p, ec);
     }
     return 0;
@@ -449,10 +449,9 @@ auto cmd_doctor() -> int {
                       .version = version_of({"conan", "--version"}, first_number)});
     const auto optional = std::to_array<std::pair<const char*, const char*>>({
         {"ninja", "Fast builds (fallback: make)"},
-        {"sqlite3", "Database (optional feature)"},
         {"clang-tidy", "Linting (revet tidy)"},
         {"clang-format", "Formatting (revet format)"},
-        {"ccache", "Build cache (-DREVET_CCACHE=ON)"},
+        {"ccache", "Build cache (used when found)"},
         {"samply", "Profiling (revet dev --profile)"},
         {"lldb", "Debugger (revet dev --lldb, d key)"},
         {"bun", "Builds static/optimistic.ts"},

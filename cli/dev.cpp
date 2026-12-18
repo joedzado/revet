@@ -66,19 +66,6 @@ auto server() -> Server& {
     return state;
 }
 
-auto profile_tmp_dir() -> fs::path& {
-    static fs::path dir;
-    return dir;
-}
-
-void cleanup_profile_dir() {
-    if (!profile_tmp_dir().empty()) {
-        std::error_code ec;
-        fs::remove_all(profile_tmp_dir(), ec);
-        profile_tmp_dir().clear();
-    }
-}
-
 void stop_server(int timeout_ms = 5000) {
     const pid_t pid = server().pid.exchange(-1);
     if (pid <= 0) {
@@ -176,10 +163,11 @@ private:
             return true;
         }
         if (e.is_directory(ec)) {
-            return name == "build" || name == "profiles" || name == "__pycache__";
+            return name == "build" || name == "profiles" || e.path() == fs::path(".") / "data";
         }
+        // Database files change on every write; a rebuild per write would loop.
         const std::string ext = e.path().extension().string();
-        return ext == ".db" || ext == ".db-shm" || ext == ".db-wal";
+        return ext.starts_with(".db") || ext.starts_with(".sqlite");
     }
 
     void scan(bool initial) {
@@ -278,9 +266,40 @@ auto chomp(std::string s) -> std::string {
     return s;
 }
 
+// What `revet dev` runs the server under; one per session, from the flags.
+enum class RunMode : std::uint8_t { plain, asan, lldb, profile };
+
+auto run_mode(const DevOptions& o) -> RunMode {
+    if (o.lldb) {
+        return RunMode::lldb;
+    }
+    if (o.profile) {
+        return RunMode::profile;
+    }
+    return o.asan ? RunMode::asan : RunMode::plain;
+}
+
+// The one status line for a live server, whichever key or rebuild printed it.
+void print_running(const DevOptions& o) {
+    const std::string url = "http://localhost:" + std::to_string(o.port);
+    switch (run_mode(o)) {
+        case RunMode::plain:
+            ok("running  " + url);
+            break;
+        case RunMode::asan:
+            ok("running [asan]  " + url);
+            break;
+        case RunMode::lldb:
+            ok("lldb attached  " + url);
+            break;
+        case RunMode::profile:
+            ok("profiling  " + url);
+            break;
+    }
+}
+
 void rebuild(const DevOptions& o, const std::string& reason) {
     stop_server(o.profile ? 15000 : 5000);
-    cleanup_profile_dir();
     clear_screen();
     header();
     print_flags(o);
@@ -296,12 +315,11 @@ void rebuild(const DevOptions& o, const std::string& reason) {
         for (const auto& line : split_lines_keepends(r.err)) {
             err(expand_tabs(chomp(line)));
         }
-        err("✖ build failed");
+        err("build failed");
         return;
     }
 
     const std::string port = std::to_string(o.port);
-    const std::string url = "http://localhost:" + port;
     const std::string bin = binary_path().string();
     if (o.lldb) {
         const Child c = spawn({"lldb", "--", bin, "--port", port});
@@ -311,41 +329,25 @@ void rebuild(const DevOptions& o, const std::string& reason) {
         }
         server().own_group = false;
         server().pid = c.pid;
-        ok("● lldb attached  " + url);
+        print_running(o);
     } else if (o.profile) {
         std::error_code ec;
         fs::create_directories("profiles", ec);
         const std::string out = "profiles/profile-" + std::to_string(std::time(nullptr)) + ".json.gz";
         SpawnOptions so;
         so.new_session = true;
-        // samply opens the profile with `open` (macOS) or `xdg-open` (Linux).
-        std::string dir = (fs::temp_directory_path() / "revet-samply-XXXXXX").string();
-        if (mkdtemp(dir.data()) != nullptr) {
-            profile_tmp_dir() = dir;
-#ifdef __APPLE__
-            const fs::path wrapper = fs::path(dir) / "open";
-            write_file(wrapper, "#!/bin/sh\nexec /usr/bin/open -a \"Google Chrome\" \"$@\"\n");
-#else
-            const fs::path wrapper = fs::path(dir) / "xdg-open";
-            write_file(wrapper, "#!/bin/sh\nexec /usr/bin/xdg-open \"$@\"\n");
-#endif
-            fs::permissions(wrapper, fs::perms::owner_all | fs::perms::group_read | fs::perms::others_read, ec);
-            const char* path = std::getenv("PATH");
-            so.env.push_back("PATH=" + dir + ":" + ((path != nullptr) ? path : ""));
-        } else {
-            err("cannot create temporary directory for samply browser wrapper");
-        }
+        // samply opens the profile in the default browser when the run ends.
         const std::string samply = which("samply").value_or("samply").string();
         const Child c = spawn({samply, "record", "-o", out, bin, "--port", port}, so);
         if (c.pid <= 0) {
             err("cannot start " + samply);
-            cleanup_profile_dir();
             return;
         }
         server().own_group = true;
         server().pid = c.pid;
         write_pid(c.pid);
-        ok("● profiling  " + url + "  → " + out);
+        print_running(o);
+        dim("  profile → " + out);
     } else {
         const fs::path log_path = fs::path(k_build_dir) / ".server.log";
         const Child c = spawn_dev_server({bin, "--port", port}, log_path);
@@ -357,7 +359,7 @@ void rebuild(const DevOptions& o, const std::string& reason) {
         }
         dim("  logs → " + log_path.string());
         write_pid(c.pid);
-        ok(std::string(o.asan ? "● running [asan]" : "● running") + "  " + url);
+        print_running(o);
     }
     print_keys();
 }
@@ -392,7 +394,7 @@ auto cmd_dev(const DevOptions& o) -> int {
 
     auto missing = missing_critical_tools();
     if (!missing.empty()) {
-        err("✗ Missing dependencies: " + join(missing, ", "));
+        err("Missing dependencies: " + join(missing, ", "));
         const std::string cmd = "bash " + install_deps_script().string();
         if (isatty(STDIN_FILENO) == 0) {
             fail("Install missing dependencies first: " + cmd);
@@ -409,7 +411,7 @@ auto cmd_dev(const DevOptions& o) -> int {
         if (run_inherit({"bash", install_deps_script().string()}) != 0) {
             fail("Installation failed. Install manually and retry.");
         }
-        ok("✓ Dependencies installed. Retrying...");
+        ok("Dependencies installed. Retrying...");
         missing = missing_critical_tools();
         if (!missing.empty()) {
             fail("Still missing: " + join(missing, ", "));
@@ -467,9 +469,9 @@ auto cmd_dev(const DevOptions& o) -> int {
                 header();
                 print_flags(o);
                 if (server_running()) {
-                    ok("● running  http://localhost:" + std::to_string(o.port));
+                    print_running(o);
                 } else {
-                    err("✖ server exited during debug session");
+                    err("server exited during debug session");
                 }
                 print_keys();
             } else {
@@ -480,16 +482,14 @@ auto cmd_dev(const DevOptions& o) -> int {
             header();
             print_routes();
             if (server_running()) {
-                ok(std::string(o.profile ? "● profiling" : "● running") +
-                   "  http://localhost:" + std::to_string(o.port));
+                print_running(o);
             }
             print_keys();
         } else if (key == 'q' || key == '\x03') {
             if (o.profile && server().pid > 0) {
-                ok("● writing profile…");
+                ok("writing profile…");
             }
             stop_server(o.profile ? 15000 : 5000);
-            cleanup_profile_dir();
             return 0;
         }
         raw_tty();
