@@ -5,8 +5,8 @@
 #include <algorithm>
 #include <any>
 #include <array>
-#include <bit>
 #include <atomic>
+#include <bit>
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -911,8 +911,8 @@ public:
     }
     // Takes `raw` and compresses it. Returns nothing, with `raw` left as it was, when the cache is
     // off or the file cannot fit.
-    [[nodiscard]] auto store(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks,
-                             std::string& raw) -> std::shared_ptr<const CachedFile> {
+    [[nodiscard]] auto store(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks, std::string& raw)
+        -> std::shared_ptr<const CachedFile> {
         const std::size_t limit = config::file_cache_bytes();
         std::string gzipped;
         if (auto gz = gzip_compress(raw); gz && gz->size() < raw.size()) {
@@ -958,7 +958,9 @@ private:
         // When it was last asked for, on clock_; a hit updates it under the shared lock.
         std::atomic<std::uint64_t> used;
     };
-    static auto cost_of(const CachedFile& f) noexcept -> std::size_t { return f.raw.size() + f.gzipped.size(); }
+    static auto cost_of(const CachedFile& f) noexcept -> std::size_t {
+        return f.raw.size() + f.gzipped.size();
+    }
 
     std::shared_mutex mu_;
     std::unordered_map<std::string, Entry> files_;
@@ -3135,7 +3137,8 @@ inline auto route_pin() -> std::atomic<const RoutePin*>& {
 // The route for `path` through the route table's index, built once per table and thread.
 inline auto find_route_with(const std::vector<Route>& all_routes, std::string_view path, ParamMap& out_params,
                             RouteIndex::Params mode) -> const Route* {
-    if (const RoutePin* pin = route_pin().load(std::memory_order_acquire); pin != nullptr && pin->routes == &all_routes) {
+    if (const RoutePin* pin = route_pin().load(std::memory_order_acquire);
+        pin != nullptr && pin->routes == &all_routes) {
         return pin->index->find(all_routes, path, out_params, mode);
     }
     struct Slot {
@@ -3387,9 +3390,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     // While the path is still the one received, its parameters point into the request's own buffer,
     // which every copy of the Request shares; a path a middleware rewrote has its parameters copied.
     const bool as_received = !req.raw_path_.empty() && req.raw_path_ == std::string_view(req.path.path);
-    const Route* const it =
-        as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params, detail::RouteIndex::Params::borrowed)
-                    : find_route(all_routes, req.path.path, req.params);
+    const Route* const it = as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params,
+                                                                  detail::RouteIndex::Params::borrowed)
+                                        : find_route(all_routes, req.path.path, req.params);
 
     if (it == nullptr) {
         Response resp;
@@ -3867,9 +3870,9 @@ inline void listen(const std::vector<Route>& all_routes) {
         (void)find_route(all_routes, "/", dummy);
     }
     // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): never freed, see RoutePin
-    detail::route_pin().store(new detail::RoutePin{.routes = &all_routes,
-                                                   .index = std::make_shared<const detail::RouteIndex>(all_routes)},
-                              std::memory_order_release);
+    detail::route_pin().store(
+        new detail::RoutePin{.routes = &all_routes, .index = std::make_shared<const detail::RouteIndex>(all_routes)},
+        std::memory_order_release);
     struct Unpin {
         Unpin() = default;
         Unpin(const Unpin&) = delete;

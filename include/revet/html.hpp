@@ -1161,16 +1161,15 @@ private:
                 const std::string_view body = std::get<0>(views).sv;
                 if (body.empty() || body.front() != ' ') {
                     std::string out;
-                    out.resize_and_overwrite(kOpen.size() + body.size() + kClose.size(),
-                                             [&](char* buf, size_t n) noexcept -> size_t {
-                                                 std::memcpy(buf, kOpen.data(), kOpen.size());
-                                                 if (!body.empty()) { // an empty view may hold no pointer
-                                                     std::memcpy(buf + kOpen.size(), body.data(), body.size());
-                                                 }
-                                                 std::memcpy(buf + kOpen.size() + body.size(), kClose.data(),
-                                                             kClose.size());
-                                                 return n;
-                                             });
+                    out.resize_and_overwrite(
+                        kOpen.size() + body.size() + kClose.size(), [&](char* buf, size_t n) noexcept -> size_t {
+                            std::memcpy(buf, kOpen.data(), kOpen.size());
+                            if (!body.empty()) { // an empty view may hold no pointer
+                                std::memcpy(buf + kOpen.size(), body.data(), body.size());
+                            }
+                            std::memcpy(buf + kOpen.size() + body.size(), kClose.data(), kClose.size());
+                            return n;
+                        });
                     return out;
                 }
             } else if constexpr (!kRawText && sizeof...(Args) == 2) {

@@ -365,7 +365,8 @@ struct Fixtures {
     std::string hostile_boundary = std::string(69, '-') + "x";
     std::string hostile_multipart =
         make_multipart(hostile_boundary, make_repeated("\r\n" + std::string(70, '-'), 48UL * 1024UL));
-    std::string plain_multipart = make_multipart(hostile_boundary, make_repeated("Body line 0123456789\n", 48UL * 1024UL));
+    std::string plain_multipart =
+        make_multipart(hostile_boundary, make_repeated("Body line 0123456789\n", 48UL * 1024UL));
     std::string cbor_map_16 = make_cbor_map(16);
     std::string cbor_map_256 = make_cbor_map(256);
     std::vector<std::string> view_keys;
@@ -1075,9 +1076,10 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
         do_not_optimize(web::find_route(routes, path, params));
     };
     // The index is checked against the route table on every call: constant work would cost the same at 300.
-    cases.push_back({"cx_find_route static, 30 routes", [&fx, find_static] { find_static(fx.static_routes_30, "/section7/page7"); }});
-    cases.push_back(
-        {"cx_find_route static, 300 routes", [&fx, find_static] { find_static(fx.static_routes_300, "/section7/page7"); }});
+    cases.push_back({"cx_find_route static, 30 routes",
+                     [&fx, find_static] { find_static(fx.static_routes_30, "/section7/page7"); }});
+    cases.push_back({"cx_find_route static, 300 routes",
+                     [&fx, find_static] { find_static(fx.static_routes_300, "/section7/page7"); }});
 
     // The lookup the server makes for each request, on a static and a parameterized path among 300 routes.
     cases.push_back({"cx_route_dispatch static, 300 routes", [&fx] {
