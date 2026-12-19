@@ -54,11 +54,30 @@ auto process_sql(const std::string& sql, const std::set<std::string>* params) ->
             const size_t end = std::min(sql.find('\n', i), n);
             keep(i, end);
             i = end;
-        } else if (sql.at(i) == '\'') {
-            const size_t close = sql.find('\'', i + 1);
-            const size_t end = close == std::string::npos ? n : close + 1;
+        } else if (sql.compare(i, 2, "/*") == 0) {
+            const size_t close = sql.find("*/", i + 2);
+            const size_t end = close == std::string::npos ? n : close + 2;
             keep(i, end);
             i = end;
+        } else if (sql.at(i) == '\'') {
+            size_t j = i + 1;
+            while (j < n) {
+                if (sql.at(j) == '\'') {
+                    if (j + 1 < n && sql.at(j + 1) == '\'') {
+                        j += 2; // SQL escaped quote ''
+                        continue;
+                    }
+                    ++j;
+                    break;
+                }
+                ++j;
+            }
+            keep(i, j);
+            i = j;
+        } else if (sql.compare(i, 2, "::") == 0) {
+            // Postgres cast operator ::type — never treat as a :param placeholder.
+            out += "::";
+            i += 2;
         } else if (params != nullptr && sql.at(i) == ':') {
             const size_t j = i + 1;
             if (j < n && ((std::isalpha(static_cast<unsigned char>(sql.at(j))) != 0) || sql.at(j) == '_')) {

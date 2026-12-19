@@ -106,6 +106,83 @@ auto iso_639_1() -> const std::set<std::string>& {
     return codes;
 }
 
+// Strips /* ... */ CSS comments while preserving newlines so #line numbers remain accurate.
+auto strip_css_comments(std::string_view src) -> std::string {
+    std::string out;
+    out.reserve(src.size());
+    char quote = '\0';
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        const char c = src.at(i);
+        if (quote != '\0') {
+            out.push_back(c);
+            if (c == '\\' && i + 1 < src.size()) {
+                out.push_back(src.at(++i));
+            } else if (c == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            out.push_back(c);
+            continue;
+        }
+        if (c == '/' && i + 1 < src.size() && src.at(i + 1) == '*') {
+            i += 2;
+            while (i + 1 < src.size() && (src.at(i) != '*' || src.at(i + 1) != '/')) {
+                if (src.at(i) == '\n') {
+                    out.push_back('\n');
+                }
+                ++i;
+            }
+            ++i;
+            continue;
+        }
+        out.push_back(c);
+    }
+    return out;
+}
+
+// Extracts selector segments outside `{ ... }` declaration bodies on a single CSS line.
+// For `@media (...) { sel { props } }`, keeps inner selectors while stripping innermost `{ props }`.
+auto selectors_on_line(std::string_view line) -> std::string {
+    std::string out;
+    out.reserve(line.size());
+    char quote = '\0';
+    int depth = 0;
+    for (std::size_t i = 0; i < line.size(); ++i) {
+        const char c = line.at(i);
+        if (quote != '\0') {
+            if (c == '\\' && i + 1 < line.size()) {
+                ++i;
+            } else if (c == quote) {
+                quote = '\0';
+            }
+            continue;
+        }
+        if (c == '\'' || c == '"') {
+            quote = c;
+            continue;
+        }
+        if (c == '{') {
+            ++depth;
+            out.push_back(' ');
+            continue;
+        }
+        if (c == '}') {
+            if (depth > 0) {
+                --depth;
+            }
+            out.push_back(' ');
+            continue;
+        }
+        if (depth == 0) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 } // namespace
 
 auto gen_styles(const Ctx& ctx) -> int {
@@ -129,10 +206,11 @@ auto gen_styles(const Ctx& ctx) -> int {
     for (const auto& css_file : glob(styles_dir, ".css")) {
         const std::string content = read_text(css_file);
         all_css.push_back(content);
+        const std::string scan_content = strip_css_comments(content);
 
         // Selectors on lines that end with a comma carry over to the block's '{' line.
         std::vector<std::pair<size_t, std::string>> pending;
-        for (const auto& [lineno, line] : std::views::zip(std::views::iota(1UZ), splitlines(content))) {
+        for (const auto& [lineno, line] : std::views::zip(std::views::iota(1UZ), splitlines(scan_content))) {
             std::string stripped = strip(line);
             if (stripped.empty()) {
                 pending.clear();
@@ -146,7 +224,7 @@ auto gen_styles(const Ctx& ctx) -> int {
             }
 
             auto candidates = pending;
-            candidates.emplace_back(lineno, stripped);
+            candidates.emplace_back(lineno, has_open ? selectors_on_line(stripped) : stripped);
             if (has_open) {
                 for (const auto& [li, sel] : candidates) {
                     for (const auto& css_name : captures<R"RE(\.([A-Za-z][A-Za-z0-9_\-]*))RE">(sel)) {
@@ -330,8 +408,14 @@ auto gen_i18n(const Ctx& ctx) -> int {
                                       }) | std::ranges::to<Lines>(),
                                       ", ");
 
+    const Lines enum_locales = locales |
+                               std::views::transform([](const std::string& l) -> std::string {
+                                   return replace_dashes(l);
+                               }) |
+                               std::ranges::to<Lines>();
+
     const std::string header_t = tmpl_whole(ctx, "i18n_header.tmpl");
-    write_file(out_path, subst(header_t, {{"locale_enum", join(locales, ", ")},
+    write_file(out_path, subst(header_t, {{"locale_enum", join(enum_locales, ", ")},
                                           {"locale_names_arr", quoted_locales},
                                           {"n", std::to_string(n)},
                                           {"picker_buttons", picker},

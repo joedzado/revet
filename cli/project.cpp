@@ -612,9 +612,9 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
     };
 
     // Skip spawning a redundant full `cmake -B` reconfigure on incremental builds when the
-    // existing build directory already matches the requested generator, build type, and ASan mode.
+    // existing build directory already matches the requested generator, build type, toolchain, and ASan mode.
     // Ninja/Make automatically re-runs CMake whenever CMakeLists.txt or CONFIGURE_DEPENDS globs change.
-    bool need_configure = ran_conan || profile.has_value();
+    bool need_configure = ran_conan;
     if (!need_configure) {
         const fs::path cache_file = build_dir / "CMakeCache.txt";
         const fs::path rules_file = build_dir / (ninja ? "build.ninja" : "Makefile");
@@ -622,9 +622,22 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
             need_configure = true;
         } else {
             const std::string cache_txt = read_file(cache_file).value_or("");
-            const std::string want_bt = "CMAKE_BUILD_TYPE:STRING=" + build_type;
-            const bool cache_asan = cache_txt.contains("REVET_ASAN:BOOL=ON");
-            if (!cache_txt.contains(want_bt) || cache_asan != asan) {
+            const std::string want_bt = "\nCMAKE_BUILD_TYPE:STRING=" + build_type + "\n";
+            const bool bt_ok =
+                cache_txt.contains(want_bt) || cache_txt.starts_with("CMAKE_BUILD_TYPE:STRING=" + build_type + "\n");
+            const bool cache_asan = cache_txt.contains("\nREVET_ASAN:BOOL=ON\n") ||
+                                    cache_txt.starts_with("REVET_ASAN:BOOL=ON\n");
+            bool tc_ok = true;
+            if (profile) {
+                const std::string want_tc =
+                    "CMAKE_TOOLCHAIN_FILE:FILEPATH=" + fs::absolute(conan_dir / "conan_toolchain.cmake").string() +
+                    "\n";
+                tc_ok = cache_txt.contains("\n" + want_tc) || cache_txt.starts_with(want_tc);
+            } else {
+                // Host build: don't reuse a cache configured with an explicit toolchain file.
+                tc_ok = !cache_txt.contains("\nCMAKE_TOOLCHAIN_FILE:") && !cache_txt.starts_with("CMAKE_TOOLCHAIN_FILE:");
+            }
+            if (!bt_ok || cache_asan != asan || !tc_ok) {
                 need_configure = true;
             }
         }

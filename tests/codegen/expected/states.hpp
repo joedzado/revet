@@ -4,6 +4,7 @@
 #include <revet/sanitize.hpp>
 #include <revet/crypto.hpp>
 #include "models.hpp"
+#include <cstdint>
 #include <string>
 #include <cstring>
 
@@ -38,10 +39,10 @@ inline Cart unpack_plain_Cart(std::string_view base64) {
     if (raw.empty()) return out;
     const char* p = raw.data();
     const char* end = p + raw.size();
-    if (p + sizeof(out.count) <= end) { memcpy(&out.count, p, sizeof(out.count)); p += sizeof(out.count); }
-    if (p + 4 <= end) { uint32_t len; memcpy(&len, p, 4); p += 4; if (p + len <= end) { out.coupon = std::string(p, len); p += len; } }
-    if (p + sizeof(out.expires) <= end) { memcpy(&out.expires, p, sizeof(out.expires)); p += sizeof(out.expires); }
-    if (p + sizeof(out.version) <= end) { memcpy(&out.version, p, sizeof(out.version)); p += sizeof(out.version); }
+    if (static_cast<std::size_t>(end - p) >= sizeof(out.count)) { memcpy(&out.count, p, sizeof(out.count)); p += sizeof(out.count); }
+    if (static_cast<std::size_t>(end - p) >= 4) { uint32_t len; memcpy(&len, p, 4); p += 4; if (static_cast<std::size_t>(end - p) >= len) { out.coupon = std::string(p, len); p += len; } }
+    if (static_cast<std::size_t>(end - p) >= sizeof(out.expires)) { memcpy(&out.expires, p, sizeof(out.expires)); p += sizeof(out.expires); }
+    if (static_cast<std::size_t>(end - p) >= sizeof(out.version)) { memcpy(&out.version, p, sizeof(out.version)); p += sizeof(out.version); }
     return out;
 }
 
@@ -82,7 +83,7 @@ inline Notice unpack_plain_Notice(std::string_view base64) {
     if (raw.empty()) return out;
     const char* p = raw.data();
     const char* end = p + raw.size();
-    if (p + 4 <= end) { uint32_t len; memcpy(&len, p, 4); p += 4; if (p + len <= end) { out.message = std::string(p, len); p += len; } }
+    if (static_cast<std::size_t>(end - p) >= 4) { uint32_t len; memcpy(&len, p, 4); p += 4; if (static_cast<std::size_t>(end - p) >= len) { out.message = std::string(p, len); p += len; } }
     return out;
 }
 

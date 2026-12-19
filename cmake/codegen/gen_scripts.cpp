@@ -126,21 +126,29 @@ auto app_script_routes(const Ctx& ctx) -> std::vector<std::pair<std::string, std
            std::ranges::to<std::vector<std::pair<std::string, std::string>>>();
 }
 
-auto gen_scripts(const Ctx& ctx) -> int {
+auto gen_scripts_and_routes(const Ctx& ctx) -> std::vector<std::pair<std::string, std::string>> {
     const fs::path out_path = setup(ctx, "scripts.hpp");
+    const auto scripts = scan_scripts(ctx);
     Lines lines = file_header({"#include <revet/html.hpp>", "#include <string_view>"});
     lines.emplace_back("namespace scripts {");
-    std::ranges::copy(
-        scan_scripts(ctx) | std::views::transform([](const AppScript& s) -> Lines {
-            return {"inline constexpr std::string_view " + s.ident + " = \"" + s.url + "\";",
-                    "inline constexpr std::string_view " + s.ident + "_js = \"" + escape_str(s.src) + "\";",
-                    "inline auto " + s.ident + "_tag() -> html::Node {",
-                    "    return html::script{html::attr.src(" + s.ident + R"(), html::attr("defer", "")};)", "}"};
-        }) | std::views::join,
-        std::back_inserter(lines));
+    std::vector<std::pair<std::string, std::string>> routes;
+    routes.reserve(scripts.size());
+    for (const auto& s : scripts) {
+        routes.emplace_back(s.url, s.ident);
+        lines.push_back("inline constexpr std::string_view " + s.ident + " = \"" + s.url + "\";");
+        lines.push_back("inline constexpr std::string_view " + s.ident + "_js = \"" + escape_str(s.src) + "\";");
+        lines.push_back("inline auto " + s.ident + "_tag() -> html::Node {");
+        lines.push_back("    return html::script{html::attr.src(" + s.ident + R"(), html::attr("defer", "")};)");
+        lines.emplace_back("}");
+    }
     lines.emplace_back("} // namespace scripts");
     lines.emplace_back("");
     write_lines(out_path, lines);
+    return routes;
+}
+
+auto gen_scripts(const Ctx& ctx) -> int {
+    (void)gen_scripts_and_routes(ctx);
     return 0;
 }
 

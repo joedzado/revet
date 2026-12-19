@@ -1503,7 +1503,7 @@ void setup(std::vector<web::Route>& out) {
             return web::to_response(route_api_v1_users::render_get(req));
         };
         r.post = [](const web::Request& req) -> web::Response {
-            if (!std::string_view(req.headers.get("content-type")).starts_with("application/json"))
+            if (!req.headers.get_view("content-type").starts_with("application/json"))
                 return web::api::error(web::status::bad_request, "Content-Type: application/json required");
             if (req.raw_body.empty())
                 return web::api::error(web::status::bad_request, "request body required");
@@ -1527,7 +1527,7 @@ void setup(std::vector<web::Route>& out) {
             co_return web::Response{.body = revet::json::to_json<std::vector<Item>>(result), .content_type = "application/json"};
         };
         r.async_put = [](const web::Request& req) -> web::Task<web::Response> {
-            if (!std::string_view(req.headers.get("content-type")).starts_with("application/json"))
+            if (!req.headers.get_view("content-type").starts_with("application/json"))
                 co_return web::api::error(web::status::bad_request, "Content-Type: application/json required");
             if (req.raw_body.empty())
                 co_return web::api::error(web::status::bad_request, "request body required");
@@ -1545,7 +1545,7 @@ void setup(std::vector<web::Route>& out) {
             return web::to_response(route_api_v2_items::render_delete(req));
         };
         r.patch = [](const web::Request& req) -> web::Response {
-            if (!std::string_view(req.headers.get("content-type")).starts_with("application/json"))
+            if (!req.headers.get_view("content-type").starts_with("application/json"))
                 return web::api::error(web::status::bad_request, "Content-Type: application/json required");
             if (req.raw_body.empty())
                 return web::api::error(web::status::bad_request, "request body required");
@@ -1686,7 +1686,7 @@ void setup(std::vector<web::Route>& out) {
         r.ws = [](const web::Request& req, web::ws::Conn& conn) {
             auto& ctx = web::Context::current();
             web::State<Cart> state_Cart;
-            if (auto c = req.cookies.get("_cw_Cart"); !c.empty())
+            if (auto c = req.cookies.get_view("_cw_Cart"); !c.empty())
                 state_Cart.data = web::states::unpack_Cart(c);
             ctx.states[typeid(Cart)] = state_Cart;
             route_ws_echo::render_ws(req, state_Cart, conn);
@@ -1707,11 +1707,11 @@ void setup(std::vector<web::Route>& out) {
         r.get = [](const web::Request& req) -> web::Response {
             auto& ctx = web::Context::current();
             web::Flash<Notice> state_Notice;
-            if (auto c = req.cookies.get("_cw_Notice"); !c.empty())
+            if (auto c = req.cookies.get_view("_cw_Notice"); !c.empty())
                 state_Notice.data = web::states::unpack_Notice(c);
             ctx.states[typeid(Notice)] = state_Notice;
             web::State<Cart> state_Cart;
-            if (auto c = req.cookies.get("_cw_Cart"); !c.empty())
+            if (auto c = req.cookies.get_view("_cw_Cart"); !c.empty())
                 state_Cart.data = web::states::unpack_Cart(c);
             ctx.states[typeid(Cart)] = state_Cart;
             auto resp = web::to_response(route_items__id__edit_form::render_get(req, state_Notice, state_Cart));
@@ -1721,15 +1721,17 @@ void setup(std::vector<web::Route>& out) {
         r.async_post = [](const web::Request& req) -> web::Task<web::Response> {
             auto& ctx = web::Context::current();
             web::Flash<Notice> state_Notice;
-            if (auto c = req.cookies.get("_cw_Notice"); !c.empty())
+            if (auto c = req.cookies.get_view("_cw_Notice"); !c.empty())
                 state_Notice.data = web::states::unpack_Notice(c);
             ctx.states[typeid(Notice)] = state_Notice;
-            return route_items__id__edit_form::render_post(req, state_Notice);
+            auto resp = co_await route_items__id__edit_form::render_post(req, state_Notice);
+            if (!req.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
+            co_return resp;
         };
         r.sse = [](const web::Request& req, web::SSEWriter& sse) {
             auto& ctx = web::Context::current();
             web::Flash<Notice> state_Notice;
-            if (auto c = req.cookies.get("_cw_Notice"); !c.empty())
+            if (auto c = req.cookies.get_view("_cw_Notice"); !c.empty())
                 state_Notice.data = web::states::unpack_Notice(c);
             ctx.states[typeid(Notice)] = state_Notice;
             route_items__id__edit_form::render_sse(req, state_Notice, sse);

@@ -59,6 +59,14 @@ auto gen_htmx(const Ctx& ctx) -> int {
         }
     }
 
+    const bool valid_version = !version.empty() && !version.contains("..") &&
+                               std::ranges::all_of(version, [](char c) -> bool {
+                                   const auto u = static_cast<unsigned char>(c);
+                                   return std::isalnum(u) != 0 || c == '.' || c == '-' || c == '_';
+                               });
+    if (!valid_version) {
+        throw GenError("gen_htmx: invalid htmx version '" + version + "'");
+    }
     const fs::path vendor_file = ctx.framework / "vendor" / "htmx" / version / "htmx.min.js";
     if (!file_exists(vendor_file)) {
         throw GenError("gen_htmx: htmx " + version + " not vendored — run: scripts/vendor_htmx.sh");

@@ -430,6 +430,9 @@ auto join(const std::vector<std::string>& parts, std::string_view sep) -> std::s
 }
 
 auto replace_all(std::string s, std::string_view from, std::string_view to) -> std::string {
+    if (from.empty()) {
+        return s;
+    }
     for (size_t at = s.find(from); at != std::string::npos; at = s.find(from, at + to.size())) {
         s.replace(at, from.size(), to);
     }

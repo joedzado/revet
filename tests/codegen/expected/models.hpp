@@ -39,6 +39,14 @@ template<typename C> long long col_llong(const C& c, std::size_t i) {
     if (const auto v = c.integer(i)) return *v;
     return std::stoll(std::string(c.text(i)));
 }
+template<typename C> unsigned long long col_ullong(const C& c, std::size_t i) {
+    if (const auto v = c.integer(i); v && *v >= 0) return static_cast<unsigned long long>(*v);
+    return std::stoull(std::string(c.text(i)));
+}
+template<typename C> float col_float(const C& c, std::size_t i) {
+    if (const auto v = c.real(i)) return static_cast<float>(*v);
+    return std::stof(std::string(c.text(i)));
+}
 template<typename C> double col_double(const C& c, std::size_t i) {
     if (const auto v = c.real(i)) return *v;
     return std::stod(std::string(c.text(i)));
@@ -46,7 +54,7 @@ template<typename C> double col_double(const C& c, std::size_t i) {
 template<typename C> bool col_bool(const C& c, std::size_t i) {
     if (const auto v = c.integer(i)) return *v == 1;
     const auto t = c.text(i);
-    return t == "1" || t == "true";
+    return t == "1" || t == "true" || t == "t";
 }
 
 template<typename T>

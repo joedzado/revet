@@ -169,6 +169,7 @@ auto gen_i18n(const Ctx& ctx) -> int;
 auto gen_htmx(const Ctx& ctx) -> int;
 auto gen_optimistic(const Ctx& ctx) -> int;
 auto gen_scripts(const Ctx& ctx) -> int;
+auto gen_scripts_and_routes(const Ctx& ctx) -> std::vector<std::pair<std::string, std::string>>;
 auto gen_server(const Ctx& ctx) -> int;
 // (url, identifier) for each app/scripts/*.js; used by gen_routes.
 auto app_script_routes(const Ctx& ctx) -> std::vector<std::pair<std::string, std::string>>;

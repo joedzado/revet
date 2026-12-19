@@ -239,19 +239,39 @@ void tee_server_log(int fd, const fs::path& log_path) {
     revet::background::spawn([fd, log_path](const std::stop_token&) -> void {
         std::ofstream log(log_path, std::ios::binary | std::ios::trunc);
         std::string pending;
+        const bool tty_err = isatty(STDERR_FILENO) != 0;
         std::array<char, 4096> buf{};
         const auto emit = [&](std::string_view line) -> void {
             log << line << std::flush;
-            std::string out = "\r\033[K" + std::string(line);
+            std::string out = tty_err ? ("\r\033[K" + std::string(line)) : std::string(line);
             (void)std::fflush(stdout);
-            (void)!write(STDERR_FILENO, out.data(), out.size());
+            size_t off = 0;
+            while (off < out.size()) {
+                const ssize_t w = write(STDERR_FILENO, out.data() + off, out.size() - off);
+                if (w < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (w <= 0) {
+                    break;
+                }
+                off += static_cast<size_t>(w);
+            }
         };
+        constexpr size_t kMaxPending = 16384;
         ssize_t got = 0;
         while ((got = read(fd, buf.data(), buf.size())) > 0 || (got < 0 && errno == EINTR)) {
             pending.append(buf.data(), static_cast<size_t>(std::max<ssize_t>(got, 0)));
-            for (size_t nl = pending.find('\n'); nl != std::string::npos; nl = pending.find('\n')) {
-                emit(std::string_view(pending).substr(0, nl + 1));
-                pending.erase(0, nl + 1);
+            size_t pos = 0;
+            for (size_t nl = pending.find('\n', pos); nl != std::string::npos; nl = pending.find('\n', pos)) {
+                emit(std::string_view(pending).substr(pos, nl - pos + 1));
+                pos = nl + 1;
+            }
+            if (pos > 0) {
+                pending.erase(0, pos);
+            }
+            if (pending.size() >= kMaxPending) {
+                emit(pending);
+                pending.clear();
             }
         }
         if (!pending.empty()) {
@@ -464,7 +484,10 @@ auto cmd_dev(const DevOptions& o) -> int {
         } else if (key == 'd') {
             const pid_t pid = server().pid;
             if (server_running()) {
+                // Ignore SIGINT in parent while lldb owns the terminal so Ctrl-C interrupts the debuggee.
+                std::signal(SIGINT, SIG_IGN);
                 run_inherit({"lldb", "-p", std::to_string(pid)});
+                std::signal(SIGINT, on_signal);
                 clear_screen();
                 header();
                 print_flags(o);

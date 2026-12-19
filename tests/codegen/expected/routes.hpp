@@ -41,5 +41,5 @@ namespace urls {
 }
 
 namespace revet {
-inline constexpr std::string_view version = "unknown";
+inline constexpr std::string_view version = "0.4.1";
 } // namespace revet

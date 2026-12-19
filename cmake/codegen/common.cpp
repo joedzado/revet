@@ -17,8 +17,12 @@ auto read_text(const fs::path& p) -> std::string {
     }
     std::ostringstream ss;
     ss << in.rdbuf();
+    std::string s = ss.str();
     // Universal newlines: \r\n and \r are read as \n.
-    return replace_all<R"RE(\r\n?)RE">(ss.str(), "\n");
+    if (s.contains('\r')) {
+        return replace_all<R"RE(\r\n?)RE">(s, "\n");
+    }
+    return s;
 }
 
 auto file_exists(const fs::path& p) -> bool {
@@ -164,7 +168,12 @@ auto join(const Lines& parts, std::string_view sep) -> std::string {
 }
 
 auto splitlines(std::string_view s) -> Lines {
-    std::string text = replace_all<R"RE(\r\n?)RE">(s, "\n");
+    std::string owned;
+    std::string_view text = s;
+    if (s.contains('\r')) {
+        owned = replace_all<R"RE(\r\n?)RE">(s, "\n");
+        text = owned;
+    }
     if (text.empty()) {
         return {};
     }
@@ -205,34 +214,43 @@ auto split_args(std::string_view s) -> Lines {
 }
 
 auto escape_str(std::string_view s) -> std::string {
-    auto escaped = [](const char& c) -> std::string_view {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (const char c : s) {
         switch (c) {
             case '\\':
-                return "\\\\";
+                out.append("\\\\");
+                break;
             case '"':
-                return "\\\"";
+                out.append("\\\"");
+                break;
             case '\r':
-                return "\\r";
+                out.append("\\r");
+                break;
             case '\n':
-                return "\\n";
+                out.append("\\n");
+                break;
             default:
-                return {&c, 1};
+                out.push_back(c);
+                break;
         }
-    };
-    return s | std::views::transform(escaped) | std::views::join | std::ranges::to<std::string>();
+    }
+    return out;
 }
 
 auto escape_quotes(std::string_view s) -> std::string {
-    auto escaped = [](const char& c) -> std::string_view {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (const char c : s) {
         if (c == '\\') {
-            return "\\\\";
+            out.append("\\\\");
+        } else if (c == '"') {
+            out.append("\\\"");
+        } else {
+            out.push_back(c);
         }
-        if (c == '"') {
-            return "\\\"";
-        }
-        return {&c, 1};
-    };
-    return s | std::views::transform(escaped) | std::views::join | std::ranges::to<std::string>();
+    }
+    return out;
 }
 
 auto collapse_ws(std::string_view s) -> std::string {

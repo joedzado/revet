@@ -219,7 +219,12 @@ auto gen_uploads(const Ctx& ctx) -> int {
     for (const auto& b : dirs) {
         for (const auto& [rel, mode] :
              std::vector<std::pair<std::string, mode_t>>{{b.incoming, 0700}, {b.validated, 0750}}) {
-            const fs::path p = ctx.proj / rel;
+            const fs::path rp(rel);
+            if (rp.empty() || rp.is_absolute() ||
+                std::ranges::any_of(rp, [](const fs::path& part) -> bool { return part == ".."; })) {
+                throw GenError("gen_uploads: upload path '" + rel + "' must be relative inside project");
+            }
+            const fs::path p = ctx.proj / rp;
             fs::create_directories(p);
             ::chmod(p.c_str(), mode);
         }

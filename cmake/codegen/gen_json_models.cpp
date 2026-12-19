@@ -128,7 +128,7 @@ auto row_expr(const std::string& ftype, const std::string& cell) -> std::string 
         return cell;
     }
     if (ftype == "bool") {
-        return cat("(", cell, " == \"1\" || ", cell, " == \"true\")");
+        return cat("(", cell, " == \"1\" || ", cell, " == \"true\" || ", cell, " == \"t\")");
     }
     if (ftype == "float") {
         return cat("std::stof(", cell, ")");
@@ -139,9 +139,11 @@ auto row_expr(const std::string& ftype, const std::string& cell) -> std::string 
     if (ftype == "int" || ftype == "int32_t" || ftype == "uint32_t" || ftype == "short") {
         return cat("static_cast<", ftype, ">(std::stol(", cell, "))");
     }
-    if (ftype == "int64_t" || ftype == "long" || ftype == "long long" || ftype == "uint64_t" || ftype == "size_t" ||
-        ftype == "std::size_t") {
+    if (ftype == "int64_t" || ftype == "long" || ftype == "long long") {
         return cat("static_cast<", ftype, ">(std::stoll(", cell, "))");
+    }
+    if (ftype == "uint64_t" || ftype == "size_t" || ftype == "std::size_t") {
+        return cat("static_cast<", ftype, ">(std::stoull(", cell, "))");
     }
     if (is_optional(ftype)) {
         const std::string inner = inner_type(ftype);
@@ -164,7 +166,7 @@ auto column_expr(const std::string& ftype, const std::string& idx) -> std::strin
         return cat("detail::col_bool(c, ", idx, ")");
     }
     if (ftype == "float") {
-        return cat("std::stof(std::string(", text, "))");
+        return cat("detail::col_float(c, ", idx, ")");
     }
     if (ftype == "double") {
         return cat("detail::col_double(c, ", idx, ")");
@@ -172,9 +174,11 @@ auto column_expr(const std::string& ftype, const std::string& idx) -> std::strin
     if (ftype == "int" || ftype == "int32_t" || ftype == "uint32_t" || ftype == "short") {
         return cat("static_cast<", ftype, ">(detail::col_long(c, ", idx, "))");
     }
-    if (ftype == "int64_t" || ftype == "long" || ftype == "long long" || ftype == "uint64_t" || ftype == "size_t" ||
-        ftype == "std::size_t") {
+    if (ftype == "int64_t" || ftype == "long" || ftype == "long long") {
         return cat("static_cast<", ftype, ">(detail::col_llong(c, ", idx, "))");
+    }
+    if (ftype == "uint64_t" || ftype == "size_t" || ftype == "std::size_t") {
+        return cat("static_cast<", ftype, ">(detail::col_ullong(c, ", idx, "))");
     }
     if (is_optional(ftype)) {
         const std::string inner = inner_type(ftype);

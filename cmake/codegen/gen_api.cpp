@@ -32,7 +32,7 @@ auto split_top_commas(const std::string& s) -> Lines {
 }
 
 auto parse_params(const std::string& s) -> std::vector<Param> {
-    constexpr auto param = ctre::match<R"RE(\s*(?:const\s+)?([\w:<>,\s]+?)\s+(\w+)\s*(?:=\s*([^\n]+?))?\s*)RE">;
+    constexpr auto param = ctre::match<R"RE(\s*((?:const\s+)?[\w:<>,\s&*]+?)\s+(\w+)\s*(?:=\s*([^\n]+?))?\s*)RE">;
     return split_top_commas(s) |
            std::views::filter([&](const std::string& raw) -> bool { return static_cast<bool>(param(raw)); }) |
            std::views::transform([&](const std::string& raw) -> Param {
@@ -152,7 +152,7 @@ auto scan_file(const fs::path& path) -> std::vector<External> {
 
 auto to_string_expr(const std::string& ptype, const std::string& name) -> std::string {
     if (lower(ptype).contains("string")) {
-        return cat("std::string(", name, ")");
+        return cat("sanitize::url_encode(", name, ")");
     }
     return cat("std::to_string(", name, ")");
 }
@@ -217,7 +217,8 @@ auto gen_api(const Ctx& ctx) -> int {
                    std::ranges::to<std::vector<External>>();
 
     Lines lines = file_header({"#include <coroutine>", "#include <revet/task.hpp>", "#include <revet/http.hpp>",
-                               "#include <revet/json.hpp>", "#include \"models.hpp\"", "#include <string>"});
+                               "#include <revet/json.hpp>", "#include <revet/sanitize.hpp>", "#include \"models.hpp\"",
+                               "#include <string>"});
     std::ranges::transform(glob(apis_dir, ".hpp"), std::back_inserter(lines),
                            [&](const fs::path& hpp) -> std::string { return rel_include(hpp, ctx.proj); });
     lines.emplace_back("");

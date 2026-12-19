@@ -13,7 +13,7 @@ namespace revet::codegen {
 namespace {
 
 auto is_str_type(const std::string& t) -> bool {
-    return t == "std::string" || t == "std::string_view";
+    return t == "std::string";
 }
 
 auto is_num_type(const std::string& t) -> bool {
@@ -43,15 +43,16 @@ auto pack_field(const std::string& ft, const std::string& fn) -> std::string {
 
 auto unpack_field(const std::string& ft, const std::string& fn) -> std::string {
     if (is_str_type(ft)) {
-        return cat("    if (p + 4 <= end) { uint32_t len; memcpy(&len, p, 4); p += 4; if (p + len <= end) { out.", fn,
-                   " = std::string(p, len); p += len; } }");
+        return cat("    if (static_cast<std::size_t>(end - p) >= 4) { uint32_t len; memcpy(&len, p, 4); p += 4; "
+                   "if (static_cast<std::size_t>(end - p) >= len) { out.",
+                   fn, " = std::string(p, len); p += len; } }");
     }
     if (is_num_type(ft)) {
-        return cat("    if (p + sizeof(out.", fn, ") <= end) { memcpy(&out.", fn, ", p, sizeof(out.", fn,
-                   ")); p += sizeof(out.", fn, "); }");
+        return cat("    if (static_cast<std::size_t>(end - p) >= sizeof(out.", fn, ")) { memcpy(&out.", fn,
+                   ", p, sizeof(out.", fn, ")); p += sizeof(out.", fn, "); }");
     }
     if (ft == "bool") {
-        return cat("    if (p + 1 <= end) { memcpy(&out.", fn, ", p, 1); p += 1; }");
+        return cat("    if (static_cast<std::size_t>(end - p) >= 1) { out.", fn, " = (*p != 0); p += 1; }");
     }
     return "";
 }
@@ -125,7 +126,7 @@ auto gen_states(const Ctx& ctx) -> int {
     if (file_exists(models_site)) {
         hpp.push_back(rel_include(models_site, ctx.proj));
     }
-    append(hpp, {"#include <string>", "#include <cstring>", "", "namespace web::states {", "",
+    append(hpp, {"#include <cstdint>", "#include <string>", "#include <cstring>", "", "namespace web::states {", "",
                  "template<typename T> struct Traits;", "template<typename T> std::string pack(const T& val);",
                  "template<typename T> T unpack(std::string_view);",
                  "template<typename T> std::string pack_plain(const T& val);",

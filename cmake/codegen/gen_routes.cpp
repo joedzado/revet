@@ -21,6 +21,7 @@ struct Entry {
     std::string route;
     std::string ns;
     fs::path file;
+    std::string src;
 };
 
 // rel is relative to app/routes.
@@ -122,7 +123,7 @@ auto handler_args(const std::vector<std::string>& state_vars, const std::string&
 void emit_state_loading(Lines& out, const StateInfo& info) {
     for (const auto& [mode, type, var] : info.flashes) {
         out.push_back(cat("            web::", mode, "<", type, "> ", var, ";"));
-        out.push_back(cat("            if (auto c = req.cookies.get(\"_cw_", type, "\"); !c.empty())"));
+        out.push_back(cat("            if (auto c = req.cookies.get_view(\"_cw_", type, "\"); !c.empty())"));
         out.push_back(cat("                ", var, ".data = web::states::unpack_", type, "(c);"));
         out.push_back(cat("            ctx.states[typeid(", type, ")] = ", var, ";"));
     }
@@ -174,7 +175,7 @@ void emit_api_handler(Lines& out, const std::string& ns, const std::string& meth
     const std::string fn = cat("route_", ns, "::render_", method);
     if (!d.param_type.empty()) {
         out.emplace_back(
-            R"(            if (!std::string_view(req.headers.get("content-type")).starts_with("application/json")))");
+            R"(            if (!req.headers.get_view("content-type").starts_with("application/json")))");
         out.push_back(cat("                ", ret,
                           " web::api::error(web::status::bad_request, \"Content-Type: application/json required\");"));
         out.emplace_back("            if (req.raw_body.empty())");
@@ -312,7 +313,7 @@ auto gen_routes(const Ctx& ctx) -> int {
     // routes.cpp includes these asset headers, so they must exist first.
     gen_htmx(ctx);
     gen_optimistic(ctx);
-    gen_scripts(ctx); // scripts.hpp, listed as a Routes output
+    const auto script_routes = gen_scripts_and_routes(ctx); // scripts.hpp, listed as a Routes output
 
     fs::path site = ctx.proj / "app" / "routes";
     const fs::path models_dir = ctx.proj / "models";
@@ -328,9 +329,18 @@ auto gen_routes(const Ctx& ctx) -> int {
     // Entries: sorted paths, then static routes before parameterized ones (stable).
     auto entries = glob(site, ".cpp", true) | std::views::transform([&](const fs::path& f) -> Entry {
                        auto [route, ns] = route_and_ns(fs::relative(f, site));
-                       return {.route = route, .ns = ns, .file = f};
+                       return {.route = std::move(route), .ns = std::move(ns), .file = f, .src = read_text(f)};
                    }) |
                    std::ranges::to<std::vector<Entry>>();
+    {
+        std::map<std::string, fs::path> seen_ns;
+        for (const auto& e : entries) {
+            if (const auto [it, inserted] = seen_ns.emplace(e.ns, e.file); !inserted) {
+                throw GenError("gen_routes: route namespace collision '" + e.ns + "' between " +
+                               it->second.string() + " and " + e.file.string());
+            }
+        }
+    }
     std::ranges::stable_sort(entries, [](const Entry& a, const Entry& b) -> bool {
         const int ka = a.route.contains(':') ? 1 : 0;
         const int kb = b.route.contains(':') ? 1 : 0;
@@ -380,8 +390,9 @@ auto gen_routes(const Ctx& ctx) -> int {
 
     // ── site bodies: includes hoisted, the rest kept (ordered map by namespace) ──
     std::vector<std::pair<std::string, std::string>> site_contents;
+    site_contents.reserve(entries.size());
     for (const auto& e : entries) {
-        Lines lines = splitlines(read_text(e.file));
+        Lines lines = splitlines(e.src);
         auto is_include = [](const std::string& line) -> bool { return strip(line).starts_with("#include"); };
         // Hoisted, except headers routes.cpp already has.
         auto hoisted = [](const std::string& inc) -> bool {
@@ -393,12 +404,7 @@ auto gen_routes(const Ctx& ctx) -> int {
                               std::views::filter(hoisted),
                           std::inserter(global_includes, global_includes.end()));
         std::string body = join(lines | std::views::filter(std::not_fn(is_include)) | std::ranges::to<Lines>(), "\n");
-        if (const auto it = std::ranges::find(site_contents, e.ns, &std::pair<std::string, std::string>::first);
-            it != site_contents.end()) {
-            it->second = body;
-        } else {
-            site_contents.emplace_back(e.ns, body);
-        }
+        site_contents.emplace_back(e.ns, std::move(body));
     }
 
     // ── state toggles: [[revet::toggle("/route", default)]] bool name ──
@@ -415,7 +421,7 @@ auto gen_routes(const Ctx& ctx) -> int {
     });
 
     // ── routes.hpp ──
-    const fs::path version_file = ctx.proj.parent_path() / "VERSION";
+    const fs::path version_file = ctx.framework / "VERSION";
     std::string version_str = "unknown";
     if (file_exists(version_file)) {
         const std::string raw = strip(read_text(version_file));
@@ -460,11 +466,11 @@ auto gen_routes(const Ctx& ctx) -> int {
     std::ranges::transform(framework_assets, std::back_inserter(cpp), emit(static_asset_t, "path", "symbol"));
     // App scripts (app/scripts/*.js): the URL carries a content hash, so they can be cached for good.
     const std::string app_script_t = tmpl(ctx, "routes_app_script.tmpl");
-    std::ranges::transform(app_script_routes(ctx), std::back_inserter(cpp), emit(app_script_t, "path", "symbol"));
+    std::ranges::transform(script_routes, std::back_inserter(cpp), emit(app_script_t, "path", "symbol"));
     std::ranges::transform(toggle_routes, std::back_inserter(cpp), emit(toggle_handler_t, "path", "name"));
 
     for (const auto& e : entries) {
-        std::string src = read_text(e.file);
+        const std::string& src = e.src;
         const bool is_api = starts_with(e.route, "/api/") || e.route == "/api";
         cpp.emplace_back("    {");
         cpp.push_back(cat("        web::Route r; r.path = \"", e.route, "\";"));
@@ -496,8 +502,23 @@ auto gen_routes(const Ctx& ctx) -> int {
                     cpp.emplace_back("            auto& ctx = web::Context::current();");
                 }
                 emit_state_loading(cpp, st);
-                cpp.push_back(
-                    cat("            return route_", e.ns, "::", func, "(", handler_args(st.state_vars), ");"));
+                const bool has_flash = std::ranges::any_of(
+                    st.flashes, [](const auto& f) -> bool { return std::get<0>(f) == "Flash"; });
+                if (has_flash) {
+                    cpp.push_back(cat("            auto resp = co_await route_", e.ns, "::", func, "(",
+                                      handler_args(st.state_vars), ");"));
+                    std::ranges::transform(
+                        st.flashes | std::views::filter([](const auto& f) -> bool { return std::get<0>(f) == "Flash"; }),
+                        std::back_inserter(cpp), [](const auto& f) -> std::string {
+                            const auto& type = std::get<1>(f);
+                            return cat("            if (!req.cookies.get_view(\"_cw_", type,
+                                       R"(").empty()) resp.cookies["_cw_)", type, R"("] = "";)");
+                        });
+                    cpp.emplace_back("            co_return resp;");
+                } else {
+                    cpp.push_back(
+                        cat("            return route_", e.ns, "::", func, "(", handler_args(st.state_vars), ");"));
+                }
                 cpp.emplace_back("        };");
             } else {
                 cpp.push_back(cat("        r.", field, " = [](const web::Request& req) -> web::Response {"));
