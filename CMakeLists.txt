@@ -252,6 +252,12 @@ if(BUILD_BENCHMARKS)
     target_link_libraries(revet_perf PRIVATE revet_core revet_sqlite)
     target_compile_options(revet_perf PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
     target_compile_definitions(revet_perf PRIVATE REVET_PERF_DEFAULT_DIR="${CMAKE_BINARY_DIR}/perf" REVET_DB_SQLITE)
+    # Postgres cases run only with libpq here and REVET_TEST_PG_URL set at run time.
+    if(REVET_TEST_PQ_LIB AND REVET_TEST_PQ_INCLUDE)
+        target_compile_definitions(revet_perf PRIVATE REVET_DB_POSTGRES)
+        target_include_directories(revet_perf SYSTEM PRIVATE ${REVET_TEST_PQ_INCLUDE})
+        target_link_libraries(revet_perf PRIVATE ${REVET_TEST_PQ_LIB})
+    endif()
 
     # Concurrent load, invariant checks and kill-and-reopen rounds against the linked engine
     # (scripts/sqlite_ab.sh builds and runs it once per engine).
