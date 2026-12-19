@@ -201,16 +201,3 @@ a.divide(b, 4);                                       // result scale is explici
 ```
 
 Scale follows Postgres: `+` and `-` take the larger scale, `*` adds them. A result that does not fit throws `DecimalError`.
-
-## Rails encrypted columns (`<revet/rails_encryption.hpp>` namespace `rails`)
-
-Reads and writes `ActiveRecord::Encryption` columns with the default scheme. Needs hardware AES, so the constructor throws on a Raspberry Pi 4 or older.
-
-```cpp
-const rails::Encryption enc({primary_key, deterministic_key, key_derivation_salt});
-auto url = enc.decrypt(stored, rails::Scheme::Deterministic); // encrypts :x, deterministic: true
-auto raw = enc.decrypt(stored, rails::Scheme::Primary);       // encrypts :x
-auto out = enc.encrypt(raw, rails::Scheme::Primary);
-```
-
-Errors never contain plaintext, ciphertext or keys. Envelope encryption and key references are not supported.
