@@ -88,6 +88,23 @@ TEST_CASE("form::Field uses CSS classes and ARIA error linkage", "[modern-web]")
     CHECK(node.str.contains(R"(aria-describedby="email-error")"));
     CHECK(node.str.contains(R"(id="email-error")"));
     CHECK(node.str.contains(R"(role="alert")"));
+
+    // Special char in field name must not be double-escaped in err_id.
+    f.name = "a&b";
+    const auto escaped_node = html::Node(f);
+    CHECK(escaped_node.str.contains(R"(id="a&amp;b-error")"));
+    CHECK_FALSE(escaped_node.str.contains("&amp;amp;"));
+}
+
+TEST_CASE("speculation_rules_prefetch JSON-escapes eagerness and falls back to csp_nonce", "[modern-web]") {
+    html::detail::csp_nonce() = "test-nonce-123";
+    const auto sr = html::speculation_rules_prefetch(R"(moderate"})");
+    const auto head = html::standard_head({.title = "T", .theme_restore = true, .htmx = false});
+    html::detail::csp_nonce().clear();
+    CHECK(sr.str.contains(R"(nonce="test-nonce-123")"));
+    CHECK_FALSE(sr.str.contains("&quot;"));
+    CHECK(sr.str.contains(R"("eagerness":"moderate")"));
+    CHECK(head.str.contains(R"(<script nonce="test-nonce-123">)"));
 }
 
 TEST_CASE("web::security middleware sets default headers and optional nonce CSP", "[modern-web]") {

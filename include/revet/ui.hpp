@@ -187,22 +187,18 @@ struct tab_item {
 
 inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items) -> html::Node {
     const auto safe_base = detail::sanitize_css_ident(base_id);
+    std::vector<std::string> safe_ids;
+    safe_ids.reserve(items.size());
     std::size_t est = 128;
     for (const auto& item : items) {
-        est += 220 + (safe_base.size() * 4) + (item.id.size() * 4) + item.label.size() + item.content.str.size();
+        auto sid = detail::sanitize_css_ident(item.id);
+        est += 220 + (safe_base.size() * 4) + (sid.size() * 4) + item.label.size() + item.content.str.size();
+        safe_ids.push_back(std::move(sid));
     }
     html::Buf b(est);
-    std::string safe_item;
-    safe_item.reserve(32);
 
     b.raw("<style>");
-    for (const auto& item : items) {
-        safe_item.clear();
-        for (const char c : item.id) {
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-                safe_item.push_back(c);
-            }
-        }
+    for (const auto& safe_item : safe_ids) {
         b.raw("body:has(#")
             .raw(safe_base)
             .raw("-")
@@ -214,14 +210,9 @@ inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items
             .raw("{display:block}");
     }
     b.raw("</style><div class=\"ui-tab-wrap\"><div role=\"tablist\" class=\"ui-tab-nav\">");
-    bool first = true;
+    std::size_t idx = 0;
     for (const auto& item : items) {
-        safe_item.clear();
-        for (const char c : item.id) {
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-                safe_item.push_back(c);
-            }
-        }
+        const auto& safe_item = safe_ids[idx];
         b.raw("<input type=\"radio\" name=\"")
             .raw(safe_base)
             .raw("\" id=\"")
@@ -229,9 +220,8 @@ inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items
             .raw("-")
             .raw(safe_item)
             .raw("\" class=\"ui-tab-radio\"");
-        if (first) {
+        if (idx == 0) {
             b.raw(" checked");
-            first = false;
         }
         b.raw("><label for=\"")
             .raw(safe_base)
@@ -240,15 +230,12 @@ inline auto tabs(std::string_view base_id, std::initializer_list<tab_item> items
             .raw("\" class=\"ui-tab-label\">")
             .text(item.label)
             .raw("</label>");
+        ++idx;
     }
     b.raw("</div>");
+    idx = 0;
     for (const auto& item : items) {
-        safe_item.clear();
-        for (const char c : item.id) {
-            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-                safe_item.push_back(c);
-            }
-        }
+        const auto& safe_item = safe_ids[idx++];
         b.raw("<div id=\"uitabp-")
             .raw(safe_base)
             .raw("-")
@@ -338,7 +325,11 @@ inline auto scroll_pin(html::Node content) -> html::Node {
 // ui::sidebar("id", sidebar_node, main_node)
 
 inline auto sidebar(std::string_view id, html::Node sidebar_content, html::Node main_content) -> html::Node {
-    const auto fid = std::format("uisb-{}", id);
+    const auto safe_id = detail::sanitize_css_ident(id);
+    std::string fid;
+    fid.reserve(5 + safe_id.size());
+    fid.append("uisb-");
+    fid.append(safe_id);
     return html::div{
         detail::cls("ui-sb-root"),
         html::input{html::attr.type("checkbox"), html::attr.id(fid), detail::cls("ui-sb-cb")},
@@ -454,24 +445,25 @@ inline auto select_on_focus() -> html::Node {
 // Use with hx-trigger="debounced" for HTMX live search without spamming requests.
 inline auto debounce(int ms = 300) -> html::Node {
     html::detail::ui_js_registry().emplace(
-        "debounce", "const _cw_db=new Map();"
+        "debounce", "{const _cw_db=new WeakMap();"
                     "document.addEventListener('input',e=>{"
                     "const t=e.target;if(!('debounceMs'in t.dataset))return;"
                     "clearTimeout(_cw_db.get(t));"
                     "_cw_db.set(t,setTimeout(()=>t.dispatchEvent(new Event('debounced',{bubbles:true})),"
-                    "+(t.dataset.debounceMs||300)))});");
+                    "+(t.dataset.debounceMs||300)))})}");
     return html::attr.data("debounce-ms", std::format("{}", ms));
 }
 
 // Element is clicked when key combo fires (skipped when focus is in an input).
 // Combo format: "cmd+k", "ctrl+shift+p", "escape", etc.
 inline auto kbd(std::string_view combo) -> html::Node {
-    html::detail::ui_js_registry().emplace("kbd", "document.addEventListener('keydown',e=>{"
-                                                  "if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName))return;"
-                                                  "const k=(e.metaKey?'cmd+':e.ctrlKey?'ctrl+':e.altKey?'alt+':'')"
-                                                  "+(e.shiftKey?'shift+':'')+e.key.toLowerCase();"
-                                                  "document.querySelectorAll('[data-kbd]').forEach(el=>{"
-                                                  "if(el.dataset.kbd===k){e.preventDefault();el.click()}})});");
+    html::detail::ui_js_registry().emplace(
+        "kbd", "document.addEventListener('keydown',e=>{"
+               "if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||e.target.isContentEditable)return;"
+               "const k=(e.metaKey?'cmd+':'')+(e.ctrlKey?'ctrl+':'')+(e.altKey?'alt+':'')"
+               "+(e.shiftKey?'shift+':'')+e.key.toLowerCase();"
+               "document.querySelectorAll('[data-kbd]').forEach(el=>{"
+               "if(el.dataset.kbd===k){e.preventDefault();el.click()}})});");
     return html::attr.data("kbd", combo);
 }
 
@@ -504,12 +496,13 @@ inline auto scroll_to_top() -> html::Node {
 // html::button{ui::js::geolocate("#coords"), "Use my location"}
 // html::input{html::attr.id("coords"), ...}
 inline auto geolocate(std::string_view target_selector) -> html::Node {
-    html::detail::ui_js_registry().emplace("geolocate", "document.addEventListener('click',e=>{"
-                                                        "const t=e.target.closest('[data-geolocate]');if(!t)return;"
-                                                        "navigator.geolocation.getCurrentPosition(p=>{"
-                                                        "const el=document.querySelector(t.dataset.geoTarget);"
-                                                        "if(el)el.value=p.coords.latitude+','+p.coords.longitude},"
-                                                        "{enableHighAccuracy:true})});");
+    html::detail::ui_js_registry().emplace(
+        "geolocate", "document.addEventListener('click',e=>{"
+                     "const t=e.target.closest('[data-geolocate]');if(!t||!navigator.geolocation)return;"
+                     "navigator.geolocation.getCurrentPosition(p=>{"
+                     "let el=null;try{el=document.querySelector(t.dataset.geoTarget)}catch{return}"
+                     "if(el)el.value=p.coords.latitude+','+p.coords.longitude},"
+                     "()=>{},{enableHighAccuracy:true})});");
     return html::fragment(html::Node{html::raw_tag{}, " data-geolocate=\"\""},
                           html::attr.data("geo-target", target_selector));
 }
@@ -525,7 +518,7 @@ inline auto fullscreen(std::string_view target = "") -> html::Node {
                       "if(t.dataset.fullscreenTarget){try{el=document.querySelector(t.dataset.fullscreenTarget)}"
                       "catch{return}}"
                       "if(!el)return;"
-                      "document.fullscreenElement?document.exitFullscreen():el.requestFullscreen()});");
+                      "(document.fullscreenElement?document.exitFullscreen():el.requestFullscreen()).catch(()=>{})});");
     return html::fragment(html::Node{html::raw_tag{}, " data-fullscreen=\"\""},
                           target.empty() ? html::Node{} : html::attr.data("fullscreen-target", target));
 }
@@ -536,7 +529,8 @@ inline auto fullscreen(std::string_view target = "") -> html::Node {
 inline auto paste_zone() -> html::Node {
     html::detail::ui_js_registry().emplace(
         "image_paste", "document.addEventListener('paste',e=>{"
-                       "const z=document.querySelector('[data-paste-zone]');if(!z)return;"
+                       "const z=e.target?.closest?.('[data-paste-zone]')||document.querySelector('[data-paste-zone]');"
+                       "if(!z||!e.clipboardData?.files)return;"
                        "const f=[...e.clipboardData.files].find(f=>f.type.startsWith('image/'));"
                        "if(!f)return;"
                        "const inp=z.querySelector('[data-paste-input]')||z.querySelector('input[type=\"file\"]');"
@@ -565,9 +559,9 @@ inline auto text(std::string_view value) -> html::Node {
         "clipboard", "document.addEventListener('click',e=>{"
                      "const el=e.target.closest('[data-copy-text]');if(!el)return;"
                      "navigator.clipboard?.writeText(el.dataset.copyText).then(()=>{"
-                     "if(el._cwPrev===undefined)el._cwPrev=el.textContent;"
+                     "if(el._cwPrev===undefined)el._cwPrev=el.innerHTML;"
                      "el.textContent='Copied!';clearTimeout(el._cwt);"
-                     "el._cwt=setTimeout(()=>{el.textContent=el._cwPrev;el._cwPrev=undefined},1400);"
+                     "el._cwt=setTimeout(()=>{el.innerHTML=el._cwPrev;el._cwPrev=undefined},1400);"
                      "}).catch(()=>{});});");
     return html::attr.data("copy-text", value);
 }

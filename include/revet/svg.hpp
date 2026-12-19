@@ -169,7 +169,9 @@ struct attr_t {
     }
     // viewBox="0 0 w h"
     [[nodiscard]] auto viewbox(double w, double h) const {
-        std::string s = "0 0 ";
+        std::string s;
+        s.reserve(24);
+        s.append("0 0 ");
         html::append_num(s, w);
         s.push_back(' ');
         html::append_num(s, h);

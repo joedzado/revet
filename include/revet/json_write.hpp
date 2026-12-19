@@ -74,7 +74,7 @@ inline void append_quoted(std::string& out, std::string_view s) {
         const std::size_t base = out.size();
         const std::size_t needed = base + (n * 6) + 10;
         if (base > 0 && needed > out.capacity()) {
-            out.reserve(std::max(needed, std::max<std::size_t>(256, out.capacity() * 2)));
+            out.reserve(std::max({needed, std::size_t{256}, out.capacity() * 2}));
         }
         out.resize_and_overwrite(needed, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
             char* dst = buf + base;
@@ -213,8 +213,80 @@ inline void append_quoted(std::string& out, std::string_view s) {
 
     const char* const all = s.data();
     const std::size_t total = s.size();
+
+    // Fast path for clean strings (the common case): avoid 6x worst-case over-allocation and keep
+    // short quoted strings inside libc++'s 22-byte SSO buffer.
+    const auto find_first_special = [](const char* data, std::size_t n) noexcept -> std::size_t {
+        std::size_t i = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        const uint8x16_t v_sp = vdupq_n_u8(0x20);
+        const uint8x16_t v_quot = vdupq_n_u8('"');
+        const uint8x16_t v_bs = vdupq_n_u8('\\');
+        const uint8x16_t v_lt = vdupq_n_u8('<');
+        const auto match16 = [&](uint8x16_t v) noexcept -> uint8x16_t {
+            const uint8x16_t m0 = vorrq_u8(vcltq_u8(v, v_sp), vceqq_u8(v, v_quot));
+            const uint8x16_t m1 = vorrq_u8(vceqq_u8(v, v_bs), vceqq_u8(v, v_lt));
+            return vorrq_u8(m0, m1);
+        };
+        while (i + 32 <= n) {
+            const uint8x16_t m0 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)));
+            const uint8x16_t m1 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i + 16)));
+            if (vmaxvq_u8(vorrq_u8(m0, m1)) != 0) {
+                break;
+            }
+            i += 32;
+        }
+        while (i + 16 <= n) {
+            if (vmaxvq_u8(match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)))) != 0) {
+                break;
+            }
+            i += 16;
+        }
+#endif
+        while (i < n) {
+            const auto u = static_cast<unsigned char>(data[i]);
+            if (u < 0x20U || u == '"' || u == '\\' || u == '<') {
+                return i;
+            }
+            ++i;
+        }
+        return n;
+    };
+
+    const std::size_t first_special = find_first_special(all, total);
+    if (first_special == total) {
+        const std::size_t base = out.size();
+        const std::size_t need = base + total + 2;
+        if (base > 0 && need > out.capacity()) {
+            out.reserve(std::max({need, std::size_t{256}, out.capacity() * 2}));
+        }
+        out.resize_and_overwrite(need, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+            char* dst = buf + base;
+            *dst++ = '"';
+            if (total > 0) {
+                std::memcpy(dst, all, total);
+                dst += total;
+            }
+            *dst++ = '"';
+            return static_cast<size_t>(dst - buf);
+        });
+        return;
+    }
+
     if (total > k_piece) {
         out.reserve(out.size() + total + (total / 8) + 2);
+    }
+    if (first_special > 0) {
+        out.push_back('"');
+        out.append(all, first_special);
+        std::size_t done = first_special;
+        while (done < total) {
+            const std::size_t piece = std::min(k_piece, total - done);
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            append_piece(all + done, piece, false, done + piece == total);
+            done += piece;
+        }
+        return;
     }
     // The first piece always runs, so an empty string still gets its quotes.
     std::size_t done = std::min(k_piece, total);

@@ -303,3 +303,57 @@ TEST_CASE("JSON writer: append_quoted handles >8192 bytes with escapes") {
     REQUIRE(out.contains("\\\""));
     REQUIRE(out.contains("\\n"));
 }
+
+TEST_CASE("JSON wrapper: try_convert(float) rejects values overflowing float", "[json]") {
+    Document doc(R"({"huge": 1e300, "neg": -1e300, "ok": 3.25})");
+    float f = 0.0F;
+    CHECK_FALSE(doc.root().at("huge").try_convert(f));
+    CHECK_FALSE(doc.root().at("neg").try_convert(f));
+    CHECK(doc.root().at("ok").try_convert(f));
+    CHECK(f == 3.25F);
+}
+
+TEST_CASE("JSON writer: clean short string stays compact (no 6x over-allocation)", "[json]") {
+    const std::string q = revet::json::quote("hello");
+    CHECK(q == "\"hello\"");
+    CHECK(q.capacity() <= 22);
+    const std::string clean(500, 'x');
+    const std::string qc = revet::json::quote(clean);
+    CHECK(qc == "\"" + clean + "\"");
+    CHECK(qc.capacity() < clean.size() * 2);
+}
+
+TEST_CASE("JSON wrapper: direct array conversions cover all scalar/string types and reject bad elements", "[json]") {
+    Document doc(R"({
+        "i32": [-1, 0, 42],
+        "i64": [-9000000000, 9000000000],
+        "u32": [0, 4294967295],
+        "u64": [0, 18446744073709551615],
+        "f": [1.5, -2.5],
+        "d": [1.25, 2.5],
+        "b": [true, false, true],
+        "s": ["alpha", "beta"],
+        "bad_i32": [1, 9000000000],
+        "bad_f": [1.0, 1e300]
+    })");
+    const auto i32 = static_cast<std::vector<int32_t>>(doc.root().at("i32"));
+    const auto i64 = static_cast<std::vector<int64_t>>(doc.root().at("i64"));
+    const auto u32 = static_cast<std::vector<uint32_t>>(doc.root().at("u32"));
+    const auto u64 = static_cast<std::vector<uint64_t>>(doc.root().at("u64"));
+    const auto f = static_cast<std::vector<float>>(doc.root().at("f"));
+    const auto d = static_cast<std::vector<double>>(doc.root().at("d"));
+    const auto b = static_cast<std::vector<bool>>(doc.root().at("b"));
+    const auto s = static_cast<std::vector<std::string>>(doc.root().at("s"));
+    const auto sv = static_cast<std::vector<std::string_view>>(doc.root().at("s"));
+    REQUIRE(i32 == std::vector<int32_t>{-1, 0, 42});
+    REQUIRE(i64 == std::vector<int64_t>{-9000000000LL, 9000000000LL});
+    REQUIRE(u32 == std::vector<uint32_t>{0U, 4294967295U});
+    REQUIRE(u64 == std::vector<uint64_t>{0ULL, 18446744073709551615ULL});
+    REQUIRE(f == std::vector<float>{1.5F, -2.5F});
+    REQUIRE(d == std::vector<double>{1.25, 2.5});
+    REQUIRE(b == std::vector<bool>{true, false, true});
+    REQUIRE(s == std::vector<std::string>{"alpha", "beta"});
+    REQUIRE(sv == std::vector<std::string_view>{"alpha", "beta"});
+    REQUIRE_THROWS_AS(static_cast<std::vector<int32_t>>(doc.root().at("bad_i32")), ParseError);
+    REQUIRE_THROWS_AS(static_cast<std::vector<float>>(doc.root().at("bad_f")), ParseError);
+}

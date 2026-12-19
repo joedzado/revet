@@ -158,6 +158,16 @@ TEST_CASE("text starting with a space cannot become an attribute", "[html][secur
     CHECK(out == "<td>&#32;onmouseover=alert(1) x</td>");
     CHECK(std::string(html::td{std::string(" .evil")}) == "<td>&#32;.evil</td>");
     CHECK(std::string(html::td{std::string(" #evil")}) == "<td>&#32;#evil</td>");
+    const std::string evil_cls = " .evil";
+    const std::string evil_id = " #evil";
+    const char* runtime_cls = evil_cls.c_str();
+    const char* runtime_id = evil_id.c_str();
+    char mut_buf[] = " .evil";
+    CHECK(std::string(html::td{runtime_cls}) == "<td>&#32;.evil</td>");
+    CHECK(std::string(html::td{runtime_id}) == "<td>&#32;#evil</td>");
+    CHECK(std::string(html::td{mut_buf}) == "<td>&#32;.evil</td>");
+    CHECK(std::string(html::td{" .card", "ok"}) == "<td class=\"card\">ok</td>");
+    CHECK(std::string(html::td{" #cell", "ok"}) == "<td id=\"cell\">ok</td>");
     CHECK(std::string(html::td{html::attr.title("ok"), "plain"}) == "<td title=\"ok\">plain</td>");
     CHECK(std::string(html::span{"a ", html::span{" b"}}) == "<span>a <span>&#32;b</span></span>");
 }

@@ -52,18 +52,30 @@ struct Node {
     constexpr Node() = default;
     constexpr Node(const std::string& s) : str(escape_text(s)) {}
     constexpr Node(std::string_view s) : str(escape_text(s)) {}
-    // Literals may use the " #id" and " .class" shorthand. Runtime strings never can.
-    constexpr Node(const char* s) : str(escape_cstr(s)) {}
+    // String literals (const char[N]) may use the " #id" and " .class" shorthand.
+    // Runtime pointers (const char*, char*) and mutable char buffers NEVER can.
+    template<size_t N>
+    constexpr Node(const char (&s)[N]) // NOLINT(*-avoid-c-arrays)
+        : str(escape_literal(std::string_view(s, std::char_traits<char>::length(s)))) {}
+    template<size_t N>
+    constexpr Node(char (&s)[N]) // NOLINT(*-avoid-c-arrays)
+        : str(escape_text(std::string_view(s, std::char_traits<char>::length(s)))) {}
+    template<typename P>
+        requires std::same_as<std::remove_cvref_t<P>, const char*> || std::same_as<std::remove_cvref_t<P>, char*>
+    constexpr Node(P&& s) : str(s != nullptr ? escape_text(std::string_view(s)) : std::string{}) {}
+    constexpr Node(std::nullptr_t) noexcept {}
 
-    static constexpr auto escape_cstr(const char* s) -> std::string {
-        if (s == nullptr) {
-            return {};
-        }
-        const std::string_view sv(s);
+    static constexpr auto escape_literal(std::string_view sv) -> std::string {
         if (sv.starts_with(" #") || sv.starts_with(" .")) {
             return sanitize::html_escape(sv);
         }
         return escape_text(sv);
+    }
+    static constexpr auto escape_cstr(const char* s) -> std::string {
+        if (s == nullptr) {
+            return {};
+        }
+        return escape_text(std::string_view(s));
     }
     constexpr Node(raw_tag /*unused*/, std::string s) : str(std::move(s)) {}
 
@@ -153,6 +165,24 @@ struct attr_value {
     constexpr attr_value(const char* v) : s(v == nullptr ? std::string_view{} : std::string_view(v)) {}
     constexpr attr_value(const std::string& v) : s(v) {}
     constexpr attr_value(std::string&& v) : owned(std::move(v)), s(owned) {}
+    constexpr attr_value(const attr_value& o) : owned(o.owned), s(owned.empty() ? o.s : std::string_view(owned)) {}
+    constexpr attr_value(attr_value&& o) noexcept
+        : owned(std::move(o.owned)), s(owned.empty() ? o.s : std::string_view(owned)) {}
+    constexpr auto operator=(const attr_value& o) -> attr_value& {
+        if (this != &o) {
+            owned = o.owned;
+            s = owned.empty() ? o.s : std::string_view(owned);
+        }
+        return *this;
+    }
+    constexpr auto operator=(attr_value&& o) noexcept -> attr_value& {
+        if (this != &o) {
+            owned = std::move(o.owned);
+            s = owned.empty() ? o.s : std::string_view(owned);
+        }
+        return *this;
+    }
+    constexpr ~attr_value() = default;
     // Anything else that converts to text, such as an i18n::Str.
     template<typename T>
         requires std::convertible_to<const T&, std::string_view> && (!std::convertible_to<const T&, const char*>) &&
@@ -591,20 +621,37 @@ inline constexpr attr_t attr;
 //   static constexpr html::id MY_ID{"foo"};
 //   html::div{MY_ID, ...}           → <div id="foo">
 //   html::label{MY_ID.for_(), ...}  → <label for="foo">
+namespace detail {
+constexpr auto make_id_node(std::string_view name) -> Node {
+    std::string out;
+    out.reserve(name.size() + 2);
+    out.append(" #");
+    sanitize::append_html_escaped(out, name);
+    return Node{raw_tag{}, std::move(out)};
+}
+inline auto make_id_selector(std::string_view name) -> std::string {
+    std::string out;
+    out.reserve(name.size() + 1);
+    out.push_back('#');
+    out.append(name);
+    return out;
+}
+} // namespace detail
+
 struct id {
     std::string_view name;
     constexpr explicit id(std::string_view n) : name(n) {}
     // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, the html DSL builds nodes and attributes from plain
     // values
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
+        return detail::make_id_node(name);
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
     }
     // Returns "#name" for use in CSS selectors (htmx targets, querySelector, etc.)
     [[nodiscard]] auto selector() const -> std::string {
-        return std::format("#{}", name);
+        return detail::make_id_selector(name);
     }
 };
 
@@ -621,13 +668,13 @@ struct typed_id {
     std::string_view name;
     constexpr explicit typed_id(std::string_view n) : name(n) {}
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
+        return detail::make_id_node(name);
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
     }
     [[nodiscard]] auto selector() const -> std::string {
-        return std::format("#{}", name);
+        return detail::make_id_selector(name);
     }
 };
 
@@ -637,13 +684,13 @@ struct typed_id<bool> {
     std::string_view cls;
     constexpr explicit typed_id(std::string_view n, std::string_view c) : name(n), cls(c) {}
     constexpr operator Node() const {
-        return Node{raw_tag{}, std::format(" #{}", sanitize::html_escape(name))};
+        return detail::make_id_node(name);
     }
     [[nodiscard]] constexpr auto for_() const -> Node {
         return attr.for_(name);
     }
     [[nodiscard]] auto selector() const -> std::string {
-        return std::format("#{}", name);
+        return detail::make_id_selector(name);
     }
 };
 
@@ -724,11 +771,9 @@ struct NodeView {
         sv = owned;
     }
     constexpr NodeView(const std::string& s) : NodeView(std::string_view(s)) {}
-    constexpr NodeView(const char* s) {
-        if (s == nullptr) {
-            return;
-        }
-        const std::string_view view(s);
+    template<size_t N>
+    constexpr NodeView(const char (&s)[N]) { // NOLINT(*-avoid-c-arrays)
+        const std::string_view view(s, std::char_traits<char>::length(s));
         if !consteval {
             const bool shorthand = view.starts_with(" #") || view.starts_with(" .");
             if ((shorthand || !view.starts_with(' ')) &&
@@ -737,9 +782,15 @@ struct NodeView {
                 return;
             }
         }
-        owned = Node::escape_cstr(s);
+        owned = Node::escape_literal(view);
         sv = owned;
     }
+    template<size_t N>
+    constexpr NodeView(char (&s)[N]) : NodeView(std::string_view(s, std::char_traits<char>::length(s))) {} // NOLINT(*-avoid-c-arrays)
+    template<typename P>
+        requires std::same_as<std::remove_cvref_t<P>, const char*> || std::same_as<std::remove_cvref_t<P>, char*>
+    constexpr NodeView(P&& s) : NodeView(s != nullptr ? std::string_view(s) : std::string_view{}) {}
+    constexpr NodeView(std::nullptr_t) noexcept {}
     template<std::integral T>
         requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
                 (!std::is_same_v<T, unsigned char>)
@@ -753,9 +804,17 @@ struct NodeView {
         sv = owned;
     }
     template<typename T>
+        requires std::convertible_to<const T&, std::string_view> && (!std::derived_from<std::decay_t<T>, Node>) &&
+                 (!std::same_as<std::decay_t<T>, std::string>) && (!std::same_as<std::decay_t<T>, std::string_view>) &&
+                 (!std::convertible_to<const T&, const char*>)
+    NodeView(const T& v) : NodeView(std::string_view(v)) {}
+    template<typename T>
         requires(!std::derived_from<std::decay_t<T>, Node>) && (!std::same_as<std::decay_t<T>, std::string>) &&
                     (!std::same_as<std::decay_t<T>, std::string_view>) &&
+                    (!std::convertible_to<const T&, std::string_view>) &&
+                    (!std::is_array_v<std::remove_cvref_t<T>>) &&
                     (!std::same_as<std::decay_t<T>, const char*>) && (!std::same_as<std::decay_t<T>, char*>) &&
+                    (!std::same_as<std::decay_t<T>, std::nullptr_t>) &&
                     (!(std::integral<std::decay_t<T>> && !std::same_as<std::decay_t<T>, bool> &&
                        !std::same_as<std::decay_t<T>, char> && !std::same_as<std::decay_t<T>, signed char> &&
                        !std::same_as<std::decay_t<T>, unsigned char>))
@@ -1457,19 +1516,19 @@ public:
     Buf(const Buf&) = delete;
     auto operator=(const Buf&) -> Buf& = delete;
     Buf(Buf&& o) noexcept {
-        const std::size_t used = o.size();
+        const std::size_t used = o.cur_ != nullptr ? o.size() : 0;
         out_ = std::move(o.out_);
-        cur_ = out_.data() + used;
-        end_ = out_.data() + out_.size();
+        cur_ = o.cur_ != nullptr ? out_.data() + used : nullptr;
+        end_ = o.cur_ != nullptr ? out_.data() + out_.size() : nullptr;
         o.cur_ = nullptr;
         o.end_ = nullptr;
     }
     auto operator=(Buf&& o) noexcept -> Buf& {
         if (this != &o) {
-            const std::size_t used = o.size();
+            const std::size_t used = o.cur_ != nullptr ? o.size() : 0;
             out_ = std::move(o.out_);
-            cur_ = out_.data() + used;
-            end_ = out_.data() + out_.size();
+            cur_ = o.cur_ != nullptr ? out_.data() + used : nullptr;
+            end_ = o.cur_ != nullptr ? out_.data() + out_.size() : nullptr;
             o.cur_ = nullptr;
             o.end_ = nullptr;
         }

@@ -11,6 +11,7 @@
 //   const auto* x = key->find(-2);                     // ... or by integer key
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -309,15 +310,15 @@ public:
                 if (n > in_.size() - pos_) {
                     return std::unexpected(Error::truncated);
                 }
-                std::string data(in_.substr(pos_, static_cast<std::size_t>(n)));
+                const std::string_view slice = in_.substr(pos_, static_cast<std::size_t>(n));
                 pos_ += static_cast<std::size_t>(n);
                 if (major == 2) {
-                    return Value{.v = Bytes{.data = std::move(data)}};
+                    return Value{.v = Bytes{.data = std::string(slice)}};
                 }
-                if (!valid_utf8(data)) {
+                if (!valid_utf8(slice)) {
                     return std::unexpected(Error::bad_text);
                 }
-                return Value{.v = Text{.data = std::move(data)}};
+                return Value{.v = Text{.data = std::string(slice)}};
             }
             case 4: {
                 if (n > max_items || n > in_.size() - pos_) {

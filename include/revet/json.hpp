@@ -94,13 +94,18 @@ public:
     template<typename T>
     operator std::vector<T>() {
         // NOLINTEND(*-explicit-constructor)
-        auto elems = get_array_elements();
         std::vector<T> result;
-        result.reserve(elems.size());
-        for (auto& e : elems) {
-            result.push_back(static_cast<T>(e));
+        if constexpr (requires(std::vector<T>& out) { this->read_array_into(out); }) {
+            read_array_into(result);
+            return result;
+        } else {
+            auto elems = get_array_elements();
+            result.reserve(elems.size());
+            for (auto& e : elems) {
+                result.push_back(static_cast<T>(e));
+            }
+            return result;
         }
-        return result;
     }
 
     // Check if field exists
@@ -152,6 +157,15 @@ private:
     Value(std::array<std::uint64_t, 2> elem, std::shared_ptr<simdjson_types::DocumentImpl> doc) noexcept;
 
     auto get_array_elements() -> std::vector<Value>;
+    void read_array_into(std::vector<std::string>& out);
+    void read_array_into(std::vector<std::string_view>& out);
+    void read_array_into(std::vector<int32_t>& out);
+    void read_array_into(std::vector<int64_t>& out);
+    void read_array_into(std::vector<uint32_t>& out);
+    void read_array_into(std::vector<uint64_t>& out);
+    void read_array_into(std::vector<float>& out);
+    void read_array_into(std::vector<double>& out);
+    void read_array_into(std::vector<bool>& out);
 };
 
 // Parse JSON string — move-only

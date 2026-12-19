@@ -35,11 +35,16 @@ struct HeadOptions {
 // Progressive-enhancement Speculation Rules for MPA navigation prefetching
 // (ignored by browsers without support; excludes auth/logout/API paths).
 inline auto speculation_rules_prefetch(std::string_view eagerness = "moderate", std::string_view nonce = {}) -> Node {
+    const std::string_view safe_eagerness =
+        (eagerness == "immediate" || eagerness == "eager" || eagerness == "moderate" || eagerness == "conservative")
+            ? eagerness
+            : std::string_view("moderate");
+    const std::string_view eff_nonce = nonce.empty() ? std::string_view(detail::csp_nonce()) : nonce;
     const std::string json = std::format(
         R"({{"prefetch":[{{"where":{{"and":[{{"href_matches":"/*"}},{{"not":{{"href_matches":"/logout"}}}},{{"not":{{"href_matches":"/logout/*"}}}},{{"not":{{"href_matches":"/api/*"}}}},{{"not":{{"selector_matches":"[rel~=nofollow]"}}}}]}},"eagerness":"{}"}}]}})",
-        sanitize::html_escape(eagerness));
-    if (!nonce.empty()) {
-        return script{attr("type", "speculationrules"), attr.nonce(nonce), raw(json)};
+        safe_eagerness);
+    if (!eff_nonce.empty()) {
+        return script{attr("type", "speculationrules"), attr.nonce(eff_nonce), raw(json)};
     }
     return script{attr("type", "speculationrules"), raw(json)};
 }
@@ -78,17 +83,18 @@ inline auto standard_head(const HeadOptions& o, std::initializer_list<Node> extr
         sanitize::append_html_escaped(out, o.htmx_config);
         out.append("\">");
     }
+    const std::string_view eff_nonce = o.nonce.empty() ? std::string_view(detail::csp_nonce()) : o.nonce;
     if (o.theme_restore) {
         static constexpr std::string_view kThemeJs =
             "(function(){try{var t=localStorage.getItem('theme');"
             "if(t==='light'||t==='dark'){"
             "var m=document.querySelector('meta[name=\"color-scheme\"]');"
             "if(m)m.content=t;document.documentElement.dataset.theme=t;}}catch(e){}})()";
-        if (o.nonce.empty()) {
+        if (eff_nonce.empty()) {
             out.append("<script>");
         } else {
             out.append("<script nonce=\"");
-            sanitize::append_html_escaped(out, o.nonce);
+            sanitize::append_html_escaped(out, eff_nonce);
             out.append("\">");
         }
         out.append(kThemeJs);
@@ -96,10 +102,10 @@ inline auto standard_head(const HeadOptions& o, std::initializer_list<Node> extr
     }
     out.append(collect_styles().str);
     if (o.htmx) {
-        out.append(htmx::script_tag(o.nonce).str);
+        out.append(htmx::script_tag(eff_nonce).str);
     }
     if (o.optimistic) {
-        out.append(htmx::optimistic_script_tag(o.nonce).str);
+        out.append(htmx::optimistic_script_tag(eff_nonce).str);
     }
     for (const auto& n : extra) {
         out.append(n.str);

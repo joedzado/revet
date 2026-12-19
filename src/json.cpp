@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <format>
@@ -45,6 +46,11 @@ void release_parser(std::unique_ptr<simdjson::dom::parser> p) noexcept {
     if (!p) {
         return;
     }
+    // Don't retain parsers that grew huge buffers for one-off large payloads.
+    constexpr std::size_t kMaxRetainedCapacity = std::size_t{256} * 1024;
+    if (p->capacity() > kMaxRetainedCapacity) {
+        return;
+    }
     try {
         auto& pool = parser_pool();
         if (pool.size() < kMaxThreadParsers) {
@@ -73,11 +79,13 @@ struct DocumentImpl {
     simdjson::padded_string buf; // must outlive root — element holds pointers into this
     simdjson::dom::element root;
 
-    explicit DocumentImpl(std::string_view json_str) : parser(acquire_parser()), buf(json_str.data(), json_str.size()) {
+    explicit DocumentImpl(std::string_view json_str)
+        : parser(acquire_parser()), buf(json_str.empty() ? "" : json_str.data(), json_str.size()) {
         auto parse_result = parser->parse(buf);
         if (parse_result.error() != simdjson::error_code::SUCCESS) {
+            const auto err = parse_result.error();
             release_parser(std::move(parser));
-            throw ParseError("JSON parse error");
+            throw ParseError(std::format("JSON parse error: {}", simdjson::error_message(err)));
         }
         root = parse_result.value();
     }
@@ -205,6 +213,9 @@ auto Value::try_convert(float& out) noexcept -> bool {
     if (simdjson_types::unpack_elem(elem_).get_double().get(val) != simdjson::SUCCESS) {
         return false;
     }
+    if (!std::isfinite(val) || std::abs(val) > static_cast<double>(std::numeric_limits<float>::max())) {
+        return false;
+    }
     out = static_cast<float>(val);
     return true;
 }
@@ -327,6 +338,147 @@ auto Value::get_array_elements() -> std::vector<Value> {
         result.push_back(Value(simdjson_types::pack_elem(elem), doc_));
     }
     return result;
+}
+
+namespace {
+
+template<typename Fn>
+void iterate_array(const std::shared_ptr<simdjson_types::DocumentImpl>& doc, const std::array<std::uint64_t, 2>& raw,
+                   Fn&& fn) {
+    if (!doc) {
+        throw ParseError("Expected array");
+    }
+    auto arr = simdjson_types::unpack_elem(raw).get_array();
+    if (arr.error() != 0U) {
+        throw ParseError("Expected array");
+    }
+    std::forward<Fn>(fn)(arr.value());
+}
+
+} // namespace
+
+void Value::read_array_into(std::vector<std::string>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            std::string_view sv;
+            if (elem.get_string().get(sv) != simdjson::SUCCESS) {
+                throw ParseError("Expected string");
+            }
+            out.emplace_back(sv.data(), sv.size());
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<std::string_view>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            std::string_view sv;
+            if (elem.get_string().get(sv) != simdjson::SUCCESS) {
+                throw ParseError("Expected string");
+            }
+            out.push_back(sv);
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<int32_t>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            int64_t val = 0;
+            if (elem.get_int64().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected integer");
+            }
+            if (val < std::numeric_limits<int32_t>::min() || val > std::numeric_limits<int32_t>::max()) {
+                throw ParseError("Integer out of int32_t range");
+            }
+            out.push_back(static_cast<int32_t>(val));
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<int64_t>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            int64_t val = 0;
+            if (elem.get_int64().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected integer");
+            }
+            out.push_back(val);
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<uint32_t>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            uint64_t val = 0;
+            if (elem.get_uint64().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected unsigned integer");
+            }
+            if (val > std::numeric_limits<uint32_t>::max()) {
+                throw ParseError("Unsigned integer out of uint32_t range");
+            }
+            out.push_back(static_cast<uint32_t>(val));
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<uint64_t>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            uint64_t val = 0;
+            if (elem.get_uint64().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected unsigned integer");
+            }
+            out.push_back(val);
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<float>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            double val = 0;
+            if (elem.get_double().get(val) != simdjson::SUCCESS || !std::isfinite(val) ||
+                std::abs(val) > static_cast<double>(std::numeric_limits<float>::max())) {
+                throw ParseError("Expected floating point");
+            }
+            out.push_back(static_cast<float>(val));
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<double>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            double val = 0;
+            if (elem.get_double().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected floating point");
+            }
+            out.push_back(val);
+        }
+    });
+}
+
+void Value::read_array_into(std::vector<bool>& out) {
+    iterate_array(doc_, elem_, [&](simdjson::dom::array arr) -> void {
+        out.reserve(arr.size());
+        for (const auto elem : arr) {
+            bool val = false;
+            if (elem.get_bool().get(val) != simdjson::SUCCESS) {
+                throw ParseError("Expected boolean");
+            }
+            out.push_back(val);
+        }
+    });
 }
 
 Document::Document(std::string_view json_str) : impl_(std::make_shared<simdjson_types::DocumentImpl>(json_str)) {}

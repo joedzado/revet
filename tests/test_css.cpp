@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <revet/css.hpp>
 #include <revet/html.hpp>
+#include <revet/ui.hpp>
 
 // ── css_props ─────────────────────────────────────────────────────────────────
 
@@ -93,4 +94,40 @@ TEST_CASE("html_doc — pseudo selectors", "[css]") {
 
     CHECK(out.contains(":hover"));
     CHECK(out.contains("color:blue;"));
+}
+
+TEST_CASE("css_props emits flex-flow and html_doc escapes csp_nonce", "[css]") {
+    const html::css_props p{.flex_flow = "row wrap"};
+    CHECK(p.to_string().contains("flex-flow:row wrap;"));
+
+    html::detail::csp_nonce() = R"(abc" onload="evil)";
+    html::detail::ui_js_registry().emplace("nonce_test", "console.log(1);");
+    const std::string out = html::html_doc{html::body{html::p{"hi"}}};
+    html::detail::csp_nonce().clear();
+    CHECK(out.contains("nonce=\"abc&quot; onload=&quot;evil\""));
+}
+
+TEST_CASE("attr_value move constructor rebinds view to moved owned storage", "[css]") {
+    std::optional<html::attr_value> moved;
+    {
+        html::attr_value src(123456);
+        moved.emplace(std::move(src));
+        src.owned = "OVERWRITTEN";
+    }
+    CHECK(moved->s == "123456");
+}
+
+TEST_CASE("html_doc keeps doctype first without head and ui::sidebar sanitizes id", "[css]") {
+    const html::css_class c{"color:green;"};
+    const std::string no_head = html::html_doc{html::body{html::div{c, "x"}}};
+    CHECK(no_head.starts_with("<!DOCTYPE html><html><style>"));
+    CHECK(no_head.contains("color:green;"));
+
+    const std::string sb = ui::sidebar("nav bar\" onclick=x", html::div{"s"}, html::div{"m"});
+    CHECK(sb.contains("id=\"uisb-navbaronclickx\""));
+    CHECK(sb.contains("for=\"uisb-navbaronclickx\""));
+
+    (void)ui::clipboard::text("secret");
+    const std::string clip_doc = html::html_doc{html::body{html::p{"x"}}};
+    CHECK(clip_doc.contains("el.innerHTML"));
 }

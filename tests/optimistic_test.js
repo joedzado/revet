@@ -84,21 +84,27 @@ assert.equal(elements.s.textContent, "hello");
 
 // ── CSS classes ───────────────────────────────────────────────────────────────
 
-elements.b = makeEl("", []);
+elements.b = makeEl("orig", []);
+opt.setText("b", "next");
 opt.toggleClass("b", "active");
 assert(elements.b.classList.contains("active"));
-assert.equal(elements.b.dataset.prev, "0");
+assert.equal(elements.b.dataset.prev, "orig");
+assert.equal(elements.b.dataset.prevClass, "0");
 
 opt.rollbackClass("b", "active");
+opt.restoreText("b");
 assert(!elements.b.classList.contains("active"));
+assert.equal(elements.b.textContent, "orig");
 
 elements.b2 = makeEl("", ["active"]);
 opt.toggleClass("b2", "active");
 assert(!elements.b2.classList.contains("active"));
-assert.equal(elements.b2.dataset.prev, "1");
+assert.equal(elements.b2.dataset.prevClass, "1");
 
 opt.rollbackClass("b2", "active");
 assert(elements.b2.classList.contains("active"));
+
+opt.removePending(""); // must not throw SyntaxError
 
 elements.c = makeEl();
 opt.addClass("c", "highlight");

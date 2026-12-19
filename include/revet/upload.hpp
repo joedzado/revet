@@ -42,8 +42,12 @@ inline auto atomic_move(const std::filesystem::path& from, const std::filesystem
         std::filesystem::remove(tmp, ec);
         return false;
     }
-    std::filesystem::remove(from, ec);
-    return !ec;
+    std::error_code rm_ec;
+    std::filesystem::remove(from, rm_ec);
+    if (rm_ec) {
+        web::log::warn("upload: failed to remove staging file {}: {}", from.string(), rm_ec.message());
+    }
+    return true;
 }
 
 // Returns false if dir is invalid: doesn't exist, not a directory,
@@ -54,7 +58,7 @@ inline auto validate_dir(const std::filesystem::path& dir, const std::filesystem
     if (ec) {
         return false;
     }
-    if (!std::filesystem::is_directory(canon)) {
+    if (!std::filesystem::is_directory(canon, ec) || ec) {
         return false;
     }
 
@@ -120,9 +124,9 @@ inline auto allow(AllowConfig cfg) -> web::Middleware {
             return next();
         }
 
-        const auto root = cfg.project_root.empty() ? std::filesystem::current_path() : cfg.project_root;
-
-        if (!detail::validate_dir(cfg.validated_dir, root)) {
+        std::error_code cwd_ec;
+        const auto root = cfg.project_root.empty() ? std::filesystem::current_path(cwd_ec) : cfg.project_root;
+        if (cwd_ec || !detail::validate_dir(cfg.validated_dir, root)) {
             detail::remove_all_files(files);
             files.clear();
             req.files.clear();
@@ -152,15 +156,36 @@ inline auto allow(AllowConfig cfg) -> web::Middleware {
             }
 
             auto dest = file.validated_dir / file.path.filename();
-            if (std::filesystem::exists(dest)) {
+            std::error_code ex_ec;
+            const bool dest_exists = std::filesystem::exists(dest, ex_ec);
+            if (ex_ec) {
+                detail::remove_all_files(files);
+                files.clear();
+                req.files.clear();
+                return {.status = web::status::internal_error};
+            }
+            if (dest_exists) {
                 const auto stem = dest.stem().string();
                 const auto ext = dest.extension().string();
-                for (int i = 1;; ++i) {
+                bool found_slot = false;
+                for (int i = 1; i <= 10000; ++i) {
                     auto candidate = file.validated_dir / std::format("{}_{}{}", stem, i, ext);
-                    if (!std::filesystem::exists(candidate)) {
-                        dest = std::move(candidate);
+                    ex_ec.clear();
+                    const bool cand_exists = std::filesystem::exists(candidate, ex_ec);
+                    if (ex_ec) {
                         break;
                     }
+                    if (!cand_exists) {
+                        dest = std::move(candidate);
+                        found_slot = true;
+                        break;
+                    }
+                }
+                if (!found_slot) {
+                    detail::remove_all_files(files);
+                    files.clear();
+                    req.files.clear();
+                    return {.status = web::status::internal_error};
                 }
             }
             if (!detail::atomic_move(file.path, dest)) {

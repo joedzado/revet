@@ -103,6 +103,7 @@ struct css_props {
         emit("flex", flex);
         emit("flex-direction", flex_direction);
         emit("flex-wrap", flex_wrap);
+        emit("flex-flow", flex_flow);
         emit("flex-grow", flex_grow);
         emit("flex-shrink", flex_shrink);
         emit("flex-basis", flex_basis);
@@ -222,9 +223,21 @@ inline auto external_css_enabled() -> bool& {
     return enabled;
 }
 
+inline auto all_css_escaped() -> std::string& {
+    static std::string esc;
+    return esc;
+}
+
+inline auto all_css_escaped_src() -> std::string& {
+    static std::string src;
+    return src;
+}
+
 inline void set_static_css(std::string_view css, std::string_view url = {}) {
-    all_css_block().assign(css.data(), css.size());
-    static_css_url().assign(url.data(), url.size());
+    all_css_block().assign(css);
+    all_css_escaped_src().assign(css);
+    all_css_escaped() = css.empty() ? std::string{} : escape_closing_tag(css, "style");
+    static_css_url().assign(url);
 }
 
 inline auto make_class_token(std::string_view name) -> std::string {
@@ -241,7 +254,16 @@ constexpr auto fnv1a(std::string_view s) -> uint32_t {
 }
 
 inline auto make_class_name(std::string_view rules) -> std::string {
-    return std::format("cw-{:06x}", fnv1a(rules) & 0xFFFFFFU);
+    constexpr std::string_view kHex = "0123456789abcdef";
+    const uint32_t h = fnv1a(rules);
+    std::string out(11, '\0');
+    out[0] = 'c';
+    out[1] = 'w';
+    out[2] = '-';
+    for (int i = 0; i < 8; ++i) {
+        out[3 + static_cast<size_t>(i)] = kHex[(h >> (28U - static_cast<unsigned>(i * 4))) & 0xFU];
+    }
+    return out;
 }
 } // namespace detail
 
@@ -351,6 +373,8 @@ struct html_doc : Node {
             inner += n.str;
         }
         str = render();
+        inner.clear();
+        inner.shrink_to_fit();
     }
 
     [[nodiscard]] auto render() const -> std::string {
@@ -398,22 +422,28 @@ struct html_doc : Node {
                 css.append("</style>");
             }
         } else {
-            // Cache escaped static CSS so inline mode does not re-scan 20+ KB on every request.
-            static std::mutex esc_mu;
-            static std::string cached_src;
-            static std::string cached_esc;
-            std::string static_esc;
+            // Fast lock-free path when set via set_static_css(); fallback mutex cache if all_css_block() was mutated directly.
+            std::string_view static_esc_sv;
+            std::string static_esc_owned;
             if (!detail::all_css_block().empty()) {
-                const std::scoped_lock lk(esc_mu);
-                if (cached_src != detail::all_css_block()) {
-                    cached_src = detail::all_css_block();
-                    cached_esc = detail::escape_closing_tag(cached_src, "style");
+                if (detail::all_css_block() == detail::all_css_escaped_src()) {
+                    static_esc_sv = detail::all_css_escaped();
+                } else {
+                    static std::mutex esc_mu;
+                    static std::string cached_src;
+                    static std::string cached_esc;
+                    const std::scoped_lock lk(esc_mu);
+                    if (cached_src != detail::all_css_block()) {
+                        cached_src = detail::all_css_block();
+                        cached_esc = detail::escape_closing_tag(cached_src, "style");
+                    }
+                    static_esc_owned = cached_esc;
+                    static_esc_sv = static_esc_owned;
                 }
-                static_esc = cached_esc;
             }
-            css.reserve(15 + static_esc.size() + dyn_css.size());
+            css.reserve(15 + static_esc_sv.size() + dyn_css.size());
             css.append("<style>");
-            css.append(static_esc);
+            css.append(static_esc_sv);
             if (!dyn_css.empty()) {
                 css.append(detail::escape_closing_tag(dyn_css, "style"));
             }
@@ -422,6 +452,22 @@ struct html_doc : Node {
 
         const std::string_view inner_sv(inner);
         const auto sentinel_pos = inner_sv.find(STYLES_SENTINEL);
+        size_t head_insert = std::string_view::npos;
+        if (sentinel_pos == std::string_view::npos) {
+            for (size_t search = 0; (search = inner_sv.find("<head", search)) != std::string_view::npos; search += 5) {
+                if (search + 5 < inner_sv.size()) {
+                    const char next = inner_sv[search + 5];
+                    if (next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r') {
+                        const size_t gt = inner_sv.find('>', search + 5);
+                        if (gt != std::string_view::npos) {
+                            head_insert = gt + 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
         std::string out;
         out.reserve(32 + lang.size() + inner.size() + css.size());
         if (lang.empty()) {
@@ -437,27 +483,15 @@ struct html_doc : Node {
             out.append(css);
             out.append(inner_sv.substr(sentinel_pos + STYLES_SENTINEL.size()));
             out.append("</html>");
+        } else if (head_insert != std::string_view::npos) {
+            out.append(inner_sv.substr(0, head_insert));
+            out.append(css);
+            out.append(inner_sv.substr(head_insert));
+            out.append("</html>");
         } else {
+            out.append(css);
             out.append(inner_sv);
             out.append("</html>");
-            size_t head_insert = std::string::npos;
-            for (size_t search = 0; (search = out.find("<head", search)) != std::string::npos; search += 5) {
-                if (search + 5 < out.size()) {
-                    const char next = out.at(search + 5);
-                    if (next == '>' || next == ' ' || next == '\t' || next == '\n' || next == '\r') {
-                        const size_t gt = out.find('>', search + 5);
-                        if (gt != std::string::npos) {
-                            head_insert = gt + 1;
-                        }
-                        break;
-                    }
-                }
-            }
-            if (head_insert != std::string::npos) {
-                out.insert(head_insert, css);
-            } else {
-                out.insert(0, css);
-            }
         }
 
         if (!detail::ui_js_registry().empty()) {
@@ -467,8 +501,17 @@ struct html_doc : Node {
             }
             if (!js.empty()) {
                 const auto& nonce = detail::csp_nonce();
-                const auto script = (nonce.empty() ? std::string("<script>") : "<script nonce=\"" + nonce + "\">") +
-                                    detail::escape_closing_tag(js, "script") + "</script>";
+                std::string script;
+                script.reserve(32 + nonce.size() + js.size());
+                if (nonce.empty()) {
+                    script.append("<script>");
+                } else {
+                    script.append("<script nonce=\"");
+                    sanitize::append_html_escaped(script, nonce);
+                    script.append("\">");
+                }
+                script.append(detail::escape_closing_tag(js, "script"));
+                script.append("</script>");
                 const auto body = out.rfind("</body>");
                 if (body != std::string::npos) {
                     out.insert(body, script);

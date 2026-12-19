@@ -258,7 +258,7 @@ struct Field {
 
         html::Node error_node;
         if (!error.empty()) {
-            error_node = html::span{html::attr.id(err_id), html::attr.role("alert"),
+            error_node = html::span{html::attr.id(std::string(name) + "-error"), html::attr.role("alert"),
                                     html::Node{html::raw_tag{}, " .revet-field-error"},
                                     html::Node{html::raw_tag{}, sanitize::html_escape(error)}};
         }
