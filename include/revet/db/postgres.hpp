@@ -4,6 +4,7 @@
 #pragma once
 #ifdef REVET_DB_POSTGRES
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -21,6 +22,7 @@
 #include <string_view>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -47,10 +49,27 @@ inline std::string resolve_url(std::string_view url) {
     return std::string(url);
 }
 
+// Statements a connection has prepared, by their SQL as the caller wrote it.
+struct StatementCache {
+    struct Hash {
+        using is_transparent = void;
+        auto operator()(std::string_view s) const noexcept -> std::size_t {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+    std::unordered_map<std::string, std::string, Hash, std::equal_to<>> names;
+    unsigned long long next = 0;
+};
+
 class Pool {
 public:
+    // Statements with arguments are prepared once per connection and then run by name, which spares the
+    // server a parse and plan each time. REVET_PG_PREPARE=0 turns this off, for a pooler that cannot keep
+    // a session's prepared statements (PgBouncer in transaction mode before 1.21).
     Pool(std::string_view url, int size) {
         const auto conn_str = resolve_url(url);
+        const char* prep = std::getenv("REVET_PG_PREPARE");
+        prepare_ = prep == nullptr || std::string_view(prep) != "0";
         conns_.reserve(size);
         try {
             std::generate_n(std::back_inserter(conns_), size, [&] {
@@ -62,6 +81,9 @@ public:
                 }
                 return c;
             });
+            for (auto* c : conns_) {
+                stmts_[c];
+            }
         } catch (...) {
             // The destructor does not run when a constructor throws.
             close_all();
@@ -84,7 +106,7 @@ public:
         }
         // A reset at release can fail while the server is down, so try again here.
         if (PQstatus(c) != CONNECTION_OK) {
-            PQreset(c);
+            reset(c);
             if (PQstatus(c) != CONNECTION_OK) {
                 std::string msg = PQerrorMessage(c);
                 give_back(c);
@@ -97,6 +119,14 @@ public:
         clean(c);
         give_back(c);
     }
+    [[nodiscard]] auto prepare() const noexcept -> bool {
+        return prepare_;
+    }
+    // Only the connection's current holder touches its cache; the map's keys are fixed at construction.
+    [[nodiscard]] auto statements(PGconn* c) -> StatementCache& {
+        return stmts_.find(c)->second;
+    }
+
     void acquire_write() {
         write_sem_.acquire();
     }
@@ -107,20 +137,26 @@ public:
 private:
     // A connection must not carry a broken socket or an open transaction over to
     // the next borrower.
-    static void clean(PGconn* c) {
+    void clean(PGconn* c) {
         if (PQstatus(c) != CONNECTION_OK) {
-            PQreset(c);
+            reset(c);
             return;
         }
         const auto status = PQtransactionStatus(c);
         if (status == PQTRANS_INTRANS || status == PQTRANS_INERROR) {
             PQclear(PQexec(c, "ROLLBACK"));
             if (PQtransactionStatus(c) != PQTRANS_IDLE) {
-                PQreset(c);
+                reset(c);
             }
         } else if (status != PQTRANS_IDLE) {
-            PQreset(c);
+            reset(c);
         }
+    }
+
+    // A new session has none of the old one's prepared statements.
+    void reset(PGconn* c) {
+        PQreset(c);
+        statements(c).names.clear();
     }
     void give_back(PGconn* c) {
         {
@@ -137,6 +173,8 @@ private:
     }
 
     std::vector<PGconn*> conns_;
+    std::unordered_map<PGconn*, StatementCache> stmts_;
+    bool prepare_ = true;
     std::mutex mu_;
     std::condition_variable cv_;
     std::binary_semaphore write_sem_{1};
@@ -319,13 +357,44 @@ private:
 
     template<typename... Args>
     ResultPtr run(std::string_view sql, Args&&... args) {
-        const auto pg_sql = detail::positional_sql(sql);
-        const std::vector<std::optional<std::string>> values{detail::to_nullable_pg_param(std::forward<Args>(args))...};
-        const auto params =
-            values | std::views::transform([](const auto& v) -> const char* { return v ? v->c_str() : nullptr; }) |
-            std::ranges::to<std::vector<const char*>>();
-        return ResultPtr(PQexecParams(conn_, pg_sql.c_str(), static_cast<int>(params.size()), nullptr, params.data(),
-                                      nullptr, nullptr, 0));
+        const std::array<std::optional<std::string>, sizeof...(Args)> values{
+            detail::to_nullable_pg_param(std::forward<Args>(args))...};
+        std::array<const char*, sizeof...(Args)> params{};
+        std::ranges::transform(values, params.begin(),
+                               [](const auto& v) -> const char* { return v ? v->c_str() : nullptr; });
+        constexpr auto n = static_cast<int>(sizeof...(Args));
+        if (!pool_.prepare()) {
+            return ResultPtr(PQexecParams(conn_, detail::positional_sql(sql).c_str(), n, nullptr, params.data(),
+                                          nullptr, nullptr, 0));
+        }
+        auto& cache = pool_.statements(conn_);
+        auto it = cache.names.find(sql);
+        if (it == cache.names.end()) {
+            constexpr std::size_t k_max_statements = 512;
+            if (cache.names.size() >= k_max_statements) {
+                PQclear(PQexec(conn_, "DEALLOCATE ALL"));
+                cache.names.clear();
+            }
+            auto name = std::format("revet_{}", cache.next++);
+            ResultPtr prep(PQprepare(conn_, name.c_str(), detail::positional_sql(sql).c_str(), n, nullptr));
+            if (PQresultStatus(prep.get()) != PGRES_COMMAND_OK) {
+                return prep; // check() throws the server's message
+            }
+            it = cache.names.emplace(std::string(sql), std::move(name)).first;
+        }
+        ResultPtr res(PQexecPrepared(conn_, it->second.c_str(), n, params.data(), nullptr, nullptr, 0));
+        if (const auto st = PQresultStatus(res.get()); st != PGRES_TUPLES_OK && st != PGRES_COMMAND_OK) {
+            // After a schema change the server may refuse the old statement ("cached plan must not change
+            // result type"). Forget it, so the next call prepares it again.
+            const char* code = res ? PQresultErrorField(res.get(), PG_DIAG_SQLSTATE) : nullptr;
+            if (code != nullptr && std::string_view(code) == "0A000") {
+                if (PQtransactionStatus(conn_) == PQTRANS_IDLE) {
+                    PQclear(PQexec(conn_, std::format("DEALLOCATE {}", it->second).c_str()));
+                }
+                cache.names.erase(it);
+            }
+        }
+        return res;
     }
 
     // Throws the server's message unless res is a finished command or a set of rows.

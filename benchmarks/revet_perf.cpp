@@ -16,6 +16,9 @@
 #include <revet/csrf.hpp>
 #include <revet/css.hpp>
 #include <revet/db/pg_params.hpp>
+#ifdef REVET_DB_POSTGRES
+#include <revet/db/postgres.hpp>
+#endif
 #include <revet/db/sqlite.hpp>
 #include <revet/decimal.hpp>
 #include <revet/hash.hpp>
@@ -1028,7 +1031,7 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
         std::optional<revet_perf::e2e::Client> client;
         revet_perf::e2e::Session session;
         std::string get_plain_bare, get_plain_app, get_page_app, get_page_app_gz, get_json_app, get_params_app, get_404,
-            get_plain_app_close, post_form_app;
+            get_plain_app_close, post_form_app, get_me_app, get_items_htmx, get_api_me;
         auto ok() -> bool {
             if (client) {
                 return true;
@@ -1056,6 +1059,30 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
             post_form_app = e::post_req("/app/form", "name=Alice+Smith&email=alice%40example.com&note=hello+world",
                                         session.cookie, session.token);
             client.emplace(server.port());
+            // Sign in: the session cookie rides along with the CSRF cookie, as in a browser.
+            if (client->roundtrip(e::get_req("/app/signin", false, session.cookie)) != 200) {
+                std::println(stderr, "e2e: sign-in failed");
+                std::exit(1);
+            }
+            const std::string cookies = std::format("{}; _cw_Session={}", session.cookie, client->last_body());
+            get_me_app = e::get_req("/app/me", false, cookies);
+            get_items_htmx = e::htmx_get_req("/app/items", cookies, "items");
+            if (client->roundtrip(e::get_req("/api/token")) != 200) {
+                std::println(stderr, "e2e: token failed");
+                std::exit(1);
+            }
+            get_api_me = e::bearer_get_req("/api/me", client->last_body());
+            // Each new case must do the work its name says, not answer 401.
+            const auto expect = [&](const std::string& req, std::string_view want, std::string_view enc) -> void {
+                if (client->roundtrip(req) != 200 || client->last_header("content-encoding") != enc ||
+                    (!want.empty() && !client->last_body().contains(want))) {
+                    std::println(stderr, "e2e: unexpected response to {}", req.substr(0, req.find('\r')));
+                    std::exit(1);
+                }
+            };
+            expect(get_me_app, "Signed in as User 3", "");
+            expect(get_items_htmx, "", "gzip");
+            expect(get_api_me, R"({"user":"user-3"})", "");
             return true;
         }
         void hit(const std::string& req, int want) {
@@ -1262,6 +1289,93 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
     cases.push_back({"e2e_rtt app/post form", [&] { e2e.hit(e2e.post_form_app, 200); }});
     cases.push_back({"e2e_rtt 404", [&] { e2e.hit(e2e.get_404, 404); }});
     cases.push_back({"e2e_conn_close app/plain", [&] { e2e.hit(e2e.get_plain_app_close, 200); }});
+    // Signed in: cookie session plus the user's row. Compare with app/plain.
+    cases.push_back({"e2e_rtt app/signed-in", [&] { e2e.hit(e2e.get_me_app, 200); }});
+    // An htmx swap: session, user row, 20 items, HTML fragment, gzip.
+    cases.push_back({"e2e_rtt app/htmx items gz", [&] { e2e.hit(e2e.get_items_htmx, 200); }});
+    // A native app's request: bearer access token, no database.
+    cases.push_back({"e2e_rtt api/bearer", [&] { e2e.hit(e2e.get_api_me, 200); }});
+
+    // SSE fan-out: one event reaches every open stream. Its own server, so the streams' threads
+    // do not sit beside the request benchmarks above.
+    struct FanoutRig {
+        revet_perf::e2e::ServerProc server;
+        std::optional<revet_perf::e2e::Fanout> fan;
+        int n;
+        explicit FanoutRig(int subscribers) : n(subscribers) {}
+        void publish() {
+            if (!fan) {
+                if (!server.start()) {
+                    std::println(stderr, "sse: server failed to start");
+                    std::exit(1);
+                }
+                fan.emplace();
+                if (!fan->open(server.port(), n)) {
+                    std::println(stderr, "sse: could not open {} streams", n);
+                    std::exit(1);
+                }
+            }
+            if (!fan->publish()) {
+                std::println(stderr, "sse: an event did not arrive");
+                std::exit(1);
+            }
+        }
+    };
+    static FanoutRig fan_1(1);
+    static FanoutRig fan_16(16);
+    static FanoutRig fan_128(128);
+    cases.push_back({"e2e_sse_fanout 1", [&] { fan_1.publish(); }});
+    cases.push_back({"e2e_sse_fanout 16", [&] { fan_16.publish(); }});
+    cases.push_back({"e2e_sse_fanout 128", [&] { fan_128.publish(); }});
+
+#ifdef REVET_DB_POSTGRES
+    // Postgres over the network. Only when REVET_TEST_PG_URL names a database the benchmark may write to.
+    if (const char* pg_url = std::getenv("REVET_TEST_PG_URL"); pg_url != nullptr && *pg_url != '\0') {
+        struct Pg {
+            std::unique_ptr<db::postgres::Pool> pool;
+            explicit Pg(const char* url) : pool(std::make_unique<db::postgres::Pool>(url, 2)) {
+                db::postgres::Handle<db::Write> h(*pool);
+                h.exec("DROP TABLE IF EXISTS revet_perf_items");
+                h.exec("CREATE TABLE revet_perf_items (id BIGINT PRIMARY KEY, name TEXT NOT NULL,"
+                       " score DOUBLE PRECISION, active BOOLEAN NOT NULL)");
+                for (int i = 0; i < 50; ++i) {
+                    h.exec("INSERT INTO revet_perf_items (id, name, score, active) VALUES (?, ?, ?, ?)",
+                           std::int64_t{i}, "item-name-value", 12.345 + static_cast<double>(i), i % 2 == 0);
+                }
+                h.exec("CREATE TABLE IF NOT EXISTS revet_perf_log (id BIGSERIAL PRIMARY KEY, note TEXT NOT NULL)");
+            }
+        };
+        static Pg pg(pg_url);
+        cases.push_back(
+            {"db_pg_point_lookup", [&] {
+                 db::postgres::Handle<db::Read> h(*pg.pool);
+                 do_not_optimize(h.query_as<std::int64_t, std::string, double, bool>(
+                     "SELECT id, name, score, active FROM revet_perf_items WHERE id = ?", std::int64_t{17}));
+             }});
+        cases.push_back({"db_pg_select 50-row", [&] {
+                             db::postgres::Handle<db::Read> h(*pg.pool);
+                             const auto rows = h.query_as<std::int64_t, std::string, double, bool>(
+                                 "SELECT id, name, score, active FROM revet_perf_items WHERE id >= ? ORDER BY id",
+                                 std::int64_t{0});
+                             do_not_optimize(rows.size());
+                         }});
+        cases.push_back({"db_pg_10_queries_per_req", [&] {
+                             db::postgres::Handle<db::Read> h(*pg.pool);
+                             for (std::int64_t i = 0; i < 10; ++i) {
+                                 do_not_optimize(
+                                     h.query_as<std::string>("SELECT name FROM revet_perf_items WHERE id = ?", i));
+                             }
+                         }});
+        cases.push_back({"db_pg_insert_txn 20", [&] {
+                             db::postgres::Handle<db::Write> h(*pg.pool);
+                             h.exec("BEGIN");
+                             for (int i = 0; i < 20; ++i) {
+                                 h.exec("INSERT INTO revet_perf_log (note) VALUES (?)", "a note of moderate length");
+                             }
+                             h.exec("COMMIT");
+                         }});
+    }
+#endif
     return cases;
 }
 

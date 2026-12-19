@@ -12,17 +12,26 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <memory>
+#include <mutex>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <optional>
 #include <print>
+#include <revet/auth/tokens.hpp>
+#include <revet/crypto.hpp>
 #include <revet/csrf.hpp>
+#include <revet/db/sqlite.hpp>
 #include <revet/html.hpp>
+#include <revet/htmx.hpp>
 #include <revet/json_write.hpp>
+#include <revet/sanitize.hpp>
 #include <revet/security.hpp>
 #include <revet/web.hpp>
 #include <string>
@@ -92,6 +101,183 @@ inline auto plain() -> web::Response {
     return r;
 }
 
+// ── A small signed-in app: users and their items in SQLite, a cookie session, an API token ──
+//
+// The session cookie is built the way generated [[revet::state]] code builds one: the user id packed,
+// base64, then sealed with REVET_COOKIE_KEY.
+
+inline constexpr std::string_view k_session_cookie = "_cw_Session";
+inline constexpr int k_users = 10;
+inline constexpr int k_items_per_user = 40;
+
+inline auto app_db() -> std::unique_ptr<db::sqlite::Pool>& {
+    static std::unique_ptr<db::sqlite::Pool> pool;
+    return pool;
+}
+
+// Runs in the server process before listen().
+inline auto app_db_path(pid_t pid) -> std::filesystem::path {
+    return std::filesystem::temp_directory_path() / std::format("revet_perf_e2e_{}.db", pid);
+}
+
+inline void init_app_db() {
+    const auto path = app_db_path(::getpid());
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    app_db() = std::make_unique<db::sqlite::Pool>(path.string(), 4);
+    db::sqlite::Handle<db::Write> h(*app_db());
+    h.exec("CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL)");
+    h.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, title TEXT NOT NULL,"
+           " done INTEGER NOT NULL, updated_at INTEGER NOT NULL)");
+    h.exec("CREATE INDEX items_user_updated ON items (user_id, updated_at DESC)");
+    h.exec("BEGIN");
+    for (int u = 0; u < k_users; ++u) {
+        h.exec("INSERT INTO users (id, name, email) VALUES (?, ?, ?)", std::format("user-{}", u),
+               std::format("User {} <O'Brien & Co>", u), std::format("user{}@example.com", u));
+        for (int i = 0; i < k_items_per_user; ++i) {
+            h.exec("INSERT INTO items (user_id, title, done, updated_at) VALUES (?, ?, ?, ?)",
+                   std::format("user-{}", u),
+                   std::format("Item {} for user {}: call back about the <quote> & invoice", i, u), i % 3 == 0 ? 1 : 0,
+                   1'700'000'000LL + (i * 37));
+        }
+    }
+    h.exec("COMMIT");
+}
+
+inline auto seal_session(std::string_view user_id) -> std::string {
+    std::string packed;
+    const auto len = static_cast<std::uint32_t>(user_id.size());
+    packed.append(reinterpret_cast<const char*>(&len), 4); // NOLINT(cppcoreguidelines-pro-type-reinterpret-cast)
+    packed.append(user_id);
+    return web::crypto::encrypt(sanitize::base64_encode(packed));
+}
+
+// The signed-in user's id from the session cookie, or nothing.
+inline auto session_user(const web::Request& req) -> std::optional<std::string> {
+    const std::string_view sealed = req.cookies.get_view(k_session_cookie);
+    if (sealed.empty()) {
+        return std::nullopt;
+    }
+    const std::string raw = sanitize::base64_decode(web::crypto::decrypt(sealed));
+    std::uint32_t len = 0;
+    if (raw.size() < 4) {
+        return std::nullopt;
+    }
+    std::memcpy(&len, raw.data(), 4);
+    if (len == 0 || raw.size() - 4 < len) {
+        return std::nullopt;
+    }
+    return raw.substr(4, len);
+}
+
+struct User {
+    std::string id;
+    std::string name;
+    std::string email;
+};
+
+// Cookie, then the user's row: what a signed-in page does before its own work.
+inline auto signed_in(const web::Request& req) -> std::optional<User> {
+    auto id = session_user(req);
+    if (!id) {
+        return std::nullopt;
+    }
+    const db::sqlite::Handle<db::Read> h(*app_db());
+    auto rows = h.query_as<std::string, std::string>("SELECT name, email FROM users WHERE id = ?", *id);
+    if (rows.empty()) {
+        return std::nullopt;
+    }
+    auto& [name, email] = rows.front();
+    return User{.id = std::move(*id), .name = std::move(name), .email = std::move(email)};
+}
+
+inline auto unauthorized() -> web::Response {
+    return web::Response{.body = "sign in", .status = web::status::unauthorized};
+}
+
+// GET /app/me: signed-in, tiny body. Compare with /app/plain for the cost of the session.
+inline auto me_page(const web::Request& req) -> web::Response {
+    const auto u = signed_in(req);
+    if (!u) {
+        return unauthorized();
+    }
+    return web::to_response(html::p(" .who", "Signed in as ", u->name));
+}
+
+// GET /app/items with HX-Request: the list section an htmx swap replaces. Session, user row,
+// 20 newest items, HTML fragment, gzip.
+inline auto items_partial(const web::Request& req) -> web::Response {
+    const auto u = signed_in(req);
+    if (!u) {
+        return unauthorized();
+    }
+    const db::sqlite::Handle<db::Read> h(*app_db());
+    const auto rows = h.query_as<std::int64_t, std::string, std::int64_t, std::int64_t>(
+        "SELECT id, title, done, updated_at FROM items WHERE user_id = ? ORDER BY updated_at DESC LIMIT 20", u->id);
+    std::string lis;
+    lis.reserve(8192);
+    for (const auto& [id, title, done, updated] : rows) {
+        lis += html::li(html::attr.id(std::format("item-{}", id)), done != 0 ? " .item.done" : " .item",
+                        html::input(html::attr.type("checkbox"), html::attr.name("done"),
+                                    htmx::attr::post(std::format("/app/items/{}/toggle", id)),
+                                    htmx::attr::target(std::format("#item-{}", id)), htmx::attr::swap_outer_html()),
+                        html::span(" .title", title), html::time_el(" .ago", std::to_string(updated)))
+                   .str;
+    }
+    return web::to_response(html::ul(html::attr.id("items"), " .items", html::raw(std::move(lis))));
+}
+
+// SSE fan-out: GET /bare/notify publishes one event; every open /bare/live stream sends it.
+struct Live {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::uint64_t gen = 0;
+    std::string msg;
+};
+
+inline auto live() -> Live& {
+    static Live l;
+    return l;
+}
+
+inline void live_stream(const web::Request& /*req*/, web::SSEWriter& w) {
+    auto& l = live();
+    std::uint64_t seen = 0;
+    {
+        const std::scoped_lock lock(l.mu);
+        seen = l.gen;
+    }
+    while (true) {
+        std::string msg;
+        {
+            std::unique_lock lock(l.mu);
+            if (!l.cv.wait_for(lock, std::chrono::seconds(1), [&] { return l.gen != seen; })) {
+                lock.unlock();
+                if (!w.alive()) {
+                    return;
+                }
+                continue;
+            }
+            seen = l.gen;
+            msg = l.msg;
+        }
+        w.send(msg, "update", std::to_string(seen));
+    }
+}
+
+inline auto live_notify() -> web::Response {
+    // The fragment an htmx sse-swap would put in place.
+    auto frag = html::div(html::attr.id("count"), " .badge", html::span("3 new"), html::span(" .ago", "just now")).str;
+    auto& l = live();
+    {
+        const std::scoped_lock lock(l.mu);
+        ++l.gen;
+        l.msg = std::move(frag);
+    }
+    l.cv.notify_all();
+    return plain();
+}
+
 inline auto make_routes() -> std::vector<web::Route> {
     const std::vector<web::Middleware> app_guards{web::security::middleware(), web::csrf::middleware};
     std::vector<web::Route> routes;
@@ -128,6 +314,37 @@ inline auto make_routes() -> std::vector<web::Route> {
             },
             app);
     }
+    add(
+        "/app/signin", [](const web::Request&) -> web::Response { return web::to_response(seal_session("user-3")); },
+        {}, true);
+    add("/app/me", [](const web::Request& req) -> web::Response { return me_page(req); }, {}, true);
+    add("/app/items", [](const web::Request& req) -> web::Response { return items_partial(req); }, {}, true);
+    add(
+        "/api/token",
+        [](const web::Request&) -> web::Response {
+            return web::to_response(web::auth::tokens::detail::make_access_token(
+                {.user_id = "user-3", .session_id = "0123456789abcdef0123456789abcdef"},
+                web::auth::tokens::detail::unix_now() + 3600));
+        },
+        {}, false);
+    {
+        web::Route r;
+        r.path = "/api/me";
+        r.get = [](const web::Request&) -> web::Response {
+            const auto& p = web::api::principal<web::auth::tokens::Principal>();
+            return web::Response{.body = std::format(R"({{"user":"{}"}})", p.user_id),
+                                 .content_type = "application/json"};
+        };
+        r.guards = {web::auth::tokens::guard()};
+        routes.push_back(std::move(r));
+    }
+    {
+        web::Route r;
+        r.path = "/bare/live";
+        r.sse = live_stream;
+        routes.push_back(std::move(r));
+    }
+    add("/bare/notify", [](const web::Request&) -> web::Response { return live_notify(); }, {}, false);
     // Filler routes so matching is not trivially cheap (typical app has 20-60).
     for (int i = 0; i < 40; ++i) {
         add(
@@ -171,6 +388,7 @@ public:
             cfg.port = port_;
             cfg.binds = {"127.0.0.1"};
             cfg.request_threads = request_threads;
+            init_app_db();
             static const auto routes = make_routes();
             ::setenv("REVET_LOG_LEVEL", "error", 1);
             ::setenv("REVET_COOKIE_KEY", "4f1c9a0e5b7d3c2a8e6f0b1d9c7a5e3f2b4d6c8a0e1f3b5d7c9a2e4f6b8d0c1a", 0);
@@ -199,6 +417,10 @@ public:
             ::kill(pid_, SIGKILL);
             int st = 0;
             ::waitpid(pid_, &st, 0);
+            for (const char* ext : {"", "-wal", "-shm"}) {
+                std::error_code ec;
+                std::filesystem::remove(app_db_path(pid_).string() + ext, ec);
+            }
             pid_ = -1;
         }
     }
@@ -416,6 +638,21 @@ inline auto get_req(std::string_view path, bool gzip = false, std::string_view c
     return r;
 }
 
+// An htmx GET: what the browser sends when a swap fetches a section.
+inline auto htmx_get_req(std::string_view path, std::string_view cookie, std::string_view target) -> std::string {
+    return std::format("GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: revet_perf/1.0\r\nAccept: */*\r\n"
+                       "Accept-Encoding: gzip, deflate, br\r\nHX-Request: true\r\nHX-Target: {}\r\n"
+                       "HX-Current-URL: http://127.0.0.1/app\r\nCookie: {}\r\nConnection: keep-alive\r\n\r\n",
+                       path, target, cookie);
+}
+
+inline auto bearer_get_req(std::string_view path, std::string_view token) -> std::string {
+    return std::format(
+        "GET {} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: revet_perf/1.0\r\nAccept: application/json\r\n"
+        "Authorization: Bearer {}\r\nConnection: keep-alive\r\n\r\n",
+        path, token);
+}
+
 inline auto post_req(std::string_view path, std::string_view body, std::string_view cookie, std::string_view token)
     -> std::string {
     return std::format("POST {} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: revet_perf/1.0\r\n"
@@ -445,6 +682,80 @@ inline auto make_session(int port) -> std::optional<Session> {
     s.cookie = std::string(sc);
     return s;
 }
+
+// ── SSE fan-out client ─────────────────────────────────────────────────────────
+// `n` open /bare/live streams. publish() sends one notify and returns once every stream has the event.
+class Fanout {
+public:
+    Fanout() = default;
+    Fanout(const Fanout&) = delete;
+    auto operator=(const Fanout&) -> Fanout& = delete;
+    Fanout(Fanout&&) = delete;
+    auto operator=(Fanout&&) -> Fanout& = delete;
+    ~Fanout() {
+        for (const auto& s : subs_) {
+            ::close(s.fd);
+        }
+    }
+    auto open(int port, int n) -> bool {
+        for (int i = 0; i < n; ++i) {
+            Sub s{.fd = ServerProc::connect_fd(port)};
+            if (s.fd < 0) {
+                return false;
+            }
+            constexpr std::string_view req =
+                "GET /bare/live HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
+            if (::send(s.fd, req.data(), req.size(), 0) != static_cast<ssize_t>(req.size())) {
+                ::close(s.fd);
+                return false;
+            }
+            subs_.push_back(std::move(s));
+        }
+        for (auto& s : subs_) {
+            if (!read_until(s, "\r\n\r\n", "HTTP/1.1 200")) {
+                return false;
+            }
+        }
+        // Each stream must be waiting before the first event.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        notify_ = std::make_unique<Client>(port);
+        return true;
+    }
+    [[nodiscard]] auto publish() -> bool {
+        if (notify_->roundtrip(get_req("/bare/notify")) != 200) {
+            return false;
+        }
+        return std::ranges::all_of(subs_, [](Sub& s) { return read_until(s, "\n\n"); });
+    }
+
+private:
+    struct Sub {
+        int fd = -1;
+        std::string buf;
+    };
+    // Reads until `end` is in the buffer, then drops through it.
+    static auto read_until(Sub& s, std::string_view end, std::string_view must_start = {}) -> bool {
+        std::array<char, 4096> tmp{};
+        while (true) {
+            if (const auto at = s.buf.find(end); at != std::string::npos) {
+                const bool ok = s.buf.starts_with(must_start);
+                s.buf.erase(0, at + end.size());
+                return ok;
+            }
+            const ssize_t n = ::recv(s.fd, tmp.data(), tmp.size(), 0);
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n <= 0) {
+                return false;
+            }
+            s.buf.append(tmp.data(), static_cast<std::size_t>(n));
+        }
+    }
+    std::vector<Sub> subs_;
+    std::unique_ptr<Client> notify_;
+};
 
 // ── Load generator ─────────────────────────────────────────────────────────────
 
