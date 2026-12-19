@@ -75,6 +75,16 @@ TEST_CASE("Base64 Encoding/Decoding", "[sanitize]") {
         const std::string encoded = sanitize::base64_encode(binary);
         REQUIRE(sanitize::base64_decode(encoded) == binary);
     }
+
+    SECTION("Rejects non-zero trailing padding bits and malformed padding") {
+        REQUIRE(sanitize::base64_decode("aGVsbG9=").empty()); // non-zero low 2 bits
+        REQUIRE(sanitize::base64_decode("YR==").empty());     // non-zero low 4 bits
+        REQUIRE(sanitize::base64_decode("YQ=a").empty());     // trailing junk after '='
+        REQUIRE(sanitize::base64_decode("Zm9v=").empty());    // padding after full group
+        REQUIRE(sanitize::base64_decode("Z").empty());        // impossible 1-char tail
+        REQUIRE(sanitize::base64_decode("YQ==") == "a");      // canonical 2-pad
+        REQUIRE(sanitize::base64_decode("aGVsbG8") == "hello"); // valid unpadded
+    }
 }
 
 // ── Scanner ───────────────────────────────────────────────────────────────────

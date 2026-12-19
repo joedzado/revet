@@ -269,6 +269,12 @@ TEST_CASE("api_keys: handle() and manage() create, show once, and revoke within 
     empty_scopes.form.data["ak_action"] = "create";
     empty_scopes.form.data["ak_name"] = "nothing";
     REQUIRE(ak::handle(empty_scopes, h, page).error);
+
+    web::Request bad_days = req;
+    bad_days.form.data["ak_days"] = "-5";
+    REQUIRE(ak::handle(bad_days, h, page).error);
+    bad_days.form.data["ak_days"] = "9999";
+    REQUIRE(ak::handle(bad_days, h, page).error);
 }
 
 TEST_CASE("api_keys: a checked key is served from memory; revoke and cache_ttl apply", "[auth][db]") {

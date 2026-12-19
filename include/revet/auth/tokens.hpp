@@ -121,19 +121,33 @@ inline auto hash_secret(std::string_view secret) -> std::string {
 // Keyed BLAKE2b over the token body, under a key derived from REVET_COOKIE_KEY. base64url, 16 bytes.
 inline auto refresh_mac(std::string_view body) -> std::string {
     web::crypto::init();
-    web::crypto::Key cookie_key{};
-    web::crypto::get_key(cookie_key);
-    std::array<unsigned char, crypto_generichash_KEYBYTES> key{};
     constexpr std::string_view k_context = "revet-refresh-mac-v1";
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    crypto_generichash(key.data(), key.size(), reinterpret_cast<const unsigned char*>(k_context.data()),
-                       k_context.size(), cookie_key.data(), cookie_key.size());
-    sodium_memzero(cookie_key.data(), cookie_key.size());
     std::array<unsigned char, 16> mac{};
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    crypto_generichash(mac.data(), mac.size(), reinterpret_cast<const unsigned char*>(body.data()), body.size(),
-                       key.data(), key.size());
-    sodium_memzero(key.data(), key.size());
+    if (const auto& frozen = web::crypto::detail::frozen_key(); frozen.set.load(std::memory_order_acquire)) {
+        static std::once_flag once;
+        static std::array<unsigned char, crypto_generichash_KEYBYTES> derived_key{};
+        std::call_once(once, [&] -> void {
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
+            crypto_generichash(derived_key.data(), derived_key.size(),
+                               reinterpret_cast<const unsigned char*>(k_context.data()), k_context.size(),
+                               frozen.key.data(), frozen.key.size());
+        });
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
+        crypto_generichash(mac.data(), mac.size(), reinterpret_cast<const unsigned char*>(body.data()), body.size(),
+                           derived_key.data(), derived_key.size());
+    } else {
+        web::crypto::Key cookie_key{};
+        web::crypto::get_key(cookie_key);
+        std::array<unsigned char, crypto_generichash_KEYBYTES> key{};
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
+        crypto_generichash(key.data(), key.size(), reinterpret_cast<const unsigned char*>(k_context.data()),
+                           k_context.size(), cookie_key.data(), cookie_key.size());
+        sodium_memzero(cookie_key.data(), cookie_key.size());
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
+        crypto_generichash(mac.data(), mac.size(), reinterpret_cast<const unsigned char*>(body.data()), body.size(),
+                           key.data(), key.size());
+        sodium_memzero(key.data(), key.size());
+    }
     std::string out(sodium_base64_ENCODED_LEN(mac.size(), sodium_base64_VARIANT_URLSAFE_NO_PADDING), '\0');
     sodium_bin2base64(out.data(), out.size(), mac.data(), mac.size(), sodium_base64_VARIANT_URLSAFE_NO_PADDING);
     out.resize(std::strlen(out.c_str()));
@@ -143,9 +157,18 @@ inline auto refresh_mac(std::string_view body) -> std::string {
 // <session id>.<generation>.<secret>.<mac>
 inline auto make_refresh_token(std::string_view session_id, long long generation,
                                std::string_view secret) -> std::string {
-    const auto body = std::string(session_id) + "." + std::to_string(generation) + "." + std::string(secret);
+    const auto gen_str = std::to_string(generation);
+    std::string body;
+    body.reserve(session_id.size() + 1 + gen_str.size() + 1 + secret.size() + 1 + 24);
+    body.append(session_id);
+    body.push_back('.');
+    body.append(gen_str);
+    body.push_back('.');
+    body.append(secret);
     const auto mac = refresh_mac(body);
-    return body + "." + mac;
+    body.push_back('.');
+    body.append(mac);
+    return body;
 }
 
 struct ParsedRefresh {
@@ -225,6 +248,8 @@ void create_schema(H& h) {
            " expires_at BIGINT NOT NULL,"
            " revoked_at BIGINT)");
     h.exec("CREATE INDEX IF NOT EXISTS auth_sessions_user ON auth_sessions (user_id)");
+    h.exec("CREATE INDEX IF NOT EXISTS auth_sessions_expires ON auth_sessions (expires_at)");
+    h.exec("CREATE INDEX IF NOT EXISTS auth_sessions_revoked ON auth_sessions (revoked_at)");
 }
 
 // Check an access token. No database read. Expired, tampered, or foreign tokens give nullopt.

@@ -813,6 +813,25 @@ inline auto base64_decode_into(std::string_view in, uint8_t* dst_start) noexcept
             valb -= 8;
         }
     }
+    if (i < n) {
+        if (src[i] != '=') {
+            return 0;
+        }
+        const size_t pad = n - i;
+        for (size_t j = i; j < n; ++j) {
+            if (src[j] != '=') {
+                return 0;
+            }
+        }
+        if ((valb == -4 && pad != 2) || (valb == -6 && pad != 1) || (valb != -4 && valb != -6)) {
+            return 0;
+        }
+    } else if (valb == -2) {
+        return 0;
+    }
+    if ((valb == -4 && (val & 0x0FU) != 0) || (valb == -6 && (val & 0x03U) != 0)) {
+        return 0;
+    }
     return static_cast<size_t>(dst - dst_start);
 }
 

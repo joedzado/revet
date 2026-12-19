@@ -66,6 +66,15 @@ TEST_CASE("security::is_safe_outbound_url blocks SSRF targets") {
     REQUIRE(!web::security::is_safe_outbound_url("http://192.168.1.1/hook"));
     REQUIRE(!web::security::is_safe_outbound_url("http://[::1]/hook"));
     REQUIRE(!web::security::is_safe_outbound_url("http://[::ffff:127.0.0.1]/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://2130706433/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://0x7f000001/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://127.1/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://localhost./hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://foo.internal./hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://[fe80::1%25eth0]/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://[64:ff9b::127.0.0.1]/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://198.18.0.1/hook"));
+    REQUIRE(!web::security::is_safe_outbound_url("http://127.0.0.1\\evil.com/"));
     REQUIRE(web::security::is_safe_outbound_url("http://127.0.0.1:8080/hook", true));
 }
 
@@ -128,6 +137,16 @@ TEST_CASE("proc::run captures stdout, enforces timeout and max_output_bytes") {
     const auto timed = web::proc::run({"/bin/sleep", "2"}, {.timeout = std::chrono::milliseconds(50)});
     REQUIRE(!timed.ok());
     REQUIRE(timed.timed_out);
+}
+
+TEST_CASE("proc::run overrides existing environment variables via extra_env") {
+    ::setenv("REVET_PROC_OVERRIDE_TEST", "old-val", 1);
+    const auto res = web::proc::run(
+        {"/usr/bin/printenv", "REVET_PROC_OVERRIDE_TEST"},
+        {.extra_env = {"REVET_PROC_OVERRIDE_TEST=new-val"}});
+    ::unsetenv("REVET_PROC_OVERRIDE_TEST");
+    REQUIRE(res.ok());
+    REQUIRE(res.out == "new-val\n");
 }
 
 TEST_CASE("revet::Email CTRE regex compiles and validates addresses") {

@@ -42,7 +42,7 @@ struct Decision {
 
 class Limiter {
 public:
-    explicit Limiter(Rule rule) : rule_(sanitize(rule)) {}
+    explicit Limiter(Rule rule) : rule_(sanitize(rule)), full_after_(compute_full_after(rule_)) {}
 
     [[nodiscard]] static auto make(Rule rule) -> std::shared_ptr<Limiter> {
         return std::make_shared<Limiter>(rule);
@@ -122,18 +122,22 @@ private:
         return r;
     }
 
+    static auto compute_full_after(const Rule& r) -> Clock::duration {
+        constexpr double k_max_expire_secs = 365.0 * 86400.0 * 100.0;
+        const double secs = std::min(r.burst / r.per_second, k_max_expire_secs);
+        return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(secs));
+    }
+
     // A bucket idle long enough to be full again is the same as no bucket: drop it.
     void expire(Clock::time_point now) {
-        constexpr double k_max_expire_secs = 365.0 * 86400.0 * 100.0;
-        const double secs = std::min(rule_.burst / rule_.per_second, k_max_expire_secs);
-        const auto full_after = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(secs));
-        while (!lru_.empty() && now - lru_.back().updated >= full_after) {
+        while (!lru_.empty() && now - lru_.back().updated >= full_after_) {
             index_.erase(lru_.back().key);
             lru_.pop_back();
         }
     }
 
     Rule rule_;
+    Clock::duration full_after_;
     mutable std::mutex mu_;
     std::list<Bucket> lru_; // most recently used first
     std::unordered_map<std::string_view, std::list<Bucket>::iterator, SvHash, std::equal_to<>> index_;
@@ -150,11 +154,16 @@ struct Net {
 };
 
 inline auto parse_ip(std::string_view text, std::array<unsigned char, 16>& out) -> int {
-    const std::string s(text);
-    if (inet_pton(AF_INET, s.c_str(), out.data()) == 1) {
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    if (text.empty() || text.size() >= buf.size() || text.contains('\0')) {
+        return 0;
+    }
+    std::memcpy(buf.data(), text.data(), text.size());
+    buf[text.size()] = '\0';
+    if (inet_pton(AF_INET, buf.data(), out.data()) == 1) {
         return AF_INET;
     }
-    if (inet_pton(AF_INET6, s.c_str(), out.data()) == 1) {
+    if (inet_pton(AF_INET6, buf.data(), out.data()) == 1) {
         return AF_INET6;
     }
     return 0;
@@ -218,7 +227,23 @@ inline auto parse_net(std::string_view text) -> std::optional<Net> {
 
 inline auto in_net(const Net& n, std::string_view ip) -> bool {
     std::array<unsigned char, 16> a{};
-    if (parse_ip(ip, a) != n.family) {
+    int fam = parse_ip(ip, a);
+    if (fam == AF_INET6 && n.family == AF_INET) {
+        bool mapped = true;
+        for (std::size_t i = 0; i < 10; ++i) {
+            if (a.at(i) != 0) {
+                mapped = false;
+                break;
+            }
+        }
+        if (mapped && a.at(10) == 0xFFU && a.at(11) == 0xFFU) {
+            for (std::size_t i = 0; i < 4; ++i) {
+                a.at(i) = a.at(12 + i);
+            }
+            fam = AF_INET;
+        }
+    }
+    if (fam != n.family) {
         return false;
     }
     int bits = n.prefix;
@@ -308,7 +333,7 @@ inline auto client_ip(const Request& req) -> std::string {
 
 inline auto too_many(const Request& req, std::chrono::seconds retry_after) -> Response {
     Response resp;
-    if (req.path.path.starts_with("/api/") || req.headers.get("accept").contains("application/json")) {
+    if (req.path.path.starts_with("/api/") || req.headers.get_view("accept").contains("application/json")) {
         resp = api::error(status::too_many_requests, "rate limit exceeded");
     } else {
         resp.body = "429 Too Many Requests";

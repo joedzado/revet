@@ -200,7 +200,7 @@ inline auto wrapped_base64(std::string_view bytes) -> std::string {
 }
 
 inline auto has_line_break(std::string_view s) -> bool {
-    return s.find_first_of("\r\n") != std::string_view::npos;
+    return s.find_first_of("\r\n\0", 0, 3) != std::string_view::npos;
 }
 
 inline auto http_date(std::chrono::system_clock::time_point tp) -> std::string {
@@ -384,17 +384,20 @@ private:
                 error = e.what();
             }
             ++item.attempts;
-            const auto at = item.message.to.rfind('@');
-            const auto domain = at == std::string::npos ? std::string("?") : item.message.to.substr(at + 1);
 
             lock.lock();
             busy_ = false;
-            if (!ok && item.attempts < attempts_) {
-                log::warn("mail to @{} failed ({}), will retry", domain, error);
-                item.due = Clock::now() + backoff(item.attempts);
-                queue_.push_back(std::move(item));
-            } else if (!ok) {
-                log::error("mail to @{} given up after {} attempts: {}", domain, item.attempts, error);
+            if (!ok) {
+                const auto at = item.message.to.rfind('@');
+                const std::string_view domain =
+                    at == std::string::npos ? std::string_view("?") : std::string_view(item.message.to).substr(at + 1);
+                if (item.attempts < attempts_) {
+                    log::warn("mail to @{} failed ({}), will retry", domain, error);
+                    item.due = Clock::now() + backoff(item.attempts);
+                    queue_.push_back(std::move(item));
+                } else {
+                    log::error("mail to @{} given up after {} attempts: {}", domain, item.attempts, error);
+                }
             }
             idle_cv_.notify_all();
         }

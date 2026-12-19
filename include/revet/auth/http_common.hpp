@@ -31,14 +31,14 @@ inline void truncate_utf8(std::string& s, std::size_t max_bytes) {
 // No Authorization header: nullopt, fine. One that is not a Bearer token that verifies: a 401,
 // never a quiet downgrade to anonymous.
 inline auto optional_user(const web::Request& req) -> std::expected<std::optional<tokens::Principal>, web::Response> {
-    const auto header = req.headers.get("authorization");
+    const auto header = req.headers.get_view("authorization");
     if (header.empty()) {
         return std::optional<tokens::Principal>{};
     }
-    if (!std::string_view(header).starts_with("Bearer ")) {
+    if (header.size() < 7 || !web::detail::ascii_iequals(header.substr(0, 7), "bearer ")) {
         return std::unexpected(web::api::error(web::status::unauthorized, "unauthorized"));
     }
-    auto p = tokens::verify_access(std::string_view(header).substr(7));
+    auto p = tokens::verify_access(header.substr(7));
     if (!p) {
         return std::unexpected(web::api::error(web::status::unauthorized, "unauthorized"));
     }

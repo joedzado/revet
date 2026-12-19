@@ -8,6 +8,7 @@
 #include <mutex>
 #include <optional>
 #include <sodium.h>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unistd.h>
@@ -253,6 +254,14 @@ inline auto decrypt(std::string_view encrypted) -> std::string {
         return {};
     }
     init();
+    if (num_bytes <= 64) {
+        std::array<unsigned char, 64> raw{};
+        std::array<char, 129> hex{};
+        randombytes_buf(raw.data(), num_bytes);
+        sodium_bin2hex(hex.data(), num_bytes * 2 + 1, raw.data(), num_bytes);
+        sodium_memzero(raw.data(), num_bytes);
+        return std::string(hex.data(), num_bytes * 2);
+    }
     std::vector<unsigned char> raw(num_bytes);
     randombytes_buf(raw.data(), raw.size());
     std::string hex(num_bytes * 2 + 1, '\0');

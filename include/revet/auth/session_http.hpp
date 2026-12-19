@@ -128,10 +128,10 @@ template<typename Open>
 auto delete_account(const web::Request& /*req*/, Open open) -> web::Response {
     const auto& who = web::api::principal<tokens::Principal>();
     auto h = open();
-    if (!user_exists(h, who.user_id)) {
-        return web::api::error(web::status::not_found, "not_found");
-    }
     if (!tokens::session_active(h, who.session_id)) {
+        if (!user_exists(h, who.user_id)) {
+            return web::api::error(web::status::not_found, "not_found");
+        }
         return web::api::error(web::status::unauthorized, "unauthorized");
     }
     if (!delete_user(h, who.user_id)) {

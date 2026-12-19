@@ -43,7 +43,10 @@ auto as_view(const Sha256& h) -> std::string_view {
 
 auto check_client_data(const Config& cfg, std::string_view expected_type, std::string_view challenge,
                        std::string_view json) -> std::expected<Sha256, Error> {
-    simdjson::dom::parser parser;
+    constexpr std::size_t k_max_retained_parser = 64UL * 1024UL;
+    thread_local simdjson::dom::parser tl_parser;
+    simdjson::dom::parser local_parser;
+    auto& parser = json.size() <= k_max_retained_parser ? tl_parser : local_parser;
     const simdjson::padded_string padded{json};
     simdjson::dom::element doc;
     if (parser.parse(padded).get(doc) != simdjson::SUCCESS) {

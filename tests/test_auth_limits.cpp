@@ -168,5 +168,20 @@ TEST_CASE("auth limits: a request that names no valid address is only limited by
     REQUIRE(lim::detail::email_key(from("1.1.1.1", "")).empty());
     REQUIRE(lim::detail::email_key(from("1.1.1.1", "[]")).empty());
     REQUIRE(lim::detail::email_key(from("1.1.1.1", R"({"email":"A@B.CO"})")) == "email:a@b.co");
+
+    // Malformed / non-email requests must not burn the global all_mail bucket.
+    lim::detail::reset();
+    const auto guards = lim::magic_request();
+    for (int i = 0; i < 10; ++i) {
+        REQUIRE(call(guards, from("198.20.0." + std::to_string(i + 1), R"({"email":"not-valid"})")).body == "ok");
+    }
+    // Global quota (6) is still untouched for real emails.
+    REQUIRE(call(guards, mail_request("198.20.1.1", "real@example.com")).body == "ok");
+
+    // Long credential_id is hashed to a bounded bucket key (prevents 140 MB map key bloat).
+    const std::string long_id(1000, 'z');
+    const auto bk = lim::detail::body_key(from("1.1.1.1", R"({"credential_id":")" + long_id + R"("})"));
+    REQUIRE(!bk.empty());
+    REQUIRE(bk.size() <= 80);
 }
 // NOLINTEND(bugprone-throwing-static-initialization,cert-err58-cpp)

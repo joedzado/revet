@@ -209,17 +209,17 @@ struct Consumed {
 
 template<typename H>
 auto issue_challenge(H& h, std::string_view purpose, std::string_view user_id, long long now) -> Issued {
-    h.exec("DELETE FROM auth_challenges WHERE expires_at <= ?", now);
-    const auto id = random_bytes(16);
-    std::string hex((id.size() * 2) + 1, '\0');
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast): libsodium takes unsigned char*
-    sodium_bin2hex(hex.data(), hex.size(), reinterpret_cast<const unsigned char*>(id.data()), id.size());
-    hex.pop_back();
+    static std::atomic<long long> last_sweep{0};
+    if (auto prev = last_sweep.load(std::memory_order_relaxed);
+        now - prev >= 60 && last_sweep.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+        h.exec("DELETE FROM auth_challenges WHERE expires_at <= ?", now);
+    }
+    const auto hex = web::crypto::random_hex(16);
     const auto challenge = random_bytes(32);
+    const auto b64 = webauthn::base64url_encode(challenge);
     h.exec("INSERT INTO auth_challenges (id, purpose, challenge, user_id, expires_at) VALUES (?, ?, ?, ?, ?)", hex,
-           std::string(purpose), webauthn::base64url_encode(challenge), std::string(user_id),
-           now + config().challenge_ttl.count());
-    return {.challenge_id = hex, .challenge = webauthn::base64url_encode(challenge)};
+           std::string(purpose), b64, std::string(user_id), now + config().challenge_ttl.count());
+    return {.challenge_id = hex, .challenge = b64};
 }
 
 // Deletes the row as it reads it, so a challenge can be answered once.
@@ -454,23 +454,27 @@ auto finish_login(H& h, std::string_view challenge_id, std::string_view credenti
         }
     }
 
-    detail::Tx<H> tx(h);
-    const auto ch = detail::consume_challenge(h, challenge_id, now);
-    if (!ch || ch->purpose != detail::k_login) {
+    std::optional<detail::Consumed> ch;
+    std::string user_id;
+    std::string public_key_b64;
+    long long stored_count = 0;
+    {
+        detail::Tx<H> tx(h);
+        ch = detail::consume_challenge(h, challenge_id, now);
+        if (!ch || ch->purpose != detail::k_login) {
+            tx.commit();
+            return detail::fail(Failure::Kind::challenge_invalid);
+        }
+        const auto rows = h.template query_as<std::string, std::string, long long>(
+            "SELECT user_id, public_key, sign_count FROM auth_passkeys WHERE credential_id = ?",
+            std::string(credential_id_b64));
         tx.commit();
-        return detail::fail(Failure::Kind::challenge_invalid);
+        if (rows.empty()) {
+            return detail::fail(Failure::Kind::unknown_credential);
+        }
+        std::tie(user_id, public_key_b64, stored_count) = rows.front();
     }
-
-    const auto rows = h.template query_as<std::string, std::string, long long>(
-        "SELECT user_id, public_key, sign_count FROM auth_passkeys WHERE credential_id = ?",
-        std::string(credential_id_b64));
-    if (rows.empty()) {
-        tx.commit();
-        return detail::fail(Failure::Kind::unknown_credential);
-    }
-    const auto& [user_id, public_key_b64, stored_count] = rows.front();
     if (handle && *handle != user_id) {
-        tx.commit();
         return detail::fail(Failure::Kind::user_mismatch);
     }
     const auto public_key = webauthn::base64url_decode(public_key_b64);
@@ -478,14 +482,15 @@ auto finish_login(H& h, std::string_view challenge_id, std::string_view credenti
         throw std::runtime_error("auth: stored passkey public key is corrupt");
     }
 
+    // Verify ECDSA + JSON + CBOR outside the DB write lock.
     const auto verified = webauthn::verify_assertion(config().rp, ch->challenge, *public_key,
                                                      static_cast<std::uint32_t>(stored_count), *cdj, *ad, *sig);
     if (!verified) {
-        tx.commit();
         return detail::fail(Failure::Kind::verification_failed, verified.error());
     }
 
     // Compare-and-swap on the counter so two logins racing on one credential cannot both succeed.
+    detail::Tx<H> tx(h);
     const auto won =
         h.template scalar<std::string>("UPDATE auth_passkeys SET sign_count = ?, backup_state = ?, last_used_at = ?"
                                        " WHERE credential_id = ? AND sign_count = ? RETURNING credential_id",

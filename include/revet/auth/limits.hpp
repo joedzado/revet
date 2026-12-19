@@ -75,7 +75,7 @@ inline auto body_key(const Request& req) -> std::string {
         revet::json::Document doc(req.raw_body);
         auto root = doc.root();
         if (const auto id = root.get("credential_id", ""); !id.empty() && id.size() <= 1400) {
-            return "cred:" + id;
+            return id.size() <= 64 ? "cred:" + id : "cred#:" + web::crypto::sha256_hex(id);
         }
         if (const auto rt = root.get("refresh_token", ""); !rt.empty()) {
             const auto dot = rt.find('.');
@@ -127,7 +127,9 @@ inline auto anonymous() -> std::vector<Middleware> {
 inline auto magic_request() -> std::vector<Middleware> {
     const auto& l = detail::limiters();
     return {rate_limit::by_ip(l.ip), rate_limit::by_key(l.email, detail::email_key),
-            rate_limit::by_key(l.all_mail, [](const Request&) -> std::string { return {"mail"}; })};
+            rate_limit::by_key(l.all_mail, [](const Request& req) -> std::string {
+                return detail::email_key(req).empty() ? std::string{} : std::string{"mail"};
+            })};
 }
 
 inline auto signed_in() -> std::vector<Middleware> {

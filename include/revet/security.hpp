@@ -64,14 +64,20 @@ inline auto current_nonce() -> std::string_view {
 }
 
 inline auto middleware(Options opts = {}) -> Middleware {
-    // Per-request constants, built once.
+    const std::string referrer_policy(opts.referrer_policy);
+    const std::string coop(opts.coop);
+    const std::string corp(opts.corp);
+    const std::string permissions_policy(opts.permissions_policy);
+    const std::string frame_ancestors(opts.frame_ancestors);
+    const bool strict_csp = opts.strict_csp;
     const std::string frame_csp =
-        opts.frame_ancestors.empty() ? std::string{} : std::format("frame-ancestors {}", opts.frame_ancestors);
+        frame_ancestors.empty() ? std::string{} : std::format("frame-ancestors {}", frame_ancestors);
     const std::string hsts =
         opts.hsts_max_age > 0 ? std::format("max-age={}; includeSubDomains", opts.hsts_max_age) : std::string{};
-    return [opts, frame_csp, hsts](const Request&, const Next& next) -> Response {
+    return [referrer_policy, coop, corp, permissions_policy, frame_ancestors, strict_csp, frame_csp,
+            hsts](const Request&, const Next& next) -> Response {
         auto& slot = detail::nonce_slot();
-        slot = opts.strict_csp ? detail::generate_nonce() : std::string{};
+        slot = strict_csp ? detail::generate_nonce() : std::string{};
 
         Response resp = next();
         // Room for the headers below up front: inserting them one by one would regrow both of the
@@ -84,23 +90,23 @@ inline auto middleware(Options opts = {}) -> Middleware {
         }
 
         detail::set_if_missing(resp.headers, "X-Content-Type-Options", "nosniff");
-        detail::set_if_missing(resp.headers, "Referrer-Policy", opts.referrer_policy);
-        detail::set_if_missing(resp.headers, "Cross-Origin-Opener-Policy", opts.coop);
-        detail::set_if_missing(resp.headers, "Cross-Origin-Resource-Policy", opts.corp);
-        detail::set_if_missing(resp.headers, "Permissions-Policy", opts.permissions_policy);
+        detail::set_if_missing(resp.headers, "Referrer-Policy", referrer_policy);
+        detail::set_if_missing(resp.headers, "Cross-Origin-Opener-Policy", coop);
+        detail::set_if_missing(resp.headers, "Cross-Origin-Resource-Policy", corp);
+        detail::set_if_missing(resp.headers, "Permissions-Policy", permissions_policy);
 
-        if (opts.frame_ancestors == "'none'") {
+        if (frame_ancestors == "'none'") {
             detail::set_if_missing(resp.headers, "X-Frame-Options", "DENY");
-        } else if (opts.frame_ancestors == "'self'") {
+        } else if (frame_ancestors == "'self'") {
             detail::set_if_missing(resp.headers, "X-Frame-Options", "SAMEORIGIN");
         }
 
         if (!detail::has_header_ci(resp.headers, "Content-Security-Policy")) {
-            if (opts.strict_csp) {
+            if (strict_csp) {
                 std::string csp = std::format(
                     "script-src 'nonce-{}' 'strict-dynamic' 'report-sample'; object-src 'none'; base-uri 'none'", slot);
-                if (!opts.frame_ancestors.empty()) {
-                    csp += std::format("; frame-ancestors {}", opts.frame_ancestors);
+                if (!frame_ancestors.empty()) {
+                    csp += std::format("; frame-ancestors {}", frame_ancestors);
                 }
                 resp.headers["Content-Security-Policy"] = std::move(csp);
             } else if (!frame_csp.empty()) {
@@ -122,6 +128,7 @@ namespace detail {
 [[nodiscard]] inline auto is_private_ipv4(uint32_t host_order) noexcept -> bool {
     const auto a = static_cast<uint8_t>((host_order >> 24U) & 0xFFU);
     const auto b = static_cast<uint8_t>((host_order >> 16U) & 0xFFU);
+    const auto c = static_cast<uint8_t>((host_order >> 8U) & 0xFFU);
     if (a == 0 || a == 10 || a == 127 || a >= 224) {
         return true;
     }
@@ -134,20 +141,26 @@ namespace detail {
     if (a == 172 && b >= 16 && b <= 31) {
         return true;
     }
-    return a == 192 && b == 168;
+    if (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2)))) {
+        return true;
+    }
+    if (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) {
+        return true;
+    }
+    return a == 203 && b == 0 && c == 113;
 }
 
 [[nodiscard]] inline auto is_private_ipv6(const in6_addr& addr) noexcept -> bool {
     const auto* b = addr.s6_addr;
-    bool all_zero = true;
-    for (int i = 0; i < 15; ++i) {
+    bool zero_12 = true;
+    for (int i = 0; i < 12; ++i) {
         if (b[i] != 0) {
-            all_zero = false;
+            zero_12 = false;
             break;
         }
     }
-    if (all_zero && (b[15] == 0 || b[15] == 1)) {
-        return true;
+    if (zero_12) {
+        return true; // ::/96 (includes ::, ::1, and deprecated IPv4-compatible addresses)
     }
     if ((b[0] & 0xFEU) == 0xFCU || b[0] == 0xFFU) {
         return true;
@@ -155,14 +168,34 @@ namespace detail {
     if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) {
         return true;
     }
-    bool mapped = true;
-    for (int i = 0; i < 10; ++i) {
+    if (b[0] == 0x20U && b[1] == 0x02U) {
+        return true; // 2002::/16 (6to4)
+    }
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {
+        bool nat64 = true;
+        for (int i = 4; i < 12; ++i) {
+            if (b[i] != 0) {
+                nat64 = false;
+                break;
+            }
+        }
+        if (nat64) {
+            const uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24U) | (static_cast<uint32_t>(b[13]) << 16U) |
+                                (static_cast<uint32_t>(b[14]) << 8U) | static_cast<uint32_t>(b[15]);
+            return is_private_ipv4(v4);
+        }
+    }
+    bool zero_8 = true;
+    for (int i = 0; i < 8; ++i) {
         if (b[i] != 0) {
-            mapped = false;
+            zero_8 = false;
             break;
         }
     }
-    if (mapped && b[10] == 0xFFU && b[11] == 0xFFU) {
+    // ::ffff:0:0:0/96 (IPv4-translated) and ::ffff:0:0/96 (IPv4-mapped)
+    if (zero_8 && ((b[8] == 0xFFU && b[9] == 0xFFU && b[10] == 0 && b[11] == 0) ||
+                   (b[8] == 0 && b[9] == 0 && b[10] == 0xFFU && b[11] == 0xFFU))) {
         const uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24U) | (static_cast<uint32_t>(b[13]) << 16U) |
                             (static_cast<uint32_t>(b[14]) << 8U) | static_cast<uint32_t>(b[15]);
         return is_private_ipv4(v4);
@@ -190,7 +223,10 @@ namespace detail {
     } else {
         return false;
     }
-    const auto end_auth = rest.find_first_of("/?#");
+    const auto end_auth = rest.find_first_of("/?#\\");
+    if (rest.contains('\\')) {
+        return false;
+    }
     const std::string_view authority = end_auth == std::string_view::npos ? rest : rest.substr(0, end_auth);
     if (authority.empty() || authority.contains('@')) {
         return false;
@@ -202,11 +238,14 @@ namespace detail {
             return false;
         }
         host = authority.substr(1, close - 1);
+        if (host.contains('%')) {
+            return false; // reject IPv6 zone IDs
+        }
     } else {
         const auto colon = authority.rfind(':');
         host = colon == std::string_view::npos ? authority : authority.substr(0, colon);
     }
-    if (host.empty()) {
+    if (host.empty() || host.contains('%')) {
         return false;
     }
     if (allow_private) {
@@ -216,12 +255,15 @@ namespace detail {
     for (char& c : lower) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    if (lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") ||
+    while (!lower.empty() && lower.back() == '.') {
+        lower.pop_back();
+    }
+    if (lower.empty() || lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") ||
         lower.ends_with(".internal")) {
         return false;
     }
     in_addr v4{};
-    if (::inet_pton(AF_INET, lower.c_str(), &v4) == 1) {
+    if (::inet_pton(AF_INET, lower.c_str(), &v4) == 1 || ::inet_aton(lower.c_str(), &v4) == 1) {
         return !detail::is_private_ipv4(ntohl(v4.s_addr));
     }
     in6_addr v6{};

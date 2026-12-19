@@ -225,4 +225,32 @@ TEST_CASE("session http: deleting an account removes everything", "[auth][sessio
     });
     REQUIRE(again.status.code == 404);
 }
+
+TEST_CASE("session http: revoked session cannot delete account and optional_user accepts lowercase bearer",
+          "[auth][session]") {
+    Fixture fx;
+    std::string user;
+    tok::TokenPair pair;
+    {
+        W w(fx.pool);
+        user = auth::find_or_create_user(w, "t", "alice");
+        pair = tok::issue(w, user, "phone", tok::detail::unix_now());
+    }
+
+    web::Request lower_req;
+    lower_req.headers.data["authorization"] = "bearer " + pair.access_token;
+    const auto who = web::auth::http_detail::optional_user(lower_req);
+    REQUIRE(who.has_value());
+    REQUIRE(who->has_value());
+    REQUIRE((*who)->user_id == user);
+
+    {
+        W w(fx.pool);
+        REQUIRE(tok::revoke_session(w, user, pair.session_id));
+    }
+    const auto resp = guarded(bearer(pair.access_token), [&](const web::Request& r) -> web::Response {
+        return sess::delete_account(r, fx.open());
+    });
+    REQUIRE(resp.status.code == 401);
+}
 // NOLINTEND(bugprone-exception-escape,bugprone-unchecked-optional-access,cert-err33-c,cppcoreguidelines-special-member-functions)

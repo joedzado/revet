@@ -16,10 +16,10 @@
 #include <format>
 #include <limits>
 #include <list>
-#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "crypto.hpp"
 #include "hash.hpp"
@@ -208,12 +208,12 @@ class Throttle {
 public:
     Throttle(int max_failures, std::chrono::seconds lockout) : max_(std::max(1, max_failures)), lockout_(lockout) {}
 
-    auto locked(const std::string& key) -> bool {
+    auto locked(std::string_view key) -> bool {
         const std::scoped_lock lock(mu_);
         const auto it = index_.find(key);
         return it != index_.end() && it->second->until > std::chrono::steady_clock::now();
     }
-    void fail(const std::string& key) {
+    void fail(std::string_view key) {
         const std::scoped_lock lock(mu_);
         const auto now = std::chrono::steady_clock::now();
         if (const auto it = index_.find(key); it != index_.end()) {
@@ -239,7 +239,7 @@ public:
         }
 
         evict_if_full(now);
-        Entry e{.key = key, .failures = 1, .until = {}, .last_seen = now, .is_locked = false};
+        Entry e{.key = std::string(key), .failures = 1, .until = {}, .last_seen = now, .is_locked = false};
         if (e.failures >= max_) {
             e.until = now + lockout_;
             e.failures = 0;
@@ -251,7 +251,7 @@ public:
             index_.emplace(unlocked_lru_.front().key, unlocked_lru_.begin());
         }
     }
-    void reset(const std::string& key) {
+    void reset(std::string_view key) {
         const std::scoped_lock lock(mu_);
         const auto it = index_.find(key);
         if (it == index_.end()) {
@@ -304,12 +304,19 @@ private:
         }
     }
 
+    struct SvHash {
+        using is_transparent = void;
+        auto operator()(std::string_view s) const noexcept -> std::size_t {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
     std::mutex mu_;
     int max_;
     std::chrono::seconds lockout_;
     std::list<Entry> unlocked_lru_;
     std::list<Entry> locked_lru_;
-    std::map<std::string, std::list<Entry>::iterator> index_;
+    std::unordered_map<std::string_view, std::list<Entry>::iterator, SvHash, std::equal_to<>> index_;
 };
 
 } // namespace web::otp

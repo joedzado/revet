@@ -142,6 +142,8 @@ TEST_CASE("trusted proxies: CIDR ranges, IPv6, and unparseable entries", "[rate_
     REQUIRE_FALSE(t.contains("fe80::1"));
     REQUIRE_FALSE(t.contains("10.0.0.5"));
     REQUIRE_FALSE(t.contains("bogus"));
+    REQUIRE(t.contains("::ffff:192.168.44.2"));
+    REQUIRE_FALSE(t.contains("::ffff:192.169.0.1"));
 }
 
 TEST_CASE("by_ip: passes until the bucket is empty, then answers 429 with Retry-After", "[rate_limit]") {

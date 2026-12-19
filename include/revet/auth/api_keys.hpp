@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <charconv>
 #include <format>
 #include <functional>
 #include <map>
@@ -250,9 +251,18 @@ struct Cached {
     long long loaded_at = 0;
 };
 
+struct SvHash {
+    using is_transparent = void;
+    auto operator()(std::string_view sv) const noexcept -> std::size_t {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
 struct Cache {
+    static constexpr std::size_t k_max_entries = 4096;
     std::mutex m;
-    std::unordered_map<std::string, Cached> by_id;
+    std::unordered_map<std::string, Cached, SvHash, std::equal_to<>> by_id;
+    std::uint64_t rev_gen = 0;
 };
 
 inline auto cache() -> Cache& {
@@ -263,16 +273,22 @@ inline auto cache() -> Cache& {
 inline void forget(std::string_view id) {
     auto& c = cache();
     const std::scoped_lock lock(c.m);
-    c.by_id.erase(std::string(id));
+    ++c.rev_gen;
+    if (const auto it = c.by_id.find(id); it != c.by_id.end()) {
+        c.by_id.erase(it);
+    }
 }
 
 // accept_touch: valid, but its last-use time is due a write.
 enum class Fast : std::uint8_t { accept, accept_touch, refuse, need_db };
 
 inline auto fast_check(std::string_view id, std::string_view hash, long long now, long long ttl, Key& out) -> Fast {
+    if (ttl <= 0) {
+        return Fast::need_db;
+    }
     auto& c = cache();
     const std::scoped_lock lock(c.m);
-    const auto it = c.by_id.find(std::string(id));
+    const auto it = c.by_id.find(id);
     if (it == c.by_id.end() || now - it->second.loaded_at >= ttl) {
         return Fast::need_db;
     }
@@ -285,8 +301,14 @@ inline auto fast_check(std::string_view id, std::string_view hash, long long now
 }
 
 template<typename H>
-auto verify_hashed(H& h, std::string_view id, std::string_view hash, std::string_view ip, long long now)
-    -> std::optional<Key> {
+auto verify_hashed(H& h, std::string_view id, std::string_view hash, std::string_view ip, long long now,
+                   long long ttl = 10) -> std::optional<Key> {
+    std::uint64_t gen_before = 0;
+    {
+        auto& c = cache();
+        const std::scoped_lock lock(c.m);
+        gen_before = c.rev_gen;
+    }
     const auto rows =
         h.template query_as<std::string, std::string, std::string, std::string, long long, long long, long long,
                             std::string, long long, std::string>(k_select_one, std::string(id));
@@ -301,10 +323,26 @@ auto verify_hashed(H& h, std::string_view id, std::string_view hash, std::string
         k.last_used_at = now;
         k.last_used_ip = std::string(ip);
     }
-    {
+    if (ttl > 0 && match && k.active(now)) {
         auto& c = cache();
         const std::scoped_lock lock(c.m);
-        c.by_id.insert_or_assign(k.id, Cached{.key = k, .secret_hash = std::get<9>(row), .loaded_at = now});
+        if (c.rev_gen == gen_before) {
+            if (c.by_id.size() >= Cache::k_max_entries && !c.by_id.contains(k.id)) {
+                std::erase_if(c.by_id, [&](const auto& kv) -> bool { return now - kv.second.loaded_at >= ttl; });
+                if (c.by_id.size() >= Cache::k_max_entries) {
+                    auto oldest = c.by_id.begin();
+                    for (auto it = c.by_id.begin(); it != c.by_id.end(); ++it) {
+                        if (it->second.loaded_at < oldest->second.loaded_at) {
+                            oldest = it;
+                        }
+                    }
+                    if (oldest != c.by_id.end()) {
+                        c.by_id.erase(oldest);
+                    }
+                }
+            }
+            c.by_id.insert_or_assign(k.id, Cached{.key = k, .secret_hash = std::get<9>(row), .loaded_at = now});
+        }
     }
     if (!match || !k.active(now)) {
         return std::nullopt;
@@ -351,10 +389,19 @@ inline auto strike(const std::string& client, long long now, int max) -> bool {
     auto& s = strikes();
     const std::scoped_lock lock(s.m);
     const auto expired = [&](const Strikes::Entry& e) -> bool { return now - e.since >= Strikes::k_window; };
-    if (s.by_client.size() >= Strikes::k_max_clients) {
+    if (s.by_client.size() >= Strikes::k_max_clients && !s.by_client.contains(client)) {
         std::erase_if(s.by_client, [&](const auto& kv) -> bool { return expired(kv.second); });
         if (s.by_client.size() >= Strikes::k_max_clients) {
-            s.by_client.clear(); // a flood from very many addresses: start over rather than grow
+            // Preserve active blocks; drop only sub-threshold entries under spoofed-IP floods.
+            std::erase_if(s.by_client, [&](const auto& kv) -> bool { return kv.second.count < max; });
+        }
+        if (s.by_client.size() >= Strikes::k_max_clients) {
+            // Every slot is an active lockout: evict the oldest lockout so new attackers are still tracked.
+            const auto oldest = std::ranges::min_element(
+                s.by_client, [](const auto& a, const auto& b) -> bool { return a.second.since < b.second.since; });
+            if (oldest != s.by_client.end()) {
+                s.by_client.erase(oldest);
+            }
         }
     }
     auto& e = s.by_client[client];
@@ -384,11 +431,12 @@ struct Outcome {
 
 template<typename Open>
 auto check(Open& open, const Request& req, const Options& opts) -> Outcome {
-    std::string presented;
-    if (const auto auth = req.headers.get_view("authorization"); auth.starts_with("Bearer ")) {
-        presented = std::string(auth.substr(7));
+    std::string_view presented;
+    if (const auto auth = req.headers.get_view("authorization");
+        auth.size() > 7 && web::detail::ascii_iequals(auth.substr(0, 7), "bearer ")) {
+        presented = auth.substr(7);
     } else if (!opts.query_param.empty()) {
-        presented = req.query.get(opts.query_param);
+        presented = req.query.get_view(opts.query_param);
     }
     if (presented.empty()) {
         return {};
@@ -405,11 +453,17 @@ auto check(Open& open, const Request& req, const Options& opts) -> Outcome {
             return {.key = Key{.id = "legacy", .name = "legacy " + opts.legacy_env, .scopes = {"*"}}};
         }
     }
-    const auto client = web::rate_limit::client_ip(req);
-    const long long wait = limited_for(client, now, opts.max_failures);
-    const bool blocked = wait > 0;
+    std::optional<std::string> client_cache;
+    const auto get_client = [&] -> const std::string& {
+        if (!client_cache) {
+            client_cache = web::rate_limit::client_ip(req);
+        }
+        return *client_cache;
+    };
     const auto refuse = [&] -> Outcome {
-        if (blocked) {
+        const auto& client = get_client();
+        const long long wait = limited_for(client, now, opts.max_failures);
+        if (wait > 0) {
             return {.retry_after = wait};
         }
         if (strike(client, now, opts.max_failures)) {
@@ -429,20 +483,20 @@ auto check(Open& open, const Request& req, const Options& opts) -> Outcome {
         case Fast::accept:
             return {.key = std::move(key)};
         case Fast::accept_touch:
-            if (blocked) {
+            if (limited_for(get_client(), now, opts.max_failures) > 0) {
                 return {.key = std::move(key)}; // valid; the last-use write can wait
             }
             break;
         case Fast::refuse:
             return refuse();
         case Fast::need_db:
-            if (blocked) {
+            if (limited_for(get_client(), now, opts.max_failures) > 0) {
                 return refuse();
             }
             break;
     }
     auto h = open(); // only on a cache miss or a due last-use write; released before the handler runs
-    auto found = verify_hashed(h, parsed->id, hash, client, now);
+    auto found = verify_hashed(h, parsed->id, hash, get_client(), now, opts.cache_ttl);
     if (!found) {
         return refuse();
     }
@@ -513,12 +567,18 @@ auto list(H& h, std::optional<std::string_view> owner = std::nullopt) -> std::ve
 template<typename H>
 auto revoke(H& h, std::string_view id, std::optional<std::string_view> owner = std::nullopt,
             long long now = detail::unix_now()) -> bool {
-    const auto current = h.template scalar<std::string>(
-        "SELECT owner FROM revet_api_keys WHERE id = ? AND revoked_at IS NULL", std::string(id));
-    if (!current || (owner && *current != *owner)) {
+    const auto updated = owner
+                             ? h.template scalar<std::string>(
+                                   "UPDATE revet_api_keys SET revoked_at = ? WHERE id = ? AND owner = ? AND revoked_at "
+                                   "IS NULL RETURNING id",
+                                   now, std::string(id), std::string(*owner))
+                             : h.template scalar<std::string>(
+                                   "UPDATE revet_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL "
+                                   "RETURNING id",
+                                   now, std::string(id));
+    if (!updated) {
         return false;
     }
-    h.exec("UPDATE revet_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, std::string(id));
     detail::forget(id);
     return true;
 }
@@ -655,8 +715,15 @@ auto handle(const Request& req, H& h, const Page& page) -> Done {
         return Done{.message = "Pick at least one permission.", .error = true};
     }
     long long expires = 0;
-    if (const int days = req.form.get("ak_days", 0); days > 0 && days <= 3650) {
-        expires = detail::unix_now() + (static_cast<long long>(days) * 86400);
+    if (const auto raw_days = req.form.get_view("ak_days"); !raw_days.empty()) {
+        int days = 0;
+        const auto [ptr, ec] = std::from_chars(raw_days.data(), raw_days.data() + raw_days.size(), days);
+        if (ec != std::errc{} || ptr != raw_days.data() + raw_days.size() || days < 0 || days > 3650) {
+            return Done{.message = "Expiry days must be between 0 (never) and 3650.", .error = true};
+        }
+        if (days > 0) {
+            expires = detail::unix_now() + (static_cast<long long>(days) * 86400);
+        }
     }
     auto issued = issue(h, NewKey{.name = name, .scopes = scopes, .expires_at = expires, .owner = page.owner});
     log::info("api_keys: created key {} ({})", issued.info.id, issued.info.name); // never the secret

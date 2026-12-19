@@ -3,6 +3,7 @@
 #include <array>
 #include <cstring>
 #include <curl/curl.h>
+#include <memory>
 #include <mutex>
 #include <revet/mail.hpp>
 
@@ -61,42 +62,55 @@ auto send_smtp(const Config& cfg, const Message& m, std::string& error) -> bool 
         return false;
     }
 
-    CURL* curl = curl_easy_init();
-    if (curl == nullptr) {
+    struct CurlDeleter {
+        void operator()(CURL* p) const noexcept {
+            curl_easy_cleanup(p);
+        }
+    };
+    struct SlistDeleter {
+        void operator()(curl_slist* p) const noexcept {
+            curl_slist_free_all(p);
+        }
+    };
+
+    const std::unique_ptr<CURL, CurlDeleter> curl(curl_easy_init());
+    if (!curl) {
         error = "curl_easy_init failed";
         return false;
     }
-    curl_slist* recipients = curl_slist_append(nullptr, ("<" + m.to + ">").c_str());
+    const std::unique_ptr<curl_slist, SlistDeleter> recipients(curl_slist_append(nullptr, ("<" + m.to + ">").c_str()));
+    if (!recipients) {
+        error = "curl_slist_append failed";
+        return false;
+    }
     std::array<char, CURL_ERROR_SIZE> errbuf{};
     Upload upload{.data = &*mime};
     const std::string from = "<" + *sender + ">";
 
-    curl_easy_setopt(curl, CURLOPT_URL, cfg.smtp_url.c_str());
-    curl_easy_setopt(curl, CURLOPT_MAIL_FROM, from.c_str());
-    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT, recipients);
+    curl_easy_setopt(curl.get(), CURLOPT_URL, cfg.smtp_url.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_MAIL_FROM, from.c_str());
+    curl_easy_setopt(curl.get(), CURLOPT_MAIL_RCPT, recipients.get());
     if (!cfg.username.empty()) {
-        curl_easy_setopt(curl, CURLOPT_USERNAME, cfg.username.c_str());
-        curl_easy_setopt(curl, CURLOPT_PASSWORD, cfg.password.c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_USERNAME, cfg.username.c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_PASSWORD, cfg.password.c_str());
     }
     // smtp:// upgrades with STARTTLS and fails if the server will not; smtps:// is TLS from the first byte.
     // Certificates and host names are verified (curl's default). Plain text only for a local server, or by choice.
-    curl_easy_setopt(curl, CURLOPT_USE_SSL,
+    curl_easy_setopt(curl.get(), CURLOPT_USE_SSL,
                      may_skip_tls && !implicit_tls ? static_cast<long>(CURLUSESSL_TRY)
                                                    : static_cast<long>(CURLUSESSL_ALL));
     if (!cfg.ca_file.empty()) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, cfg.ca_file.c_str());
+        curl_easy_setopt(curl.get(), CURLOPT_CAINFO, cfg.ca_file.c_str());
     }
-    curl_easy_setopt(curl, CURLOPT_READFUNCTION, read_callback);
-    curl_easy_setopt(curl, CURLOPT_READDATA, &upload);
-    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, cfg.timeout_seconds);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, std::min<long>(cfg.timeout_seconds, 10));
-    curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf.data());
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_READFUNCTION, read_callback);
+    curl_easy_setopt(curl.get(), CURLOPT_READDATA, &upload);
+    curl_easy_setopt(curl.get(), CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, cfg.timeout_seconds);
+    curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, std::min<long>(cfg.timeout_seconds, 10));
+    curl_easy_setopt(curl.get(), CURLOPT_ERRORBUFFER, errbuf.data());
+    curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
 
-    const CURLcode rc = curl_easy_perform(curl);
-    curl_slist_free_all(recipients);
-    curl_easy_cleanup(curl);
+    const CURLcode rc = curl_easy_perform(curl.get());
     if (rc != CURLE_OK) {
         error = errbuf.front() != '\0' ? errbuf.data() : curl_easy_strerror(rc);
         return false;

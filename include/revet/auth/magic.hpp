@@ -182,6 +182,7 @@ void create_schema(H& h) {
            " expires_at BIGINT NOT NULL,"
            " used_at BIGINT)");
     h.exec("CREATE INDEX IF NOT EXISTS auth_magic_links_email ON auth_magic_links (email, created_at)");
+    h.exec("CREATE INDEX IF NOT EXISTS auth_magic_links_expires ON auth_magic_links (expires_at)");
 }
 
 // Mail a link to `email`. For Purpose::link, `user_id` is the signed-in user the address will join.
@@ -210,8 +211,12 @@ auto request(H& h, std::string_view email_raw, Purpose purpose = Purpose::sign_i
             return RequestResult::throttled;
         }
 
-        h.exec("DELETE FROM auth_magic_links WHERE expires_at < ?",
-               now - 86400); // keep used and expired rows a day for forensics
+        static std::atomic<long long> last_sweep{0};
+        if (auto prev = last_sweep.load(std::memory_order_relaxed);
+            now - prev >= 300 && last_sweep.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+            h.exec("DELETE FROM auth_magic_links WHERE expires_at < ?",
+                   now - 86400); // keep used and expired rows a day for forensics
+        }
         token = detail::new_token();
         h.exec("INSERT INTO auth_magic_links (token_hash, email, purpose, user_id, created_at, expires_at, used_at) "
                "VALUES (?, ?, ?, ?, ?, ?, NULL)",

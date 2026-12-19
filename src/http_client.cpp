@@ -45,14 +45,16 @@ auto write_callback(void* contents, size_t size, size_t nmemb, void* userp) -> s
 struct HeaderState {
     std::map<std::string, std::string>* headers = nullptr;
     size_t max_headers = 256;
+    size_t max_header_bytes = 65536;
+    size_t used_bytes = 0;
 };
 
-auto header_callback(const char* buffer, size_t size, size_t nitems, const void* userp) -> size_t {
+auto header_callback(const char* buffer, size_t size, size_t nitems, void* userp) -> size_t {
     if (size != 0 && nitems > std::numeric_limits<size_t>::max() / size) {
         return 0;
     }
     const size_t total = size * nitems;
-    const auto* state = static_cast<const HeaderState*>(userp);
+    auto* state = static_cast<HeaderState*>(userp);
     try {
         std::string_view line(buffer, total);
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
@@ -60,10 +62,11 @@ auto header_callback(const char* buffer, size_t size, size_t nitems, const void*
         }
         if (line.starts_with("HTTP/")) {
             state->headers->clear();
+            state->used_bytes = 0;
             return total;
         }
         const auto colon = line.find(':');
-        if (colon != std::string_view::npos && state->headers->size() < state->max_headers) {
+        if (colon != std::string_view::npos) {
             std::string key(line.substr(0, colon));
             std::string_view val = line.substr(colon + 1);
             while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
@@ -75,10 +78,20 @@ auto header_callback(const char* buffer, size_t size, size_t nitems, const void*
             std::ranges::transform(key, key.begin(),
                                    [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
             if (!key.empty()) {
-                auto [it, inserted] = state->headers->emplace(std::move(key), std::string(val));
-                if (!inserted) {
+                const auto it = state->headers->find(key);
+                const size_t add = (it == state->headers->end()) ? (key.size() + val.size()) : (2 + val.size());
+                if (add > state->max_header_bytes - state->used_bytes) {
+                    return total; // ignore overflowed headers without aborting or OOMing
+                }
+                if (it == state->headers->end()) {
+                    if (state->headers->size() < state->max_headers) {
+                        state->headers->emplace(std::move(key), std::string(val));
+                        state->used_bytes += add;
+                    }
+                } else {
                     it->second += ", ";
                     it->second += val;
+                    state->used_bytes += add;
                 }
             }
         }
@@ -214,7 +227,11 @@ auto CurlClient::execute(const std::string& method, const std::string& url,
     }
 
     curl_easy_setopt(curl.h, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl.h, CURLOPT_CUSTOMREQUEST, method.c_str());
+    if (iequals(method, "HEAD")) {
+        curl_easy_setopt(curl.h, CURLOPT_NOBODY, 1L);
+    } else {
+        curl_easy_setopt(curl.h, CURLOPT_CUSTOMREQUEST, method.c_str());
+    }
     curl_easy_setopt(curl.h, CURLOPT_CONNECTTIMEOUT, static_cast<long>(options_.connect_timeout.count()));
     curl_easy_setopt(curl.h, CURLOPT_TIMEOUT, static_cast<long>(options_.total_timeout.count()));
     curl_easy_setopt(curl.h, CURLOPT_NOSIGNAL, 1L);
