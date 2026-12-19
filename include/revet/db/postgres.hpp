@@ -249,7 +249,8 @@ public:
     void exec(std::string_view sql, Args&&... args)
         requires std::is_same_v<Intent, Write>
     {
-        (void)run(sql, std::forward<Args>(args)...);
+        // A failed statement throws, as query() does.
+        check(run(sql, std::forward<Args>(args)...));
     }
 
     // Async variants — run on the I/O pool, free the calling coroutine
