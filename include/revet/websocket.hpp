@@ -4,10 +4,12 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -18,6 +20,7 @@
 #include <string_view>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #include <utility>
 #include <zlib.h>
@@ -220,7 +223,20 @@ inline auto close_code_valid(uint16_t code) -> bool {
 
 // Sec-WebSocket-Accept value for a client's Sec-WebSocket-Key.
 inline auto accept_key(std::string_view client_key) -> std::string {
-    const std::string joined = std::string(client_key) + std::string(k_guid);
+    std::array<char, 96> stack_buf{};
+    std::string heap_buf;
+    std::string_view joined;
+    const size_t total = client_key.size() + k_guid.size();
+    if (total <= stack_buf.size()) {
+        std::memcpy(stack_buf.data(), client_key.data(), client_key.size());
+        std::memcpy(stack_buf.data() + client_key.size(), k_guid.data(), k_guid.size());
+        joined = std::string_view(stack_buf.data(), total);
+    } else {
+        heap_buf.reserve(total);
+        heap_buf.append(client_key);
+        heap_buf.append(k_guid);
+        joined = heap_buf;
+    }
     const auto digest = hash::sha1(joined);
     std::string out(sodium_base64_ENCODED_LEN(digest.size(), sodium_base64_VARIANT_ORIGINAL), '\0');
     sodium_bin2base64(out.data(), out.size(), digest.data(), digest.size(), sodium_base64_VARIANT_ORIGINAL);
@@ -290,11 +306,12 @@ inline auto window_bits(std::string_view v) -> std::optional<int> {
     if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
         v = v.substr(1, v.size() - 2);
     }
-    if (v.empty() || v.size() > 2 || !std::ranges::all_of(v, [](char c) -> bool { return c >= '0' && c <= '9'; })) {
+    if (v.empty() || v.size() > 2) {
         return std::nullopt;
     }
-    const int n = std::stoi(std::string(v));
-    if (n < 8 || n > 15) {
+    int n = 0;
+    const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+    if (ec != std::errc{} || ptr != v.data() + v.size() || n < 8 || n > 15) {
         return std::nullopt;
     }
     return n;
@@ -482,19 +499,45 @@ public:
                 fail(CloseCode::TooBig, "message too large");
             }
             if (!msg.binary) {
-                std::string joined;
-                std::string_view view = bytes;
+                std::string_view rest = bytes;
                 if (!utf8_pending.empty()) {
-                    joined.reserve(utf8_pending.size() + bytes.size());
-                    joined.append(utf8_pending);
-                    joined.append(bytes);
-                    view = joined;
+                    // Complete the split codepoint on stack (<= 6 bytes) instead of copying a multi-MB fragment.
+                    size_t take = 0;
+                    while (take < rest.size() && take < 3 && (static_cast<uint8_t>(rest[take]) & 0xC0U) == 0x80U) {
+                        ++take;
+                    }
+                    std::array<char, 8> bridge{};
+                    const size_t blen = utf8_pending.size() + take;
+                    if (blen > bridge.size()) {
+                        fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                    }
+                    std::memcpy(bridge.data(), utf8_pending.data(), utf8_pending.size());
+                    if (take > 0) {
+                        std::memcpy(bridge.data() + utf8_pending.size(), rest.data(), take);
+                    }
+                    const std::string_view bview(bridge.data(), blen);
+                    const size_t bcut = detail::utf8_cut(bview);
+                    if (!detail::utf8_valid(bview.substr(0, bcut)) || !detail::utf8_tail_ok(bview.substr(bcut))) {
+                        fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                    }
+                    rest.remove_prefix(take);
+                    if (bcut < blen) {
+                        // Still incomplete: only legal if this fragment had no more bytes after continuation bytes.
+                        if (!rest.empty()) {
+                            fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                        }
+                        utf8_pending.assign(bview.substr(bcut));
+                    } else {
+                        utf8_pending.clear();
+                    }
                 }
-                const size_t cut = detail::utf8_cut(view);
-                if (!detail::utf8_valid(view.substr(0, cut)) || !detail::utf8_tail_ok(view.substr(cut))) {
-                    fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                if (!rest.empty()) {
+                    const size_t cut = detail::utf8_cut(rest);
+                    if (!detail::utf8_valid(rest.substr(0, cut)) || !detail::utf8_tail_ok(rest.substr(cut))) {
+                        fail(CloseCode::InvalidData, "invalid UTF-8 in text message");
+                    }
+                    utf8_pending.assign(rest.substr(cut));
                 }
-                utf8_pending.assign(view.substr(cut));
             }
             if (!held.reserve(bytes.size())) {
                 fail(CloseCode::TryAgainLater, "too many bytes buffered");
@@ -516,6 +559,12 @@ public:
                     fail(CloseCode::InvalidData, "invalid permessage-deflate data");
                 }
                 absorb(c_api::chars(std::span<const unsigned char>(out)).substr(0, out.size() - zin_.avail_out));
+                if (rc == Z_STREAM_END) {
+                    if (inflateReset(&zin_) != Z_OK) {
+                        fail(CloseCode::InvalidData, "permessage-deflate reset failed");
+                    }
+                    break;
+                }
             }
         };
 
@@ -902,13 +951,17 @@ private:
             return false;
         }
         if (deflate_ && (op == Opcode::Text || op == Opcode::Binary)) {
-            return send_all(encode_frame(op, compress(payload), true, true));
+            const std::string compressed = compress(payload);
+            return send_frame(op, compressed, true, true);
         }
-        return send_all(encode_frame(op, payload));
+        return send_frame(op, payload, true, false);
     }
 
     // Caller holds write_mu_. RFC 7692 §7.2.1: a sync flush, with its 00 00 FF FF tail removed.
     auto compress(std::string_view in) -> std::string {
+        if (in.size() > std::numeric_limits<uInt>::max()) {
+            throw Error("zlib deflate input too large");
+        }
         if (server_no_ctx_) {
             deflateReset(&zout_);
         }
@@ -930,6 +983,54 @@ private:
             out.resize(out.size() - kTail.size());
         }
         return out;
+    }
+
+    // Caller holds write_mu_. Writes header + payload via writev without copying the payload.
+    auto send_frame(Opcode op, std::string_view payload, bool fin = true, bool rsv1 = false) -> bool {
+        std::array<char, 10> hdr{};
+        size_t hlen = 0;
+        hdr[hlen++] = static_cast<char>((fin ? 0x80U : 0U) | (rsv1 ? 0x40U : 0U) | static_cast<unsigned>(op));
+        const size_t n = payload.size();
+        if (n < 126) {
+            hdr[hlen++] = static_cast<char>(n);
+        } else if (n <= 0xFFFF) {
+            hdr[hlen++] = static_cast<char>(126);
+            hdr[hlen++] = static_cast<char>((n >> 8) & 0xFF);
+            hdr[hlen++] = static_cast<char>(n & 0xFF);
+        } else {
+            hdr[hlen++] = static_cast<char>(127);
+            for (int shift = 56; shift >= 0; shift -= 8) {
+                hdr[hlen++] = static_cast<char>((static_cast<uint64_t>(n) >> shift) & 0xFF);
+            }
+        }
+        const size_t total = hlen + n;
+        size_t sent = 0;
+        while (sent < total) {
+            std::array<iovec, 2> iov{};
+            int cnt = 0;
+            if (sent < hlen) {
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+                iov[cnt++] = {.iov_base = const_cast<char*>(hdr.data() + sent), .iov_len = hlen - sent};
+                if (n > 0) {
+                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+                    iov[cnt++] = {.iov_base = const_cast<char*>(payload.data()), .iov_len = n};
+                }
+            } else {
+                const size_t poff = sent - hlen;
+                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+                iov[cnt++] = {.iov_base = const_cast<char*>(payload.data() + poff), .iov_len = n - poff};
+            }
+            const ssize_t r = ::writev(fd_, iov.data(), cnt);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            if (r <= 0) {
+                open_ = false;
+                return false;
+            }
+            sent += static_cast<size_t>(r);
+        }
+        return true;
     }
 
     // Caller holds write_mu_.

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstddef>
 #include <fcntl.h>
+#include <limits>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -60,6 +61,10 @@ inline auto make_pipe(c_api::UniqueFd& read_end, c_api::UniqueFd& write_end) noe
     if (::pipe(fds.data()) != 0) {
         return false;
     }
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg)
+    (void)::fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    (void)::fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
     read_end.reset(fds[0]);
     write_end.reset(fds[1]);
     return true;
@@ -114,9 +119,18 @@ inline auto make_pipe(c_api::UniqueFd& read_end, c_api::UniqueFd& write_end) noe
     std::vector<char*> env_ptrs;
     char** use_env = environ;
     if (!opts.extra_env.empty()) {
+        auto key_of = [](std::string_view entry) noexcept -> std::string_view {
+            const auto eq = entry.find('=');
+            return eq == std::string_view::npos ? entry : entry.substr(0, eq);
+        };
         if (environ != nullptr) {
             for (char** ep = environ; *ep != nullptr; ++ep) {
-                env_store.emplace_back(*ep);
+                const std::string_view ek = key_of(*ep);
+                const bool overridden = std::ranges::any_of(
+                    opts.extra_env, [&](const std::string& kv) -> bool { return key_of(kv) == ek; });
+                if (!overridden) {
+                    env_store.emplace_back(*ep);
+                }
             }
         }
         for (const auto& kv : opts.extra_env) {
@@ -143,6 +157,10 @@ inline auto make_pipe(c_api::UniqueFd& read_end, c_api::UniqueFd& write_end) noe
     }
 
     detail::set_nonblock(in_w.get());
+#ifdef F_SETNOSIGPIPE
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    (void)::fcntl(in_w.get(), F_SETNOSIGPIPE, 1);
+#endif
     detail::set_nonblock(out_r.get());
     detail::set_nonblock(err_r.get());
 
@@ -181,7 +199,9 @@ inline auto make_pipe(c_api::UniqueFd& read_end, c_api::UniqueFd& write_end) noe
             pfds[nfds++] = {.fd = err_r.get(), .events = POLLIN, .revents = 0};
         }
 
-        const int pr = ::poll(pfds.data(), nfds, static_cast<int>(left.count()));
+        const int poll_ms =
+            static_cast<int>(std::min<long long>(left.count(), static_cast<long long>(std::numeric_limits<int>::max())));
+        const int pr = ::poll(pfds.data(), nfds, poll_ms);
         if (pr < 0 && errno == EINTR) {
             continue;
         }
@@ -189,15 +209,20 @@ inline auto make_pipe(c_api::UniqueFd& read_end, c_api::UniqueFd& write_end) noe
             continue;
         }
 
-        if (idx_in >= 0 && (pfds[static_cast<size_t>(idx_in)].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
-            const ssize_t w = ::write(in_w.get(), opts.stdin_data.data() + in_off, opts.stdin_data.size() - in_off);
-            if (w > 0) {
-                in_off += static_cast<size_t>(w);
-                if (in_off >= opts.stdin_data.size()) {
+        if (idx_in >= 0) {
+            const short rev = pfds[static_cast<size_t>(idx_in)].revents;
+            if ((rev & (POLLERR | POLLHUP)) != 0) {
+                in_w.reset();
+            } else if ((rev & POLLOUT) != 0) {
+                const ssize_t w = ::write(in_w.get(), opts.stdin_data.data() + in_off, opts.stdin_data.size() - in_off);
+                if (w > 0) {
+                    in_off += static_cast<size_t>(w);
+                    if (in_off >= opts.stdin_data.size()) {
+                        in_w.reset();
+                    }
+                } else if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
                     in_w.reset();
                 }
-            } else if (!(w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))) {
-                in_w.reset();
             }
         }
 

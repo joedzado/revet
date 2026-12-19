@@ -284,3 +284,117 @@ TEST_CASE("parse_request — headers and a body that arrive in many pieces", "[r
     CHECK(r.raw_body == body);
     CHECK(leftover == "NEXT");
 }
+
+TEST_CASE("send_response — omits Content-Length on 204 and 1xx", "[request]") {
+    auto capture = [](const web::Response& resp) -> std::string {
+        std::array<int, 2> fds{};
+        REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+        web::send_response(fds.at(0), resp, false);
+        ::shutdown(fds.at(0), SHUT_WR);
+        std::string out;
+        std::array<char, 4096> buf{};
+        for (;;) {
+            const ssize_t n = ::recv(fds.at(1), buf.data(), buf.size(), 0);
+            if (n <= 0) {
+                break;
+            }
+            out.append(buf.data(), static_cast<std::size_t>(n));
+        }
+        ::close(fds.at(0));
+        ::close(fds.at(1));
+        return out;
+    };
+    const auto r204 = capture(web::Response{.status = web::status::no_content});
+    CHECK(r204.contains("204 No Content"));
+    CHECK_FALSE(r204.contains("Content-Length:"));
+
+    const auto r103 = capture(web::Response{.status = {.code = 103, .text = "Early Hints"}});
+    CHECK(r103.contains("103 Early Hints"));
+    CHECK_FALSE(r103.contains("Content-Length:"));
+}
+
+TEST_CASE("maybe_compress — rejects gzip;q=0 and notgzip, handles lowercase vary", "[request]") {
+    const std::string body(4096, 'a');
+    {
+        web::Request req;
+        req.headers.data["accept-encoding"] = "gzip;q=0, br";
+        web::Response resp{.body = body, .content_type = "text/plain"};
+        web::detail::maybe_compress(req, resp);
+        CHECK(resp.headers.get_view("Content-Encoding").empty());
+    }
+    {
+        web::Request req;
+        req.headers.data["accept-encoding"] = "notgzip";
+        web::Response resp{.body = body, .content_type = "text/plain"};
+        web::detail::maybe_compress(req, resp);
+        CHECK(resp.headers.get_view("Content-Encoding").empty());
+    }
+    {
+        web::Request req;
+        req.headers.data["accept-encoding"] = "GZIP;q=0.5";
+        web::Response resp{.body = body, .content_type = "text/plain"};
+        resp.headers.data["vary"] = "Origin";
+        web::detail::maybe_compress(req, resp);
+        CHECK(resp.headers.get_view("Content-Encoding") == "gzip");
+        CHECK(resp.headers.get_view("vary").contains("Accept-Encoding"));
+    }
+}
+
+TEST_CASE("match_route — clears borrowed views on reused ParamMap", "[request]") {
+    web::ParamMap params;
+    params.few[0] = {"stale", "val"};
+    params.few_count = 1;
+    REQUIRE(params.get_view("stale") == "val");
+    REQUIRE(web::match_route("/items/:id", "/items/42", params));
+    CHECK(params.get_view("stale").empty());
+    CHECK(params.get_view("id") == "42");
+}
+
+TEST_CASE("parse_size rejects malformed multi-dot numbers", "[request]") {
+    CHECK_FALSE(web::detail::parse_size("12.3.4MB").has_value());
+    CHECK_FALSE(web::detail::parse_size(".MB").has_value());
+    CHECK(web::detail::parse_size("1.5KB") == 1536);
+}
+
+TEST_CASE("parse_request rejects NUL or bare CR/LF in header values", "[request]") {
+    std::array<int, 2> fds{};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    const std::string raw("GET / HTTP/1.1\r\nHost: ok\r\nX-Bad: a\0b\r\n\r\n", 40);
+    REQUIRE(::send(fds.at(1), raw.data(), raw.size(), 0) == static_cast<ssize_t>(raw.size()));
+    ::close(fds.at(1));
+    const auto r = web::parse_request(fds.at(0));
+    ::close(fds.at(0));
+    CHECK(r.path.path.empty());
+}
+
+TEST_CASE("send_response serializes headers stored in views and few", "[request]") {
+    web::Response resp{.body = "ok"};
+    resp.headers.few[0] = {"X-Few", "1"};
+    resp.headers.few_count = 1;
+    resp.headers.views.emplace_back("X-View", "2");
+    std::array<int, 2> fds{};
+    REQUIRE(socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    web::send_response(fds.at(0), resp, false);
+    ::shutdown(fds.at(0), SHUT_WR);
+    std::string out;
+    std::array<char, 4096> buf{};
+    for (;;) {
+        const ssize_t n = ::recv(fds.at(1), buf.data(), buf.size(), 0);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf.data(), static_cast<std::size_t>(n));
+    }
+    ::close(fds.at(0));
+    ::close(fds.at(1));
+    CHECK(out.contains("X-Few: 1\r\n"));
+    CHECK(out.contains("X-View: 2\r\n"));
+}
+
+TEST_CASE("api::bearer accepts case-insensitive Bearer scheme", "[request]") {
+    const auto mw = web::api::bearer([](std::string_view tok) -> bool { return tok == "sekret"; });
+    web::Request req;
+    req.headers.data["authorization"] = "bearer sekret";
+    const auto resp = mw(req, [] -> web::Response { return {.body = "ok"}; });
+    CHECK(resp.status == web::status::ok);
+}

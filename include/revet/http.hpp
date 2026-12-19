@@ -32,11 +32,7 @@ public:
             }
             h.resume();
         };
-        if (auto* pool = web::detail::io_pool().get()) {
-            pool->submit(std::move(work));
-        } else {
-            work();
-        }
+        web::detail::io_submit(std::move(work));
     }
 
     auto await_resume() -> ResultType {

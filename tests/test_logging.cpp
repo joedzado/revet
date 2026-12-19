@@ -83,3 +83,15 @@ TEST_CASE("log: level, tag and formatted text appear in the line", "[logging]") 
     CHECK(out.contains("WARN"));
     CHECK(out.contains("rows: 100"));
 }
+
+TEST_CASE("log::init_from_env accepts case-insensitive LOG_LEVEL", "[logging]") {
+    const auto prev = web::log::get_level();
+    ::setenv("LOG_LEVEL", "ERROR", 1);
+    web::log::init_from_env();
+    CHECK(web::log::get_level() == web::log::Level::ERROR);
+    ::setenv("LOG_LEVEL", "Debug", 1);
+    web::log::init_from_env();
+    CHECK(web::log::get_level() == web::log::Level::DEBUG);
+    ::unsetenv("LOG_LEVEL");
+    web::log::set_level(prev);
+}

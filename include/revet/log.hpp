@@ -68,6 +68,16 @@ inline auto timestamp() -> std::string {
     return std::format("{:%Y-%m-%d %H:%M:%S}", now);
 }
 
+inline auto needs_sanitize(std::string_view text) noexcept -> bool {
+    for (const char c : text) {
+        const auto uc = static_cast<unsigned char>(c);
+        if (uc < 0x20U || uc == 0x7fU) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline auto sanitize(std::string_view text) -> std::string {
     std::string out;
     out.reserve(text.size());
@@ -93,7 +103,11 @@ inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
         return;
     }
 
-    std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), sanitize(tag), sanitize(msg));
+    std::string tag_buf;
+    std::string msg_buf;
+    const std::string_view safe_tag = needs_sanitize(tag) ? std::string_view(tag_buf = sanitize(tag)) : tag;
+    const std::string_view safe_msg = needs_sanitize(msg) ? std::string_view(msg_buf = sanitize(msg)) : msg;
+    std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), safe_tag, safe_msg);
     const std::scoped_lock lock(log_mutex());
     std::println(stderr, "{}", output);
 }
@@ -114,15 +128,28 @@ inline void init_from_env() {
     if (env_level == nullptr) {
         return;
     }
-
-    static const std::unordered_map<std::string_view, Level> table = {
-        {"debug", Level::DEBUG},
-        {"info", Level::INFO},
-        {"warn", Level::WARN},
-        {"error", Level::ERROR},
+    const std::string_view sv(env_level);
+    auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto ca = static_cast<unsigned char>(a[i]);
+            const auto cb = static_cast<unsigned char>(b[i]);
+            if (((ca >= 'A' && ca <= 'Z') ? (ca | 0x20U) : ca) != cb) {
+                return false;
+            }
+        }
+        return true;
     };
-    if (const auto it = table.find(std::string_view(env_level)); it != table.end()) {
-        set_level(it->second);
+    if (ieq(sv, "debug")) {
+        set_level(Level::DEBUG);
+    } else if (ieq(sv, "info")) {
+        set_level(Level::INFO);
+    } else if (ieq(sv, "warn")) {
+        set_level(Level::WARN);
+    } else if (ieq(sv, "error")) {
+        set_level(Level::ERROR);
     }
 }
 

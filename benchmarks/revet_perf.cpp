@@ -1241,9 +1241,6 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                          }
                      }});
 
-    cases.push_back({"cx_fnv1a64 4KB", [&] { do_not_optimize(web::detail::fnv1a64(fx.clean_4k)); }});
-    cases.push_back({"cx_fnv1a64 64KB", [&] { do_not_optimize(web::detail::fnv1a64(fx.clean_64k)); }});
-
     // Two 60 KB scripts served in turn. Under a limit that holds only one, each store empties the cache,
     // so both are read and compressed again every time.
     cases.push_back({"cx_file_cache 2 files, limit holds both", [&fx, serve] {

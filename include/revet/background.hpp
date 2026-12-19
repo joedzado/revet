@@ -36,31 +36,42 @@ public:
         std::ranges::for_each(to_join, [](Entry& e) -> void { e.thread.request_stop(); });
     }
 
-    // Runs f(stop_token) on a new thread. f should return soon after the token is stopped.
+    // Runs f(stop_token) on a new thread. Returns false if shutting down (f is not started).
     template<typename F>
-    void spawn(F f) {
+    auto spawn(F f) -> bool {
         const auto done = std::make_shared<std::atomic<bool>>(false);
-        const std::scoped_lock lock(mu_);
-        if (shutting_down_) {
-            return;
+        std::vector<Entry> finished;
+        {
+            const std::scoped_lock lock(mu_);
+            if (shutting_down_) {
+                return false;
+            }
+            for (auto it = threads_.begin(); it != threads_.end();) {
+                if (it->done->load()) {
+                    finished.push_back(std::move(*it));
+                    it = threads_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            // NOLINTNEXTLINE(bugprone-exception-escape): the thread body catches everything f throws
+            threads_.push_back(
+                {.thread = std::jthread([f = std::move(f), done](const std::stop_token& stop) mutable -> void {
+                     // An escaping exception would end the process; report it and let the thread finish.
+                     try {
+                         f(stop);
+                     } catch (const std::exception& e) {
+                         (void)std::fputs("background thread failed: ", stderr);
+                         (void)std::fputs(e.what(), stderr);
+                         (void)std::fputc('\n', stderr);
+                     } catch (...) {
+                         (void)std::fputs("background thread failed\n", stderr);
+                     }
+                     done->store(true);
+                 }),
+                 .done = done});
         }
-        std::erase_if(threads_, [](const Entry& e) -> bool { return e.done->load(); });
-        // NOLINTNEXTLINE(bugprone-exception-escape): the thread body catches everything f throws
-        threads_.push_back(
-            {.thread = std::jthread([f = std::move(f), done](const std::stop_token& stop) mutable -> void {
-                 // An escaping exception would end the process; report it and let the thread finish.
-                 try {
-                     f(stop);
-                 } catch (const std::exception& e) {
-                     (void)std::fputs("background thread failed: ", stderr);
-                     (void)std::fputs(e.what(), stderr);
-                     (void)std::fputc('\n', stderr);
-                 } catch (...) {
-                     (void)std::fputs("background thread failed\n", stderr);
-                 }
-                 done->store(true);
-             }),
-             .done = done});
+        return true;
     }
 
 private:
@@ -80,10 +91,10 @@ inline auto threads() -> Threads& {
     return owner;
 }
 
-// Runs f(stop_token) on a thread owned by threads().
+// Runs f(stop_token) on a thread owned by threads(). Returns false during shutdown.
 template<typename F>
-void spawn(F f) {
-    threads().spawn(std::move(f));
+auto spawn(F f) -> bool {
+    return threads().spawn(std::move(f));
 }
 
 } // namespace revet::background

@@ -18,8 +18,6 @@
 #include <mutex>
 #include <stop_token>
 #include <string>
-#include <thread>
-#include <vector>
 
 #include "background.hpp"
 #include "log.hpp"
@@ -50,9 +48,13 @@ public:
             return false;
         }
         try {
-            revet::background::spawn([state = state_, job = std::move(job)](const std::stop_token&) -> void {
-                finish(*state, invoke(job));
-            });
+            if (!revet::background::spawn([state = state_, job = std::move(job)](const std::stop_token&) -> void {
+                    finish(*state, invoke(job));
+                })) {
+                const std::scoped_lock lock(state_->mu);
+                state_->status.running = false;
+                return false;
+            }
         } catch (...) {
             const std::scoped_lock lock(state_->mu);
             state_->status.running = false;

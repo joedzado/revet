@@ -173,10 +173,10 @@ inline auto parse_size(std::string_view text) -> std::optional<size_t> {
     if (i == 0) {
         return std::nullopt;
     }
+    const std::string_view num_sv = text.substr(0, i);
     double value = 0;
-    try {
-        value = std::stod(std::string(text.substr(0, i)));
-    } catch (...) {
+    const auto [ptr, ec] = std::from_chars(num_sv.data(), num_sv.data() + num_sv.size(), value);
+    if (ec != std::errc{} || ptr != num_sv.data() + num_sv.size() || !std::isfinite(value)) {
         return std::nullopt;
     }
     const std::string unit = ws::detail::lower(
@@ -623,6 +623,9 @@ struct Context {
     void reset() {
         states.clear();
         files.clear();
+        html::detail::style_registry().clear();
+        html::detail::ui_css_registry().clear();
+        html::detail::ui_js_registry().clear();
     }
 };
 
@@ -936,6 +939,9 @@ public:
     [[nodiscard]] auto store(const std::string& path, std::uintmax_t size, std::int64_t mtime_ticks, std::string& raw)
         -> std::shared_ptr<const CachedFile> {
         const std::size_t limit = config::file_cache_bytes();
+        if (limit == 0 || raw.size() > limit) {
+            return nullptr;
+        }
         std::string gzipped;
         if (auto gz = gzip_compress(raw); gz && gz->size() < raw.size()) {
             gzipped = std::move(*gz);
@@ -1013,7 +1019,10 @@ inline auto read_file(const std::filesystem::path& full_path, std::string_view c
         return {.body = "Not Found", .status = status::not_found};
     }
     const auto fsize = entry.file_size(ec);
-    const auto mtime = entry.last_write_time(ec);
+    std::filesystem::file_time_type mtime{};
+    if (!ec) {
+        mtime = entry.last_write_time(ec);
+    }
     std::string etag;
     if (!ec) {
         const auto ticks = mtime.time_since_epoch().count();
@@ -1089,6 +1098,73 @@ inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool
            std::ranges::any_of(headers.views, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); });
 }
 
+inline auto accepts_gzip(std::string_view ae) noexcept -> bool {
+    const auto trim_ows = [](std::string_view sv) noexcept -> std::string_view {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) {
+            sv.remove_prefix(1);
+        }
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) {
+            sv.remove_suffix(1);
+        }
+        return sv;
+    };
+    const auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const auto xa = static_cast<unsigned char>(a[i]);
+            const auto xb = static_cast<unsigned char>(b[i]);
+            const auto la = (xa >= 'A' && xa <= 'Z') ? static_cast<unsigned char>(xa | 0x20U) : xa;
+            const auto lb = (xb >= 'A' && xb <= 'Z') ? static_cast<unsigned char>(xb | 0x20U) : xb;
+            if (la != lb) {
+                return false;
+            }
+        }
+        return true;
+    };
+    while (!ae.empty()) {
+        const auto comma = ae.find(',');
+        const std::string_view item = trim_ows(comma == std::string_view::npos ? ae : ae.substr(0, comma));
+        ae = comma == std::string_view::npos ? std::string_view{} : ae.substr(comma + 1);
+        const auto semi = item.find(';');
+        const std::string_view coding = trim_ows(semi == std::string_view::npos ? item : item.substr(0, semi));
+        if (!ieq(coding, "gzip")) {
+            continue;
+        }
+        if (semi == std::string_view::npos) {
+            return true;
+        }
+        std::string_view params = item.substr(semi + 1);
+        bool q_zero = false;
+        while (!params.empty()) {
+            const auto next_semi = params.find(';');
+            const std::string_view p = trim_ows(next_semi == std::string_view::npos ? params : params.substr(0, next_semi));
+            params = next_semi == std::string_view::npos ? std::string_view{} : params.substr(next_semi + 1);
+            const auto eq = p.find('=');
+            if (eq != std::string_view::npos && ieq(trim_ows(p.substr(0, eq)), "q")) {
+                const std::string_view qv = trim_ows(p.substr(eq + 1));
+                if (!qv.empty() && qv.front() == '0') {
+                    bool all_zero = true;
+                    for (std::size_t i = 1; i < qv.size(); ++i) {
+                        if (qv[i] != '.' && qv[i] != '0') {
+                            all_zero = false;
+                            break;
+                        }
+                    }
+                    if (all_zero) {
+                        q_zero = true;
+                    }
+                }
+            }
+        }
+        if (!q_zero) {
+            return true;
+        }
+    }
+    return false;
+}
+
 inline void maybe_compress(const Request& req, Response& resp, bool is_head = false) {
     constexpr std::size_t kMinCompressBytes = 1024;
     if (is_head || resp.payload().size() < kMinCompressBytes || has_header_ci(resp.headers, "Content-Encoding") ||
@@ -1096,17 +1172,91 @@ inline void maybe_compress(const Request& req, Response& resp, bool is_head = fa
         return;
     }
     const std::string_view ae = req.headers.get_view("accept-encoding");
-    if (!ae.contains("gzip")) {
+    if (!accepts_gzip(ae)) {
         return;
     }
     const auto mark_gzip = [&] -> void {
         resp.headers["Content-Encoding"] = "gzip";
-        if (const std::string_view vary = resp.headers.get_view("Vary");
-            vary.empty() && !has_header_ci(resp.headers, "Vary")) {
-            resp.headers["Vary"] = "Accept-Encoding";
-        } else if (!vary.empty() && !vary.contains("Accept-Encoding")) {
-            resp.headers["Vary"] = std::string(vary) + ", Accept-Encoding";
+        const auto ci_eq = [](std::string_view a, std::string_view b) noexcept -> bool {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                const auto xa = static_cast<unsigned char>(a[i]);
+                const auto xb = static_cast<unsigned char>(b[i]);
+                if (((xa >= 'A' && xa <= 'Z') ? (xa | 0x20U) : xa) != ((xb >= 'A' && xb <= 'Z') ? (xb | 0x20U) : xb)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const auto has_ae = [&](std::string_view val) -> bool {
+            std::size_t pos = 0;
+            while (pos < val.size()) {
+                const std::size_t comma = val.find(',', pos);
+                std::string_view tok = comma == std::string_view::npos ? val.substr(pos) : val.substr(pos, comma - pos);
+                while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) {
+                    tok.remove_prefix(1);
+                }
+                while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) {
+                    tok.remove_suffix(1);
+                }
+                if (ci_eq(tok, "accept-encoding")) {
+                    return true;
+                }
+                if (comma == std::string_view::npos) {
+                    break;
+                }
+                pos = comma + 1;
+            }
+            return false;
+        };
+        const auto merge_view_vary = [&](std::string_view existing) -> std::string {
+            if (existing.empty()) {
+                return "Accept-Encoding";
+            }
+            std::string merged;
+            merged.reserve(existing.size() + 17);
+            merged.append(existing);
+            merged.append(", Accept-Encoding");
+            return merged;
+        };
+        for (auto&& [k, v] : resp.headers.data) {
+            if (ci_eq(k, "Vary")) {
+                if (v.empty()) {
+                    v = "Accept-Encoding";
+                } else if (!has_ae(v)) {
+                    v += ", Accept-Encoding";
+                }
+                return;
+            }
         }
+        for (std::size_t i = 0; i < resp.headers.few_count; ++i) {
+            if (ci_eq(resp.headers.few[i].first, "Vary")) {
+                const std::string_view existing = resp.headers.few[i].second;
+                if (has_ae(existing)) {
+                    return;
+                }
+                for (std::size_t j = i + 1; j < resp.headers.few_count; ++j) {
+                    resp.headers.few[j - 1] = resp.headers.few[j];
+                }
+                --resp.headers.few_count;
+                resp.headers.data["Vary"] = merge_view_vary(existing);
+                return;
+            }
+        }
+        for (auto it = resp.headers.views.begin(); it != resp.headers.views.end(); ++it) {
+            if (ci_eq(it->first, "Vary")) {
+                const std::string_view existing = it->second;
+                if (has_ae(existing)) {
+                    return;
+                }
+                resp.headers.views.erase(it);
+                resp.headers.data["Vary"] = merge_view_vary(existing);
+                return;
+            }
+        }
+        resp.headers["Vary"] = "Accept-Encoding";
     };
     // A file from the cache was compressed when it was read; it is sent from there unless the handler
     // set a body of its own.
@@ -1380,24 +1530,52 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
             if (iequals_lower(hname, "content-disposition")) {
                 const auto extract_cd_param = [](std::string_view header,
                                                  std::string_view key) noexcept -> std::optional<std::string_view> {
-                    size_t search = 0;
-                    while (search < header.size()) {
-                        const size_t pos_k = header.find(key, search);
-                        if (pos_k == std::string_view::npos) {
-                            return std::nullopt;
+                    size_t pos = 0;
+                    while (pos < header.size()) {
+                        const size_t semi = header.find(';', pos);
+                        std::string_view part =
+                            semi == std::string_view::npos ? header.substr(pos) : header.substr(pos, semi - pos);
+                        pos = semi == std::string_view::npos ? header.size() : semi + 1;
+                        while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
+                            part.remove_prefix(1);
                         }
-                        const size_t after = pos_k + key.size();
-                        if (after + 2 <= header.size() && header[after] == '=' && header[after + 1] == '"' &&
-                            (pos_k == 0 || header[pos_k - 1] == ';' || header[pos_k - 1] == ' ' ||
-                             header[pos_k - 1] == '\t')) {
-                            const size_t val_start = after + 2;
-                            const size_t val_end = header.find('"', val_start);
-                            if (val_end != std::string_view::npos) {
-                                return header.substr(val_start, val_end - val_start);
+                        const size_t eq = part.find('=');
+                        if (eq == std::string_view::npos) {
+                            continue;
+                        }
+                        std::string_view pname = part.substr(0, eq);
+                        while (!pname.empty() && (pname.back() == ' ' || pname.back() == '\t')) {
+                            pname.remove_suffix(1);
+                        }
+                        if (pname.size() != key.size()) {
+                            continue;
+                        }
+                        bool match = true;
+                        for (size_t i = 0; i < key.size(); ++i) {
+                            const auto a = static_cast<unsigned char>(pname[i]);
+                            const auto b = static_cast<unsigned char>(key[i]);
+                            if (((a >= 'A' && a <= 'Z') ? (a | 0x20U) : a) != b) {
+                                match = false;
+                                break;
                             }
-                            return std::nullopt;
                         }
-                        search = pos_k + 1;
+                        if (!match) {
+                            continue;
+                        }
+                        std::string_view val = part.substr(eq + 1);
+                        while (!val.empty() && (val.front() == ' ' || val.front() == '\t')) {
+                            val.remove_prefix(1);
+                        }
+                        while (!val.empty() && (val.back() == ' ' || val.back() == '\t')) {
+                            val.remove_suffix(1);
+                        }
+                        if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+                            return val.substr(1, val.size() - 2);
+                        }
+                        if (!val.empty() && val.front() != '"') {
+                            return val;
+                        }
+                        return std::nullopt;
                     }
                     return std::nullopt;
                 };
@@ -1502,7 +1680,7 @@ inline auto serve_static_asset(const Request& req, std::string_view raw_body, st
                                   std::vector<std::string>{std::string(cache_control), cached.etag, "Accept-Encoding"});
         return resp;
     }
-    if (!cached.gzipped.empty() && req.headers.get_view("accept-encoding").contains("gzip")) {
+    if (!cached.gzipped.empty() && detail::accepts_gzip(req.headers.get_view("accept-encoding"))) {
         resp.body = cached.gzipped;
         resp.headers.data.replace(
             std::vector<std::string>{"Cache-Control", "Content-Encoding", "ETag", "Vary"},
@@ -1585,6 +1763,8 @@ inline auto match_route(std::string_view pattern, std::string_view path, ParamMa
             return false;
         }
         out.data.clear();
+    out.few_count = 0;
+    out.views.clear();
         return true;
     }
     // Fast literal prefix reject before touching the stack capture buffer or segment loop.
@@ -1628,6 +1808,8 @@ inline auto match_route(std::string_view pattern, std::string_view path, ParamMa
     }
 
     out.data.clear();
+    out.few_count = 0;
+    out.views.clear();
     if (param_count == 0) {
         return true;
     }
@@ -2054,13 +2236,15 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         return n;
     };
 
+    constexpr std::size_t kMaxHeaderBytes = 64UL * 1024UL;
     std::size_t header_end = raw.find("\r\n\r\n");
     while (header_end == std::string::npos) {
-        if (raw.size() > 64UL * 1024UL) {
+        if (raw.size() >= kMaxHeaderBytes) {
             break;
         }
         const std::size_t scan_from = raw.size() >= 3 ? raw.size() - 3 : 0;
-        const ssize_t n = recv_onto(raw, 4096);
+        const std::size_t room = std::min<std::size_t>(4096, kMaxHeaderBytes - raw.size());
+        const ssize_t n = recv_onto(raw, room);
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -2179,7 +2363,11 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         if (!detail::is_header_tchar_all(raw_key)) {
             return {};
         }
-        const std::string_view val_sv = ws::detail::trim(line.substr(sep + 1), " \t\r\n");
+        const std::string_view raw_val = line.substr(sep + 1);
+        if (detail::has_crlf_or_nul(raw_val)) {
+            return {};
+        }
+        const std::string_view val_sv = ws::detail::trim(raw_val, " \t");
 
         // Lowercase header key in-place inside backing buffer (zero heap allocation).
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -2257,10 +2445,13 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
             send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
         }
         std::string body;
-        body.reserve(std::max(content_length, initial_body.size()));
+        constexpr std::size_t kRecvChunk = 65536;
+        body.reserve(std::min<std::size_t>(std::max(content_length, initial_body.size()), kRecvChunk));
         body.append(initial_body);
         while (body.size() < content_length) {
-            const ssize_t n = recv_onto(body, 8192);
+            const std::size_t rem = content_length - body.size();
+            const std::size_t want = rem >= kRecvChunk ? kRecvChunk : std::min<std::size_t>(rem + 4096, kRecvChunk);
+            const ssize_t n = recv_onto(body, want);
             if (n < 0 && errno == EINTR) {
                 continue;
             }
@@ -2346,8 +2537,9 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
     detail::append_strip_crlf(head, resp.status.text);
     head.append("\r\nContent-Type: ");
     detail::append_strip_crlf(head, resp.content_type);
-    head.append("\r\nContent-Length: ");
-    {
+    const bool has_body_length = !(resp.status.code >= 100 && resp.status.code < 200) && resp.status.code != 204;
+    if (has_body_length) {
+        head.append("\r\nContent-Length: ");
         std::array<char, 24> len_buf{};
         const auto [p, ec] = std::to_chars(len_buf.data(), len_buf.data() + len_buf.size(), resp.payload().size());
         if (ec == std::errc{}) {
@@ -2365,23 +2557,33 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
         detail::append_strip_crlf(head, resp.location);
         head.append("\r\n");
     }
-    for (const auto& [k, v] : resp.headers.data) {
+    const auto emit_header = [&](std::string_view k, std::string_view v) -> void {
         if (!detail::has_crlf_or_nul(k) && !k.contains(':')) {
             if (k.empty()) {
-                continue;
+                return;
             }
             head.append(k);
         } else {
             std::string clean_k = detail::strip_crlf(k);
             std::erase(clean_k, ':');
             if (clean_k.empty()) {
-                continue;
+                return;
             }
             head.append(clean_k);
         }
         head.append(": ");
         detail::append_strip_crlf(head, v);
         head.append("\r\n");
+    };
+    for (const auto& [k, v] : resp.headers.data) {
+        emit_header(k, v);
+    }
+    for (std::size_t i = 0; i < resp.headers.few_count; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        emit_header(resp.headers.few[i].first, resp.headers.few[i].second);
+    }
+    for (const auto& [k, v] : resp.headers.views) {
+        emit_header(k, v);
     }
     {
         // Emit `Secure` when configured. Sources: process-wide opt-in via
@@ -2496,8 +2698,13 @@ struct SSEWriter {
 
     [[nodiscard]] auto alive() const -> bool {
         char buf = 0;
-        const ssize_t r = ::recv(fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT);
-        return r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        for (;;) {
+            const ssize_t r = ::recv(fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (r < 0 && errno == EINTR) {
+                continue;
+            }
+            return r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        }
     }
 };
 
@@ -3258,6 +3465,8 @@ inline auto open_listener(const std::string& address, int port) -> std::expected
     if (fd < 0) {
         return std::unexpected("socket failed");
     }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     if (bind(fd, c_api::sockaddr_of(addr), sizeof(addr)) < 0 || ::listen(fd, SOMAXCONN) < 0) {
@@ -3323,31 +3532,31 @@ inline auto ascii_lower(std::string_view s) -> std::string {
 
 // RFC 6455 §4.2.1: Connection is a token list that must include "upgrade".
 inline auto is_ws_upgrade(const Request& req) -> bool {
-    if (req.method != Method::GET || ascii_lower(req.headers.get("upgrade")) != "websocket") {
+    if (req.method != Method::GET || !detail::ascii_iequals(req.headers.get_view("upgrade"), "websocket")) {
         return false;
     }
-    const std::string connection = ascii_lower(req.headers.get("connection"));
+    const std::string_view connection = req.headers.get_view("connection");
     const bool has_upgrade_token = std::ranges::any_of(connection | std::views::split(','), [](auto token) -> bool {
-        return ws::detail::trim(std::string_view(token)) == "upgrade";
+        return detail::ascii_iequals(ws::detail::trim(std::string_view(token), " \t"), "upgrade");
     });
-    return has_upgrade_token && ws::valid_key(req.headers.get("sec-websocket-key"));
+    return has_upgrade_token && ws::valid_key(req.headers.get_view("sec-websocket-key"));
 }
 
 // Browsers send Origin on WebSocket upgrades; a cross-site page must not open one with the user's cookies.
 // Origin's host must equal Host. Scheme and case are ignored: hosts are case-insensitive and TLS is terminated
 // upstream. Proxies must preserve Host. Requests without Origin (devices, CLIs) pass; auth is the route's guard.
 inline auto ws_origin_allowed(const Request& req) -> bool {
-    const auto origin = req.headers.get("origin");
+    const std::string_view origin = req.headers.get_view("origin");
     if (origin.empty()) {
         return true;
     }
     const auto scheme_end = origin.find("://");
-    if (scheme_end == std::string::npos) {
+    if (scheme_end == std::string_view::npos) {
         return false;
     }
-    const auto origin_host = ascii_lower(std::string_view(origin).substr(scheme_end + 3));
-    const auto host = req.headers.get("host");
-    return !host.empty() && origin_host == ascii_lower(host);
+    const std::string_view origin_host = origin.substr(scheme_end + 3);
+    const std::string_view host = req.headers.get_view("host");
+    return !host.empty() && detail::ascii_iequals(origin_host, host);
 }
 
 namespace detail {
@@ -3513,9 +3722,10 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
             return false;
         }
         try {
-            revet::background::spawn([client_fd, slot = std::move(*slot), leftover = std::move(leftover),
-                                      ws_fn = it->ws, guards = it->guards,
-                                      req](const std::stop_token& stop) mutable -> void {
+            const bool spawned = revet::background::spawn([client_fd, slot = std::move(*slot),
+                                                           leftover = std::move(leftover), ws_fn = it->ws,
+                                                           guards = it->guards,
+                                                           req](const std::stop_token& stop) mutable -> void {
                 // Declared before on_stop so on_stop is always destroyed before ~Conn() closes client_fd.
                 std::shared_ptr<ws::Conn> conn;
                 auto shutdown_fd = [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); };
@@ -3575,6 +3785,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 }
                 conn->close();
             });
+            if (!spawned) {
+                close(client_fd);
+            }
         } catch (const std::exception& e) {
             std::println(stderr, "WebSocket thread: {}", e.what());
             close(client_fd);
@@ -3595,8 +3808,8 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
             return false;
         }
         try {
-            revet::background::spawn([client_fd, slot = std::move(*slot), sse_fn = it->sse, guards = it->guards,
-                                      req](const std::stop_token& stop) -> void {
+            const bool spawned = revet::background::spawn([client_fd, slot = std::move(*slot), sse_fn = it->sse,
+                                                           guards = it->guards, req](const std::stop_token& stop) -> void {
                 (void)slot;
                 // Close fd on exit AFTER on_stop is destroyed (avoids FD-reuse race).
                 struct FdCloser {
@@ -3645,6 +3858,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                     }
                 }
             });
+            if (!spawned) {
+                close(client_fd);
+            }
         } catch (const std::exception& e) {
             std::println(stderr, "SSE thread: {}", e.what());
             close(client_fd);
@@ -3874,8 +4090,11 @@ inline void listen(const std::vector<Route>& all_routes) {
     const int rthreads = cfg.request_threads > 0 ? cfg.request_threads : static_cast<int>(hw);
     const int ithreads = cfg.io_threads > 0 ? cfg.io_threads : 4 * static_cast<int>(hw);
 
-    detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
-    detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
+    {
+        const std::scoped_lock lk(detail::pool_mutex());
+        detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
+        detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
+    }
 
     detail::check_routes(all_routes);
 
@@ -3935,8 +4154,13 @@ inline void listen(const std::vector<Route>& all_routes) {
                 if (errno == EINTR || errno == ECONNABORTED) {
                     continue;
                 }
-                break; // EAGAIN: backlog empty (or EMFILE: retried on the next readiness)
+                if (errno == EMFILE || errno == ENFILE) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                break; // EAGAIN: backlog empty
             }
+            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+            (void)::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
             // BSD/macOS accept() inherits O_NONBLOCK from the listener; request I/O is blocking.
             // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
             if (const int fl = ::fcntl(client_fd, F_GETFL, 0); fl >= 0 && (fl & O_NONBLOCK) != 0) {
@@ -4066,11 +4290,11 @@ inline auto bearer_static(std::string expected) -> Middleware;
 // not `==`, to avoid leaking the token byte-by-byte through timing.
 inline auto bearer(std::function<bool(std::string_view)> verify) -> Middleware {
     return [v = std::move(verify)](const Request& req, const Next& next) -> Response {
-        const auto auth = req.headers.get("authorization");
-        if (!std::string_view(auth).starts_with("Bearer ")) {
+        const std::string_view auth = req.headers.get_view("authorization");
+        if (auth.size() <= 7 || !detail::ascii_iequals(auth.substr(0, 7), "bearer ")) {
             return api::error(status::unauthorized, "missing token");
         }
-        if (!v(std::string_view(auth).substr(7))) {
+        if (!v(auth.substr(7))) {
             return api::error(status::unauthorized, "invalid token");
         }
         return next();
@@ -4083,11 +4307,11 @@ inline auto bearer(std::function<bool(std::string_view)> verify) -> Middleware {
 template<typename T>
 inline auto bearer(std::function<std::optional<T>(std::string_view)> resolve) -> Middleware {
     return [r = std::move(resolve)](const Request& req, const Next& next) -> Response {
-        const auto auth = req.headers.get("authorization");
-        if (!std::string_view(auth).starts_with("Bearer ")) {
+        const std::string_view auth = req.headers.get_view("authorization");
+        if (auth.size() <= 7 || !detail::ascii_iequals(auth.substr(0, 7), "bearer ")) {
             return api::error(status::unauthorized, "missing token");
         }
-        if (auto result = r(std::string_view(auth).substr(7))) {
+        if (auto result = r(auth.substr(7))) {
             Context::current().states[typeid(detail::PrincipalKey<T>)] = std::move(*result);
             return next();
         }
