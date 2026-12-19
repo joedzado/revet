@@ -128,3 +128,61 @@ TEST_CASE("an argument with no placeholder throws") {
     h.exec("INSERT INTO t (i) VALUES (?)", 7);                   // the cached statement still works afterwards
     CHECK(h.scalar<int>("SELECT i FROM t") == 7);
 }
+
+TEST_CASE("SQLite preserves embedded NUL bytes and binds nullptr safely") {
+    TempDb db;
+    auto h = db::sqlite::Handle<db::Write>(db.pool);
+    const std::string with_nul("a\0b", 3);
+    const char* null_cstr = nullptr;
+    h.exec("INSERT INTO t (i, s) VALUES (?, ?)", nullptr, with_nul);
+    h.exec("INSERT INTO t (i, s) VALUES (?, ?)", 2, null_cstr);
+
+    const auto got = h.scalar<std::string>("SELECT s FROM t WHERE i IS NULL");
+    REQUIRE(got.has_value());
+    CHECK(got->size() == 3);
+    CHECK(*got == with_nul);
+
+    const auto rows = h.query("SELECT s FROM t WHERE i IS NULL");
+    REQUIRE(rows.size() == 1);
+    CHECK(rows.at(0).at(0) == with_nul);
+
+    const auto mapped = h.query_map("SELECT s FROM t WHERE i IS NULL",
+                                    [](const db::sqlite::Columns& c) -> std::string { return std::string(c.text(0)); });
+    REQUIRE(mapped.size() == 1);
+    CHECK(mapped.at(0) == with_nul);
+
+    const auto second = h.query_nullable("SELECT s FROM t WHERE i = 2");
+    REQUIRE(second.size() == 1);
+    CHECK_FALSE(second.at(0).at(0).has_value());
+}
+
+TEST_CASE("SQLite trailing comments do not flush global schema_generation") {
+    TempDb db;
+    auto h = db::sqlite::Handle<db::Write>(db.pool);
+    const auto before = db::sqlite::detail::schema_generation().load();
+    h.exec("INSERT INTO t (i) VALUES (1); -- trailing comment\n");
+    CHECK(db::sqlite::detail::schema_generation().load() == before);
+}
+
+TEST_CASE("db::detail::convert_sv<bool> handles case-insensitive booleans cleanly") {
+    CHECK(db::detail::convert_sv<bool>("1", 0));
+    CHECK(db::detail::convert_sv<bool>("t", 0));
+    CHECK(db::detail::convert_sv<bool>("true", 0));
+    CHECK(db::detail::convert_sv<bool>("TRUE", 0));
+    CHECK_FALSE(db::detail::convert_sv<bool>("0", 0));
+    CHECK_FALSE(db::detail::convert_sv<bool>("f", 0));
+    CHECK_FALSE(db::detail::convert_sv<bool>("F", 0));
+    CHECK_FALSE(db::detail::convert_sv<bool>("FALSE", 0));
+    CHECK_FALSE(db::detail::convert_sv<bool>("no", 0));
+}
+
+TEST_CASE("SQLite nested Handle<Write> on same thread is reentrant (no self-deadlock)") {
+    TempDb db;
+    auto outer = db::sqlite::Handle<db::Write>(db.pool);
+    outer.exec("INSERT INTO t (i) VALUES (10)");
+    {
+        auto inner = db::sqlite::Handle<db::Write>(db.pool);
+        inner.exec("INSERT INTO t (i) VALUES (20)");
+    }
+    CHECK(outer.scalar<int>("SELECT COUNT(*) FROM t") == 2);
+}

@@ -71,6 +71,9 @@ using db::postgres::detail::to_nullable_pg_param;
 
 TEST_CASE("to_nullable_pg_param: NULL sources") {
     CHECK_FALSE(to_nullable_pg_param(nullptr).has_value());
+    CHECK_FALSE(to_nullable_pg_param(std::nullopt).has_value());
+    const char* null_cstr = nullptr;
+    CHECK_FALSE(to_nullable_pg_param(null_cstr).has_value());
     CHECK_FALSE(to_nullable_pg_param(std::optional<int>{}).has_value());
     CHECK(to_nullable_pg_param(std::optional<int>{4}) == std::optional<std::string>("4"));
     CHECK(to_nullable_pg_param(std::string("")) == std::optional<std::string>(""));

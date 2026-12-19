@@ -67,6 +67,9 @@ public:
     // server a parse and plan each time. REVET_PG_PREPARE=0 turns this off, for a pooler that cannot keep
     // a session's prepared statements (PgBouncer in transaction mode before 1.21).
     Pool(std::string_view url, int size) {
+        if (size <= 0) {
+            throw std::invalid_argument("db::postgres: pool size must be positive");
+        }
         const auto conn_str = resolve_url(url);
         const char* prep = std::getenv("REVET_PG_PREPARE");
         prepare_ = prep == nullptr || std::string_view(prep) != "0";
@@ -96,7 +99,17 @@ public:
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
 
+    // Thread-reentrant acquire: reuses a connection already leased by this thread from this pool
+    // to prevent pool self-deadlocks when helpers open nested handles.
     PGconn* acquire() {
+        auto& leases = thread_leases();
+        for (auto& lease : leases) {
+            if (lease.pool == this) {
+                ++lease.depth;
+                return lease.conn;
+            }
+        }
+        leases.reserve(leases.size() + 1);
         PGconn* c = nullptr;
         {
             std::unique_lock lock(mu_);
@@ -113,9 +126,20 @@ public:
                 throw std::runtime_error("db::postgres: " + msg);
             }
         }
+        leases.push_back({.pool = this, .conn = c, .depth = 1});
         return c;
     }
     void release(PGconn* c) {
+        auto& leases = thread_leases();
+        const auto lease = std::ranges::find_if(
+            leases, [&](const ThreadLease& l) -> bool { return l.pool == this && l.conn == c; });
+        if (lease != leases.end()) {
+            if (--lease->depth > 0) {
+                return;
+            }
+            *lease = leases.back();
+            leases.pop_back();
+        }
         clean(c);
         give_back(c);
     }
@@ -127,14 +151,20 @@ public:
         return stmts_.find(c)->second;
     }
 
-    void acquire_write() {
-        write_sem_.acquire();
-    }
-    void release_write() noexcept {
-        write_sem_.release();
-    }
+    // Postgres uses MVCC for concurrent writers; no process-wide write semaphore needed.
+    void acquire_write() noexcept {}
+    void release_write() noexcept {}
 
 private:
+    struct ThreadLease {
+        const Pool* pool = nullptr;
+        PGconn* conn = nullptr;
+        int depth = 0;
+    };
+    static auto thread_leases() -> std::vector<ThreadLease>& {
+        thread_local std::vector<ThreadLease> leases;
+        return leases;
+    }
     // A connection must not carry a broken socket or an open transaction over to
     // the next borrower.
     void clean(PGconn* c) {
@@ -177,7 +207,6 @@ private:
     bool prepare_ = true;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::binary_semaphore write_sem_{1};
 };
 
 // ── Handle<Intent> ────────────────────────────────────────────────────────────
@@ -194,8 +223,14 @@ public:
     }
     // "" for NULL and for a column the row does not have.
     [[nodiscard]] auto text(size_t i) const -> std::string_view {
-        return std::cmp_less(i, count_) ? std::string_view(PQgetvalue(res_, row_, static_cast<int>(i)))
-                                        : std::string_view();
+        if (!std::cmp_less(i, count_)) {
+            return {};
+        }
+        const int col = static_cast<int>(i);
+        if (PQgetisnull(res_, row_, col) != 0) {
+            return {};
+        }
+        return {PQgetvalue(res_, row_, col), static_cast<size_t>(PQgetlength(res_, row_, col))};
     }
     [[nodiscard]] auto empty(size_t i) const -> bool {
         return text(i).empty();
@@ -254,16 +289,33 @@ public:
     //   auto n = h.scalar<int64_t>("select count(*) from t").value_or(0);
     template<typename... Cols, typename... Args>
     auto query_as(std::string_view sql, Args&&... args) -> std::vector<std::tuple<Cols...>> {
-        return db::typed<Cols...>(query_nullable(sql, std::forward<Args>(args)...));
+        const ResultPtr res = run(sql, std::forward<Args>(args)...);
+        check(res);
+        const int rows = PQntuples(res.get());
+        const int cols = PQnfields(res.get());
+        std::vector<std::tuple<Cols...>> out;
+        out.reserve(static_cast<size_t>(rows));
+        for (int r = 0; r < rows; ++r) {
+            if (static_cast<size_t>(cols) < sizeof...(Cols)) {
+                throw std::runtime_error(
+                    std::format("db: expected {} columns, got {}", sizeof...(Cols), cols));
+            }
+            int i = 0;
+            // Braces evaluate left to right, so each column is read once, in order.
+            out.push_back(std::tuple<Cols...>{pg_col_as<Cols>(res.get(), r, i++)...});
+        }
+        return out;
     }
     // First column of the first row; nullopt if there are no rows or it is NULL.
     template<typename T, typename... Args>
     auto scalar(std::string_view sql, Args&&... args) -> std::optional<T> {
-        auto raw = query_nullable(sql, std::forward<Args>(args)...);
-        if (raw.empty() || raw[0].empty() || !raw[0][0]) {
+        const ResultPtr res = run(sql, std::forward<Args>(args)...);
+        check(res);
+        if (PQntuples(res.get()) == 0 || PQnfields(res.get()) == 0 || PQgetisnull(res.get(), 0, 0) != 0) {
             return std::nullopt;
         }
-        return db::detail::convert<T>(std::move(raw[0][0]), 0);
+        const std::string_view sv(PQgetvalue(res.get(), 0, 0), static_cast<size_t>(PQgetlength(res.get(), 0, 0)));
+        return db::detail::convert_sv<T>(sv, 0);
     }
 
     // Each row is handed to fn as a Columns, and what fn returns is collected.
@@ -291,11 +343,25 @@ public:
         check(run(sql, std::forward<Args>(args)...));
     }
 
+    template<typename T>
+    static auto own_async_arg(T&& arg) -> decltype(auto) {
+        using U = std::remove_cvref_t<T>;
+        if constexpr (std::is_same_v<U, std::string_view>) {
+            return std::string(arg);
+        } else if constexpr (std::is_same_v<U, const char*> || std::is_same_v<U, char*>) {
+            return arg == nullptr ? std::optional<std::string>{} : std::optional<std::string>(arg);
+        } else if constexpr (std::is_same_v<U, std::optional<std::string_view>>) {
+            return arg ? std::optional<std::string>(*arg) : std::optional<std::string>{};
+        } else {
+            return std::forward<T>(arg);
+        }
+    }
+
     // Async variants — run on the I/O pool, free the calling coroutine
     template<typename... Args>
     auto async_query(std::string_view sql, Args&&... args) {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
                 return std::apply([this, &s](const auto&... a) { return query(s, a...); }, t);
             });
     }
@@ -303,7 +369,7 @@ public:
     template<typename... Args>
     auto async_query_nullable(std::string_view sql, Args&&... args) {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
                 return std::apply([this, &s](const auto&... a) { return query_nullable(s, a...); }, t);
             });
     }
@@ -311,7 +377,7 @@ public:
     template<typename... Cols, typename... Args>
     auto async_query_as(std::string_view sql, Args&&... args) {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
                 return std::apply([this, &s](const auto&... a) { return query_as<Cols...>(s, a...); }, t);
             });
     }
@@ -319,7 +385,7 @@ public:
     template<typename Fn, typename... Args>
     auto async_query_map(std::string_view sql, Fn fn, Args&&... args) {
         return web::run_on_io([this, s = std::string(sql), f = std::move(fn),
-                               t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+                               t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
             return std::apply([this, &s, &f](const auto&... a) { return query_map(s, f, a...); }, t);
         });
     }
@@ -327,7 +393,7 @@ public:
     template<typename T, typename... Args>
     auto async_scalar(std::string_view sql, Args&&... args) {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
                 return std::apply([this, &s](const auto&... a) { return scalar<T>(s, a...); }, t);
             });
     }
@@ -337,7 +403,7 @@ public:
         requires std::is_same_v<Intent, Write>
     {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)]() {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
                 std::apply([this, &s](const auto&... a) { exec(s, a...); }, t);
             });
     }
@@ -372,7 +438,16 @@ private:
         if (it == cache.names.end()) {
             constexpr std::size_t k_max_statements = 512;
             if (cache.names.size() >= k_max_statements) {
-                PQclear(PQexec(conn_, "DEALLOCATE ALL"));
+                if (PQtransactionStatus(conn_) != PQTRANS_IDLE) {
+                    // Inside a transaction (possibly aborted), cannot safely DEALLOCATE ALL; run uncached.
+                    return ResultPtr(PQexecParams(conn_, detail::positional_sql(sql).c_str(), n, nullptr,
+                                                  params.data(), nullptr, nullptr, 0));
+                }
+                const ResultPtr dealloc(PQexec(conn_, "DEALLOCATE ALL"));
+                if (PQresultStatus(dealloc.get()) != PGRES_COMMAND_OK) {
+                    return ResultPtr(PQexecParams(conn_, detail::positional_sql(sql).c_str(), n, nullptr,
+                                                  params.data(), nullptr, nullptr, 0));
+                }
                 cache.names.clear();
             }
             auto name = std::format("revet_{}", cache.next++);
@@ -395,6 +470,23 @@ private:
             }
         }
         return res;
+    }
+
+    template<typename T>
+    static auto pg_col_as(const PGresult* res, int row, int col) -> T {
+        if constexpr (db::detail::is_optional<T>::value) {
+            if (PQgetisnull(res, row, col) != 0) {
+                return std::nullopt;
+            }
+            const std::string_view sv(PQgetvalue(res, row, col), static_cast<size_t>(PQgetlength(res, row, col)));
+            return db::detail::convert_sv<typename T::value_type>(sv, static_cast<size_t>(col));
+        } else {
+            if (PQgetisnull(res, row, col) != 0) {
+                return db::detail::convert<T>(std::nullopt, static_cast<size_t>(col));
+            }
+            const std::string_view sv(PQgetvalue(res, row, col), static_cast<size_t>(PQgetlength(res, row, col)));
+            return db::detail::convert_sv<T>(sv, static_cast<size_t>(col));
+        }
     }
 
     // Throws the server's message unless res is a finished command or a set of rows.
@@ -425,8 +517,12 @@ private:
                         row.emplace_back(std::nullopt);
                         continue;
                     }
+                    row.emplace_back(std::string(PQgetvalue(res.get(), r, c),
+                                                 static_cast<size_t>(PQgetlength(res.get(), r, c))));
+                } else {
+                    row.emplace_back(PQgetvalue(res.get(), r, c),
+                                     static_cast<size_t>(PQgetlength(res.get(), r, c)));
                 }
-                row.emplace_back(PQgetvalue(res.get(), r, c));
             }
             result.push_back(std::move(row));
         }

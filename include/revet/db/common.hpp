@@ -82,7 +82,23 @@ auto convert_sv(std::string_view s, size_t col) -> T {
         return std::string(s);
     } else if constexpr (std::is_same_v<T, bool>) {
         // SQLite stores 0/1, Postgres prints t/f.
-        return !(s.empty() || s == "0" || s == "f" || s == "false");
+        auto ieq = [](std::string_view a, std::string_view b) noexcept -> bool {
+            if (a.size() != b.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); ++i) {
+                const auto ca = static_cast<unsigned char>(a[i]);
+                const auto cb = static_cast<unsigned char>(b[i]);
+                if (((ca >= 'A' && ca <= 'Z') ? (ca | 0x20U) : ca) != cb) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (s.empty() || s == "0" || ieq(s, "f") || ieq(s, "false") || ieq(s, "no") || ieq(s, "off")) {
+            return false;
+        }
+        return true;
     } else if constexpr (std::is_arithmetic_v<T>) {
         T out{};
         const char* const begin = s.data();

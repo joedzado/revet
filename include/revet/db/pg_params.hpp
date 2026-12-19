@@ -63,8 +63,10 @@ struct is_optional<std::optional<T>> : std::true_type {};
 template<typename T>
 inline auto to_nullable_pg_param(T&& arg) -> std::optional<std::string> {
     using U = std::remove_cvref_t<T>;
-    if constexpr (std::is_same_v<U, std::nullptr_t>) {
+    if constexpr (std::is_same_v<U, std::nullptr_t> || std::is_same_v<U, std::nullopt_t>) {
         return std::nullopt;
+    } else if constexpr (std::is_same_v<U, const char*> || std::is_same_v<U, char*>) {
+        return arg == nullptr ? std::nullopt : std::optional<std::string>(arg);
     } else if constexpr (is_optional<U>::value) {
         if (!arg) {
             return std::nullopt;

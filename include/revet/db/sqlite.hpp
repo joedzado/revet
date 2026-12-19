@@ -79,16 +79,24 @@ inline void check_bind(sqlite3_stmt* stmt, int rc) {
 template<typename T>
 inline void bind_arg(sqlite3_stmt* stmt, int idx, T&& arg) {
     using U = std::remove_cvref_t<T>;
-    if constexpr (std::is_same_v<U, std::nullopt_t>) {
+    if constexpr (std::is_same_v<U, std::nullopt_t> || std::is_same_v<U, std::nullptr_t>) {
         check_bind(stmt, sqlite3_bind_null(stmt, idx));
-    } else if constexpr (requires {
-                             arg.has_value();
-                             *arg;
-                         }) {
+    } else if constexpr (db::detail::is_optional<U>::value) {
         if (arg) {
             bind_arg(stmt, idx, *arg);
         } else {
             check_bind(stmt, sqlite3_bind_null(stmt, idx));
+        }
+    } else if constexpr (std::is_same_v<U, const char*> || std::is_same_v<U, char*>) {
+        if (arg == nullptr) {
+            check_bind(stmt, sqlite3_bind_null(stmt, idx));
+        } else {
+            const std::string_view sv(arg);
+            if (sv.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+                throw std::length_error("db::sqlite: text parameter too large");
+            }
+            check_bind(stmt, sqlite3_bind_text(stmt, idx, web::c_api::non_null_cstr(sv), static_cast<int>(sv.size()),
+                                               SQLITE_TRANSIENT));
         }
     } else if constexpr (std::is_same_v<U, bool>) {
         check_bind(stmt, sqlite3_bind_int(stmt, idx, arg ? 1 : 0));
@@ -107,7 +115,14 @@ inline void bind_arg(sqlite3_stmt* stmt, int idx, T&& arg) {
         } else {
             check_bind(stmt, sqlite3_bind_int64(stmt, idx, static_cast<sqlite3_int64>(arg)));
         }
-    } else if constexpr (requires { arg.to_string(); } && !std::is_convertible_v<U, std::string_view>) {
+    } else if constexpr (std::is_convertible_v<U, std::string_view>) {
+        const std::string_view sv(arg);
+        if (sv.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("db::sqlite: text parameter too large");
+        }
+        check_bind(stmt, sqlite3_bind_text(stmt, idx, web::c_api::non_null_cstr(sv), static_cast<int>(sv.size()),
+                                           SQLITE_TRANSIENT));
+    } else if constexpr (requires { arg.to_string(); }) {
         const std::string s = arg.to_string(); // revet::Decimal and similar
         if (s.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
             throw std::length_error("db::sqlite: text parameter too large");
@@ -554,9 +569,10 @@ public:
             // failing at once, and foreign keys are enforced.
             sqlite3_busy_timeout(c, 5000);
             char* pragma_err = nullptr;
-            const int prc =
-                sqlite3_exec(c, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;", nullptr,
-                             nullptr, &pragma_err);
+            const char* pragmas =
+                (all_.size() == 1) ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
+                                   : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;";
+            const int prc = sqlite3_exec(c, pragmas, nullptr, nullptr, &pragma_err);
             if (prc != SQLITE_OK) {
                 const std::string msg = pragma_err != nullptr ? pragma_err : sqlite3_errmsg(c);
                 if (pragma_err != nullptr) {
@@ -607,6 +623,7 @@ public:
                 return lease.conn;
             }
         }
+        leases.reserve(leases.size() + 1);
         std::unique_lock lock(mu_);
         cv_.wait(lock, [&] -> bool { return !idle_.empty(); });
         auto* const c = idle_.back();
@@ -645,10 +662,24 @@ public:
         cv_.notify_one();
     }
     void acquire_write() {
-        write_sem_.acquire();
+        const auto me = std::this_thread::get_id();
+        std::unique_lock lock(write_mu_);
+        write_cv_.wait(lock, [&] -> bool { return write_depth_ == 0 || write_owner_ == me; });
+        write_owner_ = me;
+        ++write_depth_;
     }
     void release_write() noexcept {
-        write_sem_.release();
+        bool woke = false;
+        {
+            const std::scoped_lock lock(write_mu_);
+            if (--write_depth_ == 0) {
+                write_owner_ = std::thread::id{};
+                woke = true;
+            }
+        }
+        if (woke) {
+            write_cv_.notify_one();
+        }
     }
 
 private:
@@ -666,7 +697,10 @@ private:
     std::vector<detail::Conn*> idle_;                // those not leased
     std::mutex mu_;
     std::condition_variable cv_;
-    std::binary_semaphore write_sem_{1};
+    std::mutex write_mu_;
+    std::condition_variable write_cv_;
+    std::thread::id write_owner_{};
+    int write_depth_ = 0;
 };
 
 // ── Handle<Intent> ────────────────────────────────────────────────────────────
@@ -683,8 +717,16 @@ public:
     }
     // "" for NULL and for a column the row does not have.
     [[nodiscard]] auto text(size_t i) const -> std::string_view {
-        const auto* txt = in_row(i) ? web::c_api::c_str(sqlite3_column_text(stmt_, static_cast<int>(i))) : nullptr;
-        return txt != nullptr ? std::string_view(txt) : std::string_view();
+        if (!in_row(i)) {
+            return {};
+        }
+        const int col = static_cast<int>(i);
+        const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt_, col));
+        if (txt == nullptr) {
+            return {};
+        }
+        const int len = sqlite3_column_bytes(stmt_, col);
+        return {txt, len > 0 ? static_cast<size_t>(len) : 0U};
     }
     // Whether text(i) is empty. A stored number never is, and is not rendered to find out.
     [[nodiscard]] auto empty(size_t i) const -> bool {
@@ -826,12 +868,27 @@ public:
         return sqlite3_exec(conn_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
     }
 
+    // Convert borrowed string views / raw C strings into owning values before crossing onto an I/O thread.
+    template<typename T>
+    static auto own_async_arg(T&& arg) -> decltype(auto) {
+        using U = std::remove_cvref_t<T>;
+        if constexpr (std::is_same_v<U, std::string_view>) {
+            return std::string(arg);
+        } else if constexpr (std::is_same_v<U, const char*> || std::is_same_v<U, char*>) {
+            return arg == nullptr ? std::optional<std::string>{} : std::optional<std::string>(arg);
+        } else if constexpr (std::is_same_v<U, std::optional<std::string_view>>) {
+            return arg ? std::optional<std::string>(*arg) : std::optional<std::string>{};
+        } else {
+            return std::forward<T>(arg);
+        }
+    }
+
     // Async variants — run on the I/O pool, free the calling coroutine
     // NOLINTBEGIN(cppcoreguidelines-missing-std-forward): args are forwarded into the captured tuple
     template<typename... Args>
     auto async_query(std::string_view sql, Args&&... args) const {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
                 return std::apply([&](const auto&... a) -> auto { return query(s, a...); }, t);
             });
     }
@@ -839,7 +896,7 @@ public:
     template<typename... Args>
     auto async_query_nullable(std::string_view sql, Args&&... args) const {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
                 return std::apply([&](const auto&... a) -> auto { return query_nullable(s, a...); }, t);
             });
     }
@@ -847,7 +904,7 @@ public:
     template<typename... Cols, typename... Args>
     [[nodiscard]] auto async_query_as(std::string_view sql, Args&&... args) const {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
                 return std::apply([&](const auto&... a) -> auto { return query_as<Cols...>(s, a...); }, t);
             });
     }
@@ -855,7 +912,7 @@ public:
     template<typename Fn, typename... Args>
     [[nodiscard]] auto async_query_map(std::string_view sql, Fn fn, Args&&... args) const {
         return web::run_on_io([this, s = std::string(sql), f = std::move(fn),
-                               t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+                               t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
             return std::apply([&](const auto&... a) -> auto { return query_map(s, f, a...); }, t);
         });
     }
@@ -863,7 +920,7 @@ public:
     template<typename T, typename... Args>
     [[nodiscard]] auto async_scalar(std::string_view sql, Args&&... args) const {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
                 return std::apply([&](const auto&... a) -> auto { return scalar<T>(s, a...); }, t);
             });
     }
@@ -873,7 +930,7 @@ public:
         requires std::is_same_v<Intent, Write>
     {
         return web::run_on_io(
-            [this, s = std::string(sql), t = std::tuple<std::decay_t<Args>...>(std::forward<Args>(args)...)] -> auto {
+            [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)] -> auto {
                 std::apply([&](const auto&... a) -> auto { exec(s, a...); }, t);
             });
     }
@@ -962,13 +1019,42 @@ private:
         if (const auto* entry = stmts.find(sql)) {
             return !entry->script;
         }
+        if (sql.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            return false;
+        }
         sqlite3_stmt* raw = nullptr;
         const char* tail = nullptr;
         const int rc = sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), k_persistent, &raw, &tail);
         const char* const end = std::to_address(sql.end());
-        const bool rest_is_blank = tail != nullptr && std::ranges::all_of(tail, end, [](char ch) -> bool {
-                                       return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';';
-                                   });
+        auto rest_has_only_ws_and_comments = [](const char* p, const char* e) noexcept -> bool {
+            if (p == nullptr) {
+                return false;
+            }
+            while (p < e) {
+                const char ch = *p;
+                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';') {
+                    ++p;
+                } else if (ch == '-' && p + 1 < e && p[1] == '-') {
+                    p += 2;
+                    while (p < e && *p != '\n') {
+                        ++p;
+                    }
+                } else if (ch == '/' && p + 1 < e && p[1] == '*') {
+                    p += 2;
+                    while (p + 1 < e && !(p[0] == '*' && p[1] == '/')) {
+                        ++p;
+                    }
+                    if (p + 1 >= e) {
+                        return false;
+                    }
+                    p += 2;
+                } else {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool rest_is_blank = rest_has_only_ws_and_comments(tail, end);
         if (rc != SQLITE_OK || raw == nullptr || !rest_is_blank) {
             sqlite3_finalize(raw);
             if (rc == SQLITE_OK) {
@@ -992,6 +1078,9 @@ private:
             return {entry->stmt, true};
         }
         const bool keep = stmts.enabled() && entry == nullptr;
+        if (sql.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("db::sqlite: SQL statement too large");
+        }
         sqlite3_stmt* raw = nullptr;
         // Passing the length: string_view does not guarantee a terminating NUL.
         if (sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), keep ? k_persistent : 0U, &raw,
@@ -1017,7 +1106,11 @@ private:
             }
             return column_as<typename T::value_type>(stmt, i);
         } else {
-            if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+            if constexpr (std::is_same_v<T, bool>) {
+                if (type == SQLITE_INTEGER) {
+                    return sqlite3_column_int64(stmt, i) != 0;
+                }
+            } else if constexpr (std::is_integral_v<T>) {
                 if (type == SQLITE_INTEGER) {
                     const sqlite3_int64 v = sqlite3_column_int64(stmt, i);
                     if (std::in_range<T>(v)) {
@@ -1032,14 +1125,22 @@ private:
                     }
                 }
             }
-            const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt, i));
-            if constexpr (std::is_same_v<T, std::string>) {
-                if (txt != nullptr) {
-                    return std::string(txt);
-                }
+            if (type == SQLITE_NULL) {
+                return db::detail::convert<T>(std::nullopt, static_cast<size_t>(i));
             }
-            return db::detail::convert<T>(txt != nullptr ? std::optional<std::string>(txt) : std::nullopt,
-                                          static_cast<size_t>(i));
+            const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt, i));
+            if (txt == nullptr) {
+                if (sqlite3_errcode(sqlite3_db_handle(stmt)) == SQLITE_NOMEM) {
+                    throw std::bad_alloc();
+                }
+                return db::detail::convert<T>(std::nullopt, static_cast<size_t>(i));
+            }
+            const int len = sqlite3_column_bytes(stmt, i);
+            const std::string_view sv(txt, len > 0 ? static_cast<size_t>(len) : 0U);
+            if constexpr (std::is_same_v<T, std::string>) {
+                return std::string(sv);
+            }
+            return db::detail::convert_sv<T>(sv, static_cast<size_t>(i));
         }
     }
 
@@ -1088,11 +1189,23 @@ private:
             RowT row;
             row.reserve(static_cast<size_t>(cols));
             for (const auto i : std::views::iota(0, cols)) {
+                const int type = sqlite3_column_type(stmt.get(), i);
+                if (type == SQLITE_NULL) {
+                    if constexpr (std::is_same_v<RowT, NullableRow>) {
+                        row.emplace_back(std::nullopt);
+                    } else {
+                        row.emplace_back();
+                    }
+                    continue;
+                }
                 const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt.get(), i));
+                const int len = sqlite3_column_bytes(stmt.get(), i);
+                const std::string_view sv = (txt != nullptr && len > 0) ? std::string_view(txt, static_cast<size_t>(len))
+                                                                        : std::string_view();
                 if constexpr (std::is_same_v<RowT, NullableRow>) {
-                    row.emplace_back(txt ? std::optional<std::string>(txt) : std::nullopt);
+                    row.emplace_back(std::string(sv));
                 } else {
-                    row.emplace_back(txt ? txt : "");
+                    row.emplace_back(sv);
                 }
             }
             result.push_back(std::move(row));
@@ -1197,9 +1310,13 @@ auto backup(Handle<Intent>& h, const BackupOptions& o) -> std::optional<std::fil
                 std::views::transform([](const fs::directory_entry& e) -> fs::path { return e.path(); }) |
                 std::ranges::to<std::vector<fs::path>>();
     std::ranges::sort(kept); // stamps sort by time
-    // All but the newest o.keep.
-    const auto stale = kept.size() > o.keep ? kept.size() - o.keep : 0;
-    std::ranges::for_each(kept | std::views::take(stale), [](const fs::path& p) -> void { fs::remove(p); });
+    if (o.keep > 0 && kept.size() > o.keep) {
+        const auto stale = kept.size() - o.keep;
+        std::ranges::for_each(kept | std::views::take(stale), [](const fs::path& p) -> void {
+            std::error_code ec;
+            fs::remove(p, ec);
+        });
+    }
     return file;
 }
 
