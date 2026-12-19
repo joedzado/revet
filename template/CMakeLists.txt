@@ -4,6 +4,10 @@ project({{name}} CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+if(NOT CMAKE_BUILD_TYPE)
+    set(CMAKE_BUILD_TYPE Release)
+endif()
+
 # ── ccache (opt-in: -DREVET_CCACHE=ON) ────────────────────────────────────────
 # Measured: a clean rebuild takes about half the time, but every edit-rebuild is ~0.3 s
 # slower, so it is off by default.
@@ -76,10 +80,10 @@ endif()
 set(REVET_DB_BACKENDS "")
 if(EXISTS ${CMAKE_SOURCE_DIR}/revet.toml)
     file(READ ${CMAKE_SOURCE_DIR}/revet.toml TOML_CONTENT)
-    if(TOML_CONTENT MATCHES "type[ \t]*=[ \t]*\"sqlite\"")
+    if(TOML_CONTENT MATCHES "(^|\n)[ \t]*type[ \t]*=[ \t]*\"sqlite\"")
         list(APPEND REVET_DB_BACKENDS "sqlite")
     endif()
-    if(TOML_CONTENT MATCHES "type[ \t]*=[ \t]*\"postgres\"")
+    if(TOML_CONTENT MATCHES "(^|\n)[ \t]*type[ \t]*=[ \t]*\"postgres\"")
         list(APPEND REVET_DB_BACKENDS "postgres")
     endif()
 endif()
@@ -117,8 +121,14 @@ include(${FRAMEWORK_DIR}/cmake/vendor.cmake)
 set(CMAKE_MAP_IMPORTED_CONFIG_DEBUG Release)
 # build/conan for host builds, build/<target>/conan for cross builds.
 list(APPEND CMAKE_PREFIX_PATH "${CMAKE_BINARY_DIR}/conan")
-find_package(CURL REQUIRED)
-find_package(OpenSSL REQUIRED CONFIG)
+find_package(CURL QUIET CONFIG)
+if(NOT CURL_FOUND)
+    find_package(CURL REQUIRED)
+endif()
+find_package(OpenSSL QUIET CONFIG)
+if(NOT OpenSSL_FOUND)
+    find_package(OpenSSL REQUIRED)
+endif()
 # zlib (websocket permessage-deflate) arrives through CURL::libcurl.
 target_link_libraries(revet_core INTERFACE
     libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre OpenSSL::Crypto)
@@ -200,6 +210,27 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     file(GLOB_RECURSE _DEPS_LOCALE CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/locale/**"
     )
+    file(GLOB_RECURSE _DEPS_STATES CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/states/**"
+    )
+    file(GLOB_RECURSE _DEPS_FORMS CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/forms/**"
+    )
+    file(GLOB_RECURSE _DEPS_COMPONENTS CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/components/**"
+    )
+    file(GLOB_RECURSE _DEPS_APIS CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/apis/**"
+    )
+    file(GLOB_RECURSE _DEPS_ROUTES CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/routes/**"
+        "${CMAKE_SOURCE_DIR}/app/scripts/**"
+        "${CMAKE_SOURCE_DIR}/app/states/**"
+        "${CMAKE_SOURCE_DIR}/models/**"
+        "${CMAKE_SOURCE_DIR}/types/**"
+        "${CMAKE_SOURCE_DIR}/app/apis/**"
+        "${CMAKE_SOURCE_DIR}/revet.toml"
+    )
     set(_DEPS_TOML "${CMAKE_SOURCE_DIR}/revet.toml")
 
     function(add_codegen NAME GENERATOR OUTPUTS)
@@ -217,15 +248,15 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     endfunction()
 
     add_codegen(JsonModels gen_json_models "${GEN_DIR}/models.hpp" ${_DEPS_MODELS} ${_DEPS_TOML})
-    add_codegen(States    gen_states    "${GEN_DIR}/states.hpp")
-    add_codegen(Forms     gen_forms     "${GEN_DIR}/forms.hpp")
-    add_codegen(Components gen_components "${GEN_DIR}/components.hpp")
-    add_codegen(Routes    gen_routes    "${GEN_DIR}/routes.cpp;${GEN_DIR}/routes.hpp;${GEN_DIR}/scripts.hpp")
+    add_codegen(States    gen_states    "${GEN_DIR}/states.hpp" ${_DEPS_STATES} ${_DEPS_TOML})
+    add_codegen(Forms     gen_forms     "${GEN_DIR}/forms.hpp" ${_DEPS_FORMS} ${_DEPS_TOML})
+    add_codegen(Components gen_components "${GEN_DIR}/components.hpp" ${_DEPS_COMPONENTS} ${_DEPS_TOML})
+    add_codegen(Routes    gen_routes    "${GEN_DIR}/routes.cpp;${GEN_DIR}/routes.hpp;${GEN_DIR}/scripts.hpp" ${_DEPS_ROUTES})
     add_codegen(Resources gen_resources "${GEN_DIR}/resources.hpp;${GEN_DIR}/db_backends.cmake" ${_DEPS_TOML})
     add_codegen(Queries   gen_queries   "${GEN_DIR}/queries.hpp" ${_DEPS_QUERIES} ${_DEPS_TOML})
-    add_codegen(API       gen_api       "${GEN_DIR}/apis.hpp")
+    add_codegen(API       gen_api       "${GEN_DIR}/apis.hpp" ${_DEPS_APIS} ${_DEPS_TOML})
     add_codegen(Styles    gen_styles    "${GEN_DIR}/styles.hpp" ${_DEPS_STYLES} ${_DEPS_TOML})
-    add_codegen(Toggles   gen_toggles   "${GEN_DIR}/toggles.hpp")
+    add_codegen(Toggles   gen_toggles   "${GEN_DIR}/toggles.hpp" ${_DEPS_STATES} ${_DEPS_TOML})
     add_codegen(Uploads   gen_uploads   "${GEN_DIR}/uploads.hpp" ${_DEPS_TOML})
     add_codegen(Server    gen_server    "${GEN_DIR}/server.hpp" ${_DEPS_TOML})
     add_codegen(Dependencies gen_dependencies "${GEN_DIR}/dependencies.cmake" ${_DEPS_TOML})
@@ -310,7 +341,9 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     if(REVET_CCACHE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(revet PRIVATE -Xclang -fno-pch-timestamp)
     endif()
-    target_compile_options(revet PRIVATE -Wno-unknown-attributes)
+    target_compile_options(revet PRIVATE
+        $<$<CXX_COMPILER_ID:GNU>:-Wno-attributes>
+        $<$<NOT:$<CXX_COMPILER_ID:GNU>>:-Wno-unknown-attributes>)
     if(APPLE)
         target_link_options(revet PRIVATE -Wl,-dead_strip)
     elseif(UNIX)
@@ -318,9 +351,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         target_link_options(revet PRIVATE -Wl,--gc-sections)
     endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Release")
-        if(NOT CMAKE_CROSSCOMPILING)
-            target_compile_options(revet PRIVATE -march=native)
-        endif()
         if(APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
             # ThinLTO with a cache: an edit re-optimizes only the modules it touched.
             target_compile_options(revet PRIVATE -flto=thin)
@@ -354,12 +384,17 @@ if(Catch2_FOUND)
         set(_test_fw_lib _revet_test_fw)
     endif()
     # App code in src/ (minus main.cpp) as a static library: a test pulls in only the objects it uses.
-    file(GLOB _test_app_sources "${CMAKE_SOURCE_DIR}/src/*.cpp")
+    file(GLOB _test_app_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
     list(FILTER _test_app_sources EXCLUDE REGEX "/main\\.cpp$")
     set(_test_app_lib "")
     if(_test_app_sources)
+        add_custom_target(_revet_codegen DEPENDS ${GENERATED_SOURCES})
         add_library(_revet_test_app STATIC ${_test_app_sources})
+        add_dependencies(_revet_test_app _revet_codegen)
         target_include_directories(_revet_test_app PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/app/routes ${GEN_DIR})
+        target_compile_options(_revet_test_app PRIVATE
+            $<$<CXX_COMPILER_ID:GNU>:-Wno-attributes>
+            $<$<NOT:$<CXX_COMPILER_ID:GNU>>:-Wno-unknown-attributes>)
         target_link_libraries(_revet_test_app PUBLIC revet_core)
         if("sqlite" IN_LIST REVET_DB_BACKENDS)
             target_compile_definitions(_revet_test_app PRIVATE REVET_DB_SQLITE)
@@ -367,7 +402,7 @@ if(Catch2_FOUND)
         endif()
         set(_test_app_lib _revet_test_app)
     endif()
-    file(GLOB test_sources "${CMAKE_SOURCE_DIR}/tests/*.cpp")
+    file(GLOB test_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tests/*.cpp")
     foreach(test_src ${test_sources})
         get_filename_component(test_name ${test_src} NAME_WE)
         add_executable(${test_name} ${test_src})
@@ -389,19 +424,24 @@ endif()
 
 # ── Fuzzers (opt-in: -DREVET_FUZZ=ON with Clang) ─────────────────────────────
 if(REVET_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    file(GLOB fuzz_sources "${CMAKE_SOURCE_DIR}/tests/fuzz/*.cpp")
-    file(GLOB _fuzz_fw_sources "${FRAMEWORK_DIR}/src/*.cpp")
-    list(FILTER _fuzz_fw_sources EXCLUDE REGEX "/main\\.cpp$")
-    foreach(fuzz_src ${fuzz_sources})
-        get_filename_component(fuzz_name ${fuzz_src} NAME_WE)
-        add_executable(${fuzz_name} ${fuzz_src} ${_fuzz_fw_sources})
-        target_include_directories(${fuzz_name} PRIVATE ${CMAKE_SOURCE_DIR}/src ${GEN_DIR})
-        target_link_libraries(${fuzz_name} PRIVATE revet_core Threads::Threads)
-        target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
-        target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
-        if("sqlite" IN_LIST REVET_DB_BACKENDS)
-            target_compile_definitions(${fuzz_name} PRIVATE REVET_DB_SQLITE)
-            target_link_libraries(${fuzz_name} PRIVATE revet_sqlite)
-        endif()
-    endforeach()
+    file(GLOB fuzz_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/tests/fuzz/*.cpp")
+    if(fuzz_sources)
+        file(GLOB _fuzz_fw_sources "${FRAMEWORK_DIR}/src/*.cpp")
+        list(FILTER _fuzz_fw_sources EXCLUDE REGEX "/main\\.cpp$")
+        add_library(_revet_fuzz_fw OBJECT ${_fuzz_fw_sources})
+        target_link_libraries(_revet_fuzz_fw PUBLIC revet_core)
+        target_compile_options(_revet_fuzz_fw PRIVATE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+        foreach(fuzz_src ${fuzz_sources})
+            get_filename_component(fuzz_name ${fuzz_src} NAME_WE)
+            add_executable(${fuzz_name} ${fuzz_src})
+            target_include_directories(${fuzz_name} PRIVATE ${CMAKE_SOURCE_DIR}/src ${GEN_DIR})
+            target_link_libraries(${fuzz_name} PRIVATE revet_core _revet_fuzz_fw Threads::Threads)
+            target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)
+            target_link_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined)
+            if("sqlite" IN_LIST REVET_DB_BACKENDS)
+                target_compile_definitions(${fuzz_name} PRIVATE REVET_DB_SQLITE)
+                target_link_libraries(${fuzz_name} PRIVATE revet_sqlite)
+            endif()
+        endforeach()
+    endif()
 endif()

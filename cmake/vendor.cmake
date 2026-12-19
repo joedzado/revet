@@ -45,7 +45,7 @@ if(REVET_USE_PREBUILT)
     endif()
 else()
     enable_language(C)  # libsodium's configure needs a C compiler
-    # simdjson 5.1.1 — amalgamated single source.
+    # simdjson 5.2.0 — amalgamated single source.
     add_library(simdjson_vendor STATIC "${REVET_VENDOR_DIR}/simdjson/simdjson.cpp")
     target_include_directories(simdjson_vendor SYSTEM PUBLIC "${REVET_VENDOR_DIR}/simdjson")
     target_compile_features(simdjson_vendor PUBLIC cxx_std_17)
@@ -57,9 +57,18 @@ else()
     set(REVET_SODIUM_CFLAGS "-O3")
     set(REVET_SODIUM_LDFLAGS "")
     if(APPLE)
-        execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE REVET_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
+        if(CMAKE_OSX_SYSROOT)
+            set(REVET_SDK_PATH "${CMAKE_OSX_SYSROOT}")
+        else()
+            execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE REVET_SDK_PATH OUTPUT_STRIP_TRAILING_WHITESPACE)
+        endif()
         set(REVET_SODIUM_CFLAGS "-O3 -isysroot ${REVET_SDK_PATH}")
         set(REVET_SODIUM_LDFLAGS "-isysroot ${REVET_SDK_PATH}")
+    endif()
+    include(ProcessorCount)
+    ProcessorCount(_REVET_NPROC)
+    if(_REVET_NPROC EQUAL 0)
+        set(_REVET_NPROC 4)
     endif()
     include(ExternalProject)
     ExternalProject_Add(libsodium_build
@@ -72,7 +81,7 @@ else()
         # That shipped an unoptimised libsodium (argon2 27x slow) for weeks. The build step runs only
         # when configure has, so cleaning first costs nothing in a tree that is up to date.
         BUILD_COMMAND make clean
-        COMMAND make
+        COMMAND make -j${_REVET_NPROC}
         INSTALL_COMMAND make install
         BUILD_BYPRODUCTS "${REVET_SODIUM_PREFIX}/lib/libsodium.a"
     )

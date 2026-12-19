@@ -166,7 +166,7 @@ static auto render_post(const web::Request& req) -> web::Response {
                 html::div{html::strong{i18n::upload_label_detected_type}, type_label(f.detected_type)},
                 html::div{html::strong{i18n::upload_label_declared_type}, f.content_type},
                 html::div{html::strong{i18n::upload_label_size},          size_str},
-                html::div{html::strong{i18n::upload_label_stored_at},     f.path.string()},
+                html::div{html::strong{i18n::upload_label_stored_at},     f.filename},
             }
         );
 

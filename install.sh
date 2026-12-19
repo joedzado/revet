@@ -27,7 +27,8 @@ fi
 command -v git >/dev/null 2>&1 || err "git is required. Install it and re-run."
 if [ -d "$SRC_DIR/.git" ]; then
     info "Updating revet source..."
-    git -C "$SRC_DIR" pull --ff-only
+    git -C "$SRC_DIR" fetch --depth 1 origin main
+    git -C "$SRC_DIR" checkout -B main FETCH_HEAD
 else
     info "Cloning revet..."
     git clone --depth 1 "$REPO" "$SRC_DIR"

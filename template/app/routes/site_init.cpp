@@ -55,7 +55,8 @@ void site_init() {
         magic.base_url = "http://localhost:8080";
     }
     if (web::mail::config().smtp_url.empty()) {
-        if (magic.base_url.starts_with("http://localhost")) {
+        if (magic.base_url == "http://localhost" || magic.base_url.starts_with("http://localhost:") ||
+            magic.base_url.starts_with("http://localhost/")) {
             magic.send = [](web::mail::Message m) {
                 log::info("[development] mail to {}: {}\n{}", m.to, m.subject, m.text);
             };

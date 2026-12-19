@@ -1,6 +1,7 @@
 #include <revet/web.hpp>
 #include <revet/csrf.hpp>
 #include <revet/log.hpp>
+#include <revet/security.hpp>
 #include "i18n.hpp"
 #include "resources.hpp"
 
@@ -8,6 +9,7 @@ static const log::TuTag LOG(log::tags::APP);
 
 void site_init() {
     web::set_public_root(paths::public_dir);
+    web::use(web::security::middleware());
     // CSRF for HTML routes; API routes (/api/*) use Bearer token auth instead.
     web::use([](const web::Request& req, const web::Next& next) -> web::Response {
         if (std::string_view(req.path.path).starts_with("/api/"))

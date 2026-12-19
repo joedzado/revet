@@ -1,3 +1,5 @@
+#include <cstdlib>
+#include <revet/crypto.hpp>
 #include <revet/web.hpp>
 
 namespace {
@@ -23,7 +25,7 @@ auto render_post(const CreateUser& body) -> User {
 auto api_guards() -> std::vector<web::Middleware> {
     return {web::api::bearer([](std::string_view tok) -> bool {
         const char* key = std::getenv("API_KEY");
-        return key != nullptr && tok == key;
+        return key != nullptr && *key != '\0' && web::crypto::secure_eq(tok, key);
     })};
 }
 } // namespace
