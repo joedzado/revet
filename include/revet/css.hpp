@@ -381,6 +381,9 @@ struct html_doc : Node {
     }
 
     [[nodiscard]] auto render() const -> std::string {
+        if (inner.empty() && !str.empty()) {
+            return str;
+        }
         struct RegistryGuard {
             RegistryGuard() = default;
             RegistryGuard(const RegistryGuard&) = delete;

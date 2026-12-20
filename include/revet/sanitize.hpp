@@ -433,10 +433,11 @@ inline auto safe_url_view(std::string_view url) noexcept -> std::string_view {
         return url;
     }
 
-    const auto colon = trimmed.find(':');
-    if (colon == std::string_view::npos) {
-        return url; // Relative path like "users/1"
+    const auto sep = trimmed.find_first_of(":/?#");
+    if (sep == std::string_view::npos || trimmed[sep] != ':') {
+        return url; // Relative path like "users/1", "wiki/Help:Contents", or "page?next=https://..."
     }
+    const auto colon = sep;
 
     // Check scheme
     static constexpr std::array<std::string_view, 4> safe_schemes = {"http", "https", "mailto", "tel"};

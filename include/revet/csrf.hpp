@@ -123,16 +123,16 @@ inline auto current_token() -> std::string {
     return "";
 }
 
-// Safe version: reads ctx first, then req's minted token (for first-visit async handlers),
-// then falls back to the incoming request cookie.
+// Safe version: prefers req's per-request token first (immune to async coroutine thread switches),
+// then thread_local ctx, then falls back to unsealing the incoming request cookie.
 // Use this inside async handlers or layouts called from coroutines.
 inline auto token_from(const Request& req) -> std::string {
+    if (!req.csrf_token.empty()) {
+        return req.csrf_token;
+    }
     auto tok = current_token();
     if (!tok.empty()) {
         return tok;
-    }
-    if (!req.csrf_token.empty()) {
-        return req.csrf_token;
     }
     return detail::unseal_cookie_cached(req.cookies.get_view(k_cookie_name));
 }

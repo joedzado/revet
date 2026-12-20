@@ -100,45 +100,39 @@ public:
     Pool& operator=(const Pool&) = delete;
 
     // Thread-reentrant acquire: reuses a connection already leased by this thread from this pool
-    // to prevent pool self-deadlocks when helpers open nested handles.
+    // to prevent pool self-deadlocks when helpers open nested handles. Leases live in the Pool
+    // (not thread_local) so Handles destroyed on another thread after coroutine resume release cleanly.
     PGconn* acquire() {
-        auto& leases = thread_leases();
-        for (auto& lease : leases) {
-            if (lease.pool == this) {
-                ++lease.depth;
-                return lease.conn;
-            }
-        }
-        leases.reserve(leases.size() + 1);
+        const auto me = std::this_thread::get_id();
         PGconn* c = nullptr;
         {
             std::unique_lock lock(mu_);
+            for (auto& lease : active_) {
+                if (lease.tid == me) {
+                    ++lease.depth;
+                    return lease.conn;
+                }
+            }
             cv_.wait(lock, [&] { return !conns_.empty(); });
             c = conns_.back();
             conns_.pop_back();
+            active_.push_back({.conn = c, .tid = me, .depth = 1});
         }
         // A reset at release can fail while the server is down, so try again here.
         if (PQstatus(c) != CONNECTION_OK) {
             reset(c);
             if (PQstatus(c) != CONNECTION_OK) {
                 std::string msg = PQerrorMessage(c);
+                release_entry(c);
                 give_back(c);
                 throw std::runtime_error("db::postgres: " + msg);
             }
         }
-        leases.push_back({.pool = this, .conn = c, .depth = 1});
         return c;
     }
     void release(PGconn* c) {
-        auto& leases = thread_leases();
-        const auto lease = std::ranges::find_if(
-            leases, [&](const ThreadLease& l) -> bool { return l.pool == this && l.conn == c; });
-        if (lease != leases.end()) {
-            if (--lease->depth > 0) {
-                return;
-            }
-            *lease = leases.back();
-            leases.pop_back();
+        if (!release_entry(c)) {
+            return;
         }
         clean(c);
         give_back(c);
@@ -156,14 +150,24 @@ public:
     void release_write() noexcept {}
 
 private:
-    struct ThreadLease {
-        const Pool* pool = nullptr;
+    struct ActiveLease {
         PGconn* conn = nullptr;
+        std::thread::id tid{};
         int depth = 0;
     };
-    static auto thread_leases() -> std::vector<ThreadLease>& {
-        thread_local std::vector<ThreadLease> leases;
-        return leases;
+    // Decrements lease depth for `c`; returns true if this was the final lease and `c` should be returned.
+    auto release_entry(PGconn* c) -> bool {
+        const std::scoped_lock lock(mu_);
+        const auto lease = std::ranges::find_if(
+            active_, [&](const ActiveLease& l) -> bool { return l.conn == c; });
+        if (lease != active_.end()) {
+            if (--lease->depth > 0) {
+                return false;
+            }
+            *lease = active_.back();
+            active_.pop_back();
+        }
+        return true;
     }
     // A connection must not carry a broken socket or an open transaction over to
     // the next borrower.
@@ -203,6 +207,7 @@ private:
     }
 
     std::vector<PGconn*> conns_;
+    std::vector<ActiveLease> active_;
     std::unordered_map<PGconn*, StatementCache> stmts_;
     bool prepare_ = true;
     std::mutex mu_;
@@ -362,7 +367,7 @@ public:
     auto async_query(std::string_view sql, Args&&... args) {
         return web::run_on_io(
             [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-                return std::apply([this, &s](const auto&... a) { return query(s, a...); }, t);
+                return std::apply([&](const auto&... a) { return query(s, a...); }, t);
             });
     }
 
@@ -370,7 +375,7 @@ public:
     auto async_query_nullable(std::string_view sql, Args&&... args) {
         return web::run_on_io(
             [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-                return std::apply([this, &s](const auto&... a) { return query_nullable(s, a...); }, t);
+                return std::apply([&](const auto&... a) { return query_nullable(s, a...); }, t);
             });
     }
 
@@ -378,7 +383,7 @@ public:
     auto async_query_as(std::string_view sql, Args&&... args) {
         return web::run_on_io(
             [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-                return std::apply([this, &s](const auto&... a) { return query_as<Cols...>(s, a...); }, t);
+                return std::apply([&](const auto&... a) { return query_as<Cols...>(s, a...); }, t);
             });
     }
 
@@ -386,7 +391,7 @@ public:
     auto async_query_map(std::string_view sql, Fn fn, Args&&... args) {
         return web::run_on_io([this, s = std::string(sql), f = std::move(fn),
                                t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-            return std::apply([this, &s, &f](const auto&... a) { return query_map(s, f, a...); }, t);
+            return std::apply([&](const auto&... a) { return query_map(s, f, a...); }, t);
         });
     }
 
@@ -394,7 +399,7 @@ public:
     auto async_scalar(std::string_view sql, Args&&... args) {
         return web::run_on_io(
             [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-                return std::apply([this, &s](const auto&... a) { return scalar<T>(s, a...); }, t);
+                return std::apply([&](const auto&... a) { return scalar<T>(s, a...); }, t);
             });
     }
 
@@ -404,7 +409,7 @@ public:
     {
         return web::run_on_io(
             [this, s = std::string(sql), t = std::make_tuple(own_async_arg(std::forward<Args>(args))...)]() {
-                std::apply([this, &s](const auto&... a) { exec(s, a...); }, t);
+                std::apply([&](const auto&... a) { exec(s, a...); }, t);
             });
     }
 

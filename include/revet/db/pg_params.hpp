@@ -71,7 +71,7 @@ inline auto to_nullable_pg_param(T&& arg) -> std::optional<std::string> {
         if (!arg) {
             return std::nullopt;
         }
-        return to_pg_param(*std::forward<T>(arg));
+        return to_nullable_pg_param(*std::forward<T>(arg));
     } else {
         return to_pg_param(std::forward<T>(arg));
     }

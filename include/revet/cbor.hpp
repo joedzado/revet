@@ -161,7 +161,11 @@ inline auto key_hash(const Value& k) -> std::uint64_t { // NOLINT(misc-no-recurs
     return mix(kind); // null
 }
 
-inline auto same_key(const Value& a, const Value& b) -> bool {
+inline auto same_key_budgeted(const Value& a, const Value& b, int& budget) -> bool {
+    if (budget <= 0) {
+        return false;
+    }
+    --budget;
     if (a.v.index() != b.v.index()) {
         return false;
     }
@@ -182,7 +186,15 @@ inline auto same_key(const Value& a, const Value& b) -> bool {
     }
     if (const auto* x = a.as_array()) {
         const auto* y = b.as_array();
-        return std::ranges::equal(*x, *y, same_key);
+        if (x->size() != y->size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < x->size(); ++i) {
+            if (!same_key_budgeted((*x)[i], (*y)[i], budget)) {
+                return false;
+            }
+        }
+        return true;
     }
     if (const auto* x = a.as_map()) {
         const auto* y = b.as_map();
@@ -192,12 +204,15 @@ inline auto same_key(const Value& a, const Value& b) -> bool {
         for (const auto& ea : *x) {
             bool found = false;
             for (const auto& eb : *y) {
-                if (same_key(ea.key, eb.key)) {
-                    if (!same_key(ea.value, eb.value)) {
+                if (same_key_budgeted(ea.key, eb.key, budget)) {
+                    if (!same_key_budgeted(ea.value, eb.value, budget)) {
                         return false;
                     }
                     found = true;
                     break;
+                }
+                if (budget <= 0) {
+                    return false;
                 }
             }
             if (!found) {
@@ -207,6 +222,11 @@ inline auto same_key(const Value& a, const Value& b) -> bool {
         return true;
     }
     return false;
+}
+
+inline auto same_key(const Value& a, const Value& b) -> bool {
+    int budget = 4096;
+    return same_key_budgeted(a, b, budget);
 }
 
 inline auto valid_utf8(std::string_view s) -> bool {
@@ -354,9 +374,13 @@ public:
                     if (!v) {
                         return std::unexpected(v.error());
                     }
+                    int key_budget = 4096;
                     for (const auto& e : entries) {
-                        if (same_key(e.key, *k)) {
+                        if (same_key_budgeted(e.key, *k, key_budget)) {
                             return std::unexpected(Error::duplicate_key);
+                        }
+                        if (key_budget <= 0) {
+                            return std::unexpected(Error::too_large);
                         }
                     }
                     entries.push_back({.key = std::move(*k), .value = std::move(*v)});

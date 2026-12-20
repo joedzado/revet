@@ -1715,7 +1715,7 @@ void setup(std::vector<web::Route>& out) {
                 state_Cart.data = web::states::unpack_Cart(c);
             ctx.states[typeid(Cart)] = state_Cart;
             auto resp = web::to_response(route_items__id__edit_form::render_get(req, state_Notice, state_Cart));
-            if (!req.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
+            if (!req.cookies.get_view("_cw_Notice").empty() && resp.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
             return resp;
         };
         r.async_post = [](const web::Request& req) -> web::Task<web::Response> {
@@ -1725,7 +1725,7 @@ void setup(std::vector<web::Route>& out) {
                 state_Notice.data = web::states::unpack_Notice(c);
             ctx.states[typeid(Notice)] = state_Notice;
             auto resp = co_await route_items__id__edit_form::render_post(req, state_Notice);
-            if (!req.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
+            if (!req.cookies.get_view("_cw_Notice").empty() && resp.cookies.get_view("_cw_Notice").empty()) resp.cookies["_cw_Notice"] = "";
             co_return resp;
         };
         r.sse = [](const web::Request& req, web::SSEWriter& sse) {

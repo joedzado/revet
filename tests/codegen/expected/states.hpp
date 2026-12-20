@@ -107,10 +107,12 @@ template<> inline Notice unpack_plain<Notice>(std::string_view base64) {
 
 // Type-safe cookie helpers
 inline Cart get_Cart_from_cookies(const web::ParamMap& cookies) {
-    return cookies.data.count("_cw_Cart") ? unpack<Cart>(cookies.data.at("_cw_Cart")) : Cart{};
+    const auto v = cookies.get_view("_cw_Cart");
+    return !v.empty() ? unpack<Cart>(v) : Cart{};
 }
 inline Notice get_Notice_from_cookies(const web::ParamMap& cookies) {
-    return cookies.data.count("_cw_Notice") ? unpack<Notice>(cookies.data.at("_cw_Notice")) : Notice{};
+    const auto v = cookies.get_view("_cw_Notice");
+    return !v.empty() ? unpack<Notice>(v) : Notice{};
 }
 
 // has<T>: check if a state cookie is present (for use in route_guards before state injection)

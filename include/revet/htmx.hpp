@@ -241,7 +241,8 @@ struct increment {
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
         const auto esc_id = detail::js_escape(id);
         if constexpr (std::floating_point<T>) {
-            return std::format("revet.opt.incrFloat('{}',{})", esc_id, by);
+            const double safe = std::isfinite(static_cast<double>(by)) ? static_cast<double>(by) : 0.0;
+            return std::format("revet.opt.incrFloat('{}',{})", esc_id, safe);
         } else {
             return std::format("revet.opt.incrInt('{}',{})", esc_id, by);
         }
@@ -258,7 +259,8 @@ struct decrement {
     [[nodiscard]] auto to_js(std::string_view id) const -> std::string {
         const auto esc_id = detail::js_escape(id);
         if constexpr (std::floating_point<T>) {
-            return std::format("revet.opt.decrFloat('{}',{})", esc_id, by);
+            const double safe = std::isfinite(static_cast<double>(by)) ? static_cast<double>(by) : 0.0;
+            return std::format("revet.opt.decrFloat('{}',{})", esc_id, safe);
         } else {
             return std::format("revet.opt.decrInt('{}',{})", esc_id, by);
         }

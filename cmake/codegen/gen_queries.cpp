@@ -76,7 +76,8 @@ auto process_sql(const std::string& sql, const std::set<std::string>* params) ->
             i = j;
         } else if (sql.compare(i, 2, "::") == 0) {
             // Postgres cast operator ::type — never treat as a :param placeholder.
-            out += "::";
+            // In scrub mode (params == nullptr), blank out both colons so `:type` isn't captured as a param.
+            out += params != nullptr ? "::" : "  ";
             i += 2;
         } else if (params != nullptr && sql.at(i) == ':') {
             const size_t j = i + 1;
@@ -144,9 +145,10 @@ auto main_verb_after_with(const std::string& sql) -> std::optional<std::string> 
 }
 
 auto infer_verb(const std::string& sql, const std::string& file, const std::string& name) -> std::string_view {
-    auto lines = splitlines(sql) | std::views::transform(strip) | std::ranges::to<Lines>();
+    const std::string scrubbed = process_sql(sql, nullptr);
+    auto lines = splitlines(scrubbed) | std::views::transform(strip) | std::ranges::to<Lines>();
     const auto first =
-        std::ranges::find_if(lines, [](const std::string& l) -> bool { return !l.empty() && !starts_with(l, "--"); });
+        std::ranges::find_if(lines, [](const std::string& l) -> bool { return !l.empty(); });
     if (first == lines.end()) {
         die(cat(file, ": block '", name, "': no SQL statement found"));
     }

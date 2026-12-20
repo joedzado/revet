@@ -62,9 +62,9 @@ inline void reset() {
     limiters() = Limiters{};
 }
 
-// A JSON body's credential_id, else refresh_token's session part. Empty when the body names neither,
-// which leaves only the per-address limit. Oversized bodies get a sentinel key so padding cannot bypass it.
-inline auto body_key(const Request& req) -> std::string {
+// Extract credential_id and refresh_token session keys independently so an extraneous field
+// cannot shadow the other key and bypass per-session / per-credential rate limits.
+inline auto credential_key(const Request& req) -> std::string {
     if (req.raw_body.empty()) {
         return {};
     }
@@ -73,20 +73,39 @@ inline auto body_key(const Request& req) -> std::string {
     }
     try {
         revet::json::Document doc(req.raw_body);
-        auto root = doc.root();
-        if (const auto id = root.get("credential_id", ""); !id.empty() && id.size() <= 1400) {
+        if (const auto id = doc.root().get("credential_id", ""); !id.empty() && id.size() <= 1400) {
             return id.size() <= 64 ? "cred:" + id : "cred#:" + web::crypto::sha256_hex(id);
         }
-        if (const auto rt = root.get("refresh_token", ""); !rt.empty()) {
+    } catch (const std::exception&) {
+        return {};
+    }
+    return {};
+}
+
+inline auto refresh_key(const Request& req) -> std::string {
+    if (req.raw_body.empty() || req.raw_body.size() > std::size_t{64} * 1024) {
+        return {};
+    }
+    try {
+        revet::json::Document doc(req.raw_body);
+        if (const auto rt = doc.root().get("refresh_token", ""); !rt.empty()) {
             const auto dot = rt.find('.');
             if (dot <= 64) { // npos is larger, so this also means "has a dot"
                 return "sess:" + rt.substr(0, dot);
             }
         }
     } catch (const std::exception&) {
-        return {}; // malformed JSON names no key; only the per-address limit applies
+        return {};
     }
     return {};
+}
+
+// Backwards-compatible combined extractor (credential_id, else refresh_token session part).
+inline auto body_key(const Request& req) -> std::string {
+    if (auto k = credential_key(req); !k.empty()) {
+        return k;
+    }
+    return refresh_key(req);
 }
 
 // The address a "mail me a link" request names, as the mail code will see it: from a JSON body
@@ -118,7 +137,8 @@ inline auto email_key(const Request& req) -> std::string {
 
 inline auto anonymous() -> std::vector<Middleware> {
     const auto& l = detail::limiters();
-    return {rate_limit::by_ip(l.ip), rate_limit::by_key(l.name, detail::body_key)};
+    return {rate_limit::by_ip(l.ip), rate_limit::by_key(l.name, detail::credential_key),
+            rate_limit::by_key(l.name, detail::refresh_key)};
 }
 
 // For "mail me a link" routes: the usual per-address limit, then a few mails per recipient, then a ceiling on

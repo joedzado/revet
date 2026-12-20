@@ -120,6 +120,9 @@ private:
 // An exception is logged and the schedule continues. Runs until the process exits.
 inline void every(std::chrono::milliseconds interval, std::function<void()> fn,
                   std::chrono::milliseconds first_delay = std::chrono::milliseconds{0}) {
+    // Ensure logger statics are constructed before background::threads() so they outlive worker shutdown.
+    (void)log::detail::log_mutex();
+    (void)log::detail::current_level();
     revet::background::spawn([interval, first_delay, fn = std::move(fn)](const std::stop_token& stop) -> void {
         std::mutex mu;
         std::condition_variable_any cv;

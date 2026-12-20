@@ -1,3 +1,4 @@
 inline $t get_${t}_from_cookies(const web::ParamMap& cookies) {
-    return cookies.data.count("_cw_$t") ? unpack<$t>(cookies.data.at("_cw_$t")) : ${t}{};
+    const auto v = cookies.get_view("_cw_$t");
+    return !v.empty() ? unpack<$t>(v) : ${t}{};
 }

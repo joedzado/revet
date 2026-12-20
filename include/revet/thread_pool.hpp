@@ -110,17 +110,15 @@ inline auto io_pool() -> std::unique_ptr<WorkerPool>& {
 }
 
 inline void io_submit(std::function<void()> f) {
-    WorkerPool* p = nullptr;
     {
         const std::scoped_lock lock(pool_mutex());
-        p = io_pool().get();
+        if (WorkerPool* p = io_pool().get(); p != nullptr) {
+            p->submit(std::move(f));
+            return;
+        }
     }
-    if (p != nullptr) {
-        p->submit(std::move(f));
-    } else {
-        // No I/O pool initialized: run inline rather than silently dropping the coroutine.
-        f();
-    }
+    // No I/O pool initialized: run inline rather than silently dropping the coroutine.
+    f();
 }
 
 } // namespace web::detail

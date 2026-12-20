@@ -610,42 +610,45 @@ public:
 
     // Thread-reentrant acquire: if the current thread already holds a connection from this
     // pool, reuse it instead of blocking on a second slot (prevents pool self-deadlocks when
-    // helper functions acquire a handle while the caller still holds one).
+    // helper functions acquire a handle while the caller still holds one). Leases live in the
+    // Pool (not thread_local) so Handles destroyed on another thread after coroutine resume
+    // release cleanly without leaking or dangling.
     auto acquire() -> sqlite3* {
         return acquire_conn()->db;
     }
     // As acquire(), with the connection's statement cache; release with release(conn->db).
     auto acquire_conn() -> detail::Conn* {
-        auto& leases = thread_leases();
-        for (auto& lease : leases) {
-            if (lease.pool == this) {
+        const auto me = std::this_thread::get_id();
+        std::unique_lock lock(mu_);
+        for (auto& lease : active_) {
+            if (lease.tid == me) {
                 ++lease.depth;
                 return lease.conn;
             }
         }
-        leases.reserve(leases.size() + 1);
-        std::unique_lock lock(mu_);
         cv_.wait(lock, [&] -> bool { return !idle_.empty(); });
         auto* const c = idle_.back();
         idle_.pop_back();
-        leases.push_back({.pool = this, .conn = c, .depth = 1});
+        active_.push_back({.conn = c, .tid = me, .depth = 1});
         return c;
     }
     void release(sqlite3* c) {
-        auto& leases = thread_leases();
         detail::Conn* conn = nullptr;
-        const auto lease = std::ranges::find_if(
-            leases, [&](const ThreadLease& l) -> bool { return l.pool == this && l.conn->db == c; });
-        if (lease != leases.end()) {
-            if (--lease->depth > 0) {
-                return;
+        {
+            const std::scoped_lock lock(mu_);
+            const auto lease = std::ranges::find_if(
+                active_, [&](const ActiveLease& l) -> bool { return l.conn->db == c; });
+            if (lease != active_.end()) {
+                if (--lease->depth > 0) {
+                    return;
+                }
+                conn = lease->conn;
+                *lease = active_.back();
+                active_.pop_back();
             }
-            conn = lease->conn;
-            *lease = leases.back();
-            leases.pop_back();
         }
         if (conn == nullptr) {
-            // Not leased by this thread: still one of ours, so it goes back.
+            // Not in active_ (e.g. raw connection): still one of ours, so it goes back.
             const auto it = std::ranges::find(all_, c, [](const auto& owned) -> sqlite3* { return owned->db; });
             if (it == all_.end()) {
                 return;
@@ -672,7 +675,7 @@ public:
         bool woke = false;
         {
             const std::scoped_lock lock(write_mu_);
-            if (--write_depth_ == 0) {
+            if (write_depth_ > 0 && --write_depth_ == 0) {
                 write_owner_ = std::thread::id{};
                 woke = true;
             }
@@ -683,18 +686,15 @@ public:
     }
 
 private:
-    struct ThreadLease {
-        const Pool* pool = nullptr;
+    struct ActiveLease {
         detail::Conn* conn = nullptr;
+        std::thread::id tid{};
         int depth = 0;
     };
-    static auto thread_leases() -> std::vector<ThreadLease>& {
-        thread_local std::vector<ThreadLease> leases;
-        return leases;
-    }
 
     std::vector<std::unique_ptr<detail::Conn>> all_; // every connection, for its lifetime
     std::vector<detail::Conn*> idle_;                // those not leased
+    std::vector<ActiveLease> active_;                // currently leased connections (bounded by all_.size())
     std::mutex mu_;
     std::condition_variable cv_;
     std::mutex write_mu_;
@@ -765,14 +765,23 @@ public:
     Handle(Handle&&) = delete;
     auto operator=(Handle&&) -> Handle& = delete;
     explicit Handle(Pool& pool) : pool_(pool) {
-        if constexpr (std::is_same_v<Intent, Write>) {
-            write_lock_.emplace(pool_);
-        }
+        // Acquire connection BEFORE write_lock_ so a Handle<Write> never holds write_lock_ while
+        // waiting for a pool slot held by a Handle<Read> upgrading to Write (prevents AB-BA deadlock).
         lease_ = pool_.acquire_conn();
         conn_ = lease_->db;
+        if constexpr (std::is_same_v<Intent, Write>) {
+            try {
+                write_lock_.emplace(pool_);
+            } catch (...) {
+                pool_.release(conn_);
+                conn_ = nullptr;
+                throw;
+            }
+        }
     }
     // NOLINTNEXTLINE(bugprone-exception-escape): release() only push_backs into capacity reserved for every connection
     ~Handle() {
+        write_lock_.reset();
         if (conn_ != nullptr) {
             pool_.release(conn_);
         }

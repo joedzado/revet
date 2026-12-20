@@ -64,12 +64,15 @@ struct Config {
         return false;
     }
     u.remove_prefix(7);
-    const auto authority = u.substr(0, u.find('/'));
+    const auto authority = u.substr(0, u.find_first_of("/?#"));
     const auto at = authority.rfind('@');
     const auto hostport = at == std::string_view::npos ? authority : authority.substr(at + 1);
     if (hostport.starts_with('[')) { // [::1]:25
         const auto close = hostport.find(']');
-        return close != std::string_view::npos && hostport.substr(0, close + 1) == "[::1]";
+        if (close == std::string_view::npos || hostport.substr(0, close + 1) != "[::1]") {
+            return false;
+        }
+        return close + 1 == hostport.size() || hostport.at(close + 1) == ':';
     }
     const auto host = hostport.substr(0, hostport.find(':'));
     return host == "localhost" || host == "127.0.0.1";

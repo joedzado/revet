@@ -103,6 +103,9 @@ template<typename Open>
 auto devices(const web::Request& /*req*/, Open open) -> web::Response {
     const auto& who = web::api::principal<tokens::Principal>();
     auto h = open();
+    if (!tokens::session_active(h, who.session_id)) {
+        return web::api::error(web::status::unauthorized, "unauthorized");
+    }
     revet::json::Writer w;
     w.object().key("devices").array();
     for (const auto& d : tokens::list_devices(h, who.user_id)) {

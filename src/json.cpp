@@ -27,23 +27,39 @@ namespace {
 
 constexpr std::size_t kMaxThreadParsers = 4;
 
-auto parser_pool() -> std::vector<std::unique_ptr<simdjson::dom::parser>>& {
-    thread_local std::vector<std::unique_ptr<simdjson::dom::parser>> pool;
-    return pool;
+thread_local bool g_parser_pool_alive = false; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+
+struct ParserPoolHolder {
+    std::vector<std::unique_ptr<simdjson::dom::parser>> pool;
+    ParserPoolHolder() noexcept {
+        g_parser_pool_alive = true;
+    }
+    ~ParserPoolHolder() {
+        g_parser_pool_alive = false;
+    }
+    ParserPoolHolder(const ParserPoolHolder&) = delete;
+    auto operator=(const ParserPoolHolder&) -> ParserPoolHolder& = delete;
+    ParserPoolHolder(ParserPoolHolder&&) = delete;
+    auto operator=(ParserPoolHolder&&) -> ParserPoolHolder& = delete;
+};
+
+auto parser_pool_holder() -> ParserPoolHolder& {
+    thread_local ParserPoolHolder holder;
+    return holder;
 }
 
 auto acquire_parser() -> std::unique_ptr<simdjson::dom::parser> {
-    auto& pool = parser_pool();
-    if (!pool.empty()) {
-        auto p = std::move(pool.back());
-        pool.pop_back();
+    auto& holder = parser_pool_holder();
+    if (g_parser_pool_alive && !holder.pool.empty()) {
+        auto p = std::move(holder.pool.back());
+        holder.pool.pop_back();
         return p;
     }
     return std::make_unique<simdjson::dom::parser>();
 }
 
 void release_parser(std::unique_ptr<simdjson::dom::parser> p) noexcept {
-    if (!p) {
+    if (!p || !g_parser_pool_alive) {
         return;
     }
     // Don't retain parsers that grew huge buffers for one-off large payloads.
@@ -52,9 +68,9 @@ void release_parser(std::unique_ptr<simdjson::dom::parser> p) noexcept {
         return;
     }
     try {
-        auto& pool = parser_pool();
-        if (pool.size() < kMaxThreadParsers) {
-            pool.push_back(std::move(p));
+        auto& holder = parser_pool_holder();
+        if (holder.pool.size() < kMaxThreadParsers) {
+            holder.pool.push_back(std::move(p));
         }
     } catch (...) { // NOLINT(bugprone-empty-catch): noexcept destructor path drops parser on OOM
     }

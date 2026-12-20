@@ -77,6 +77,12 @@ inline auto middleware(Options opts = {}) -> Middleware {
     return [referrer_policy, coop, corp, permissions_policy, frame_ancestors, strict_csp, frame_csp,
             hsts](const Request&, const Next& next) -> Response {
         auto& slot = detail::nonce_slot();
+        struct NonceGuard {
+            std::string& s;
+            ~NonceGuard() {
+                s.clear();
+            }
+        } const nonce_guard{slot};
         slot = strict_csp ? detail::generate_nonce() : std::string{};
 
         Response resp = next();
@@ -118,7 +124,6 @@ inline auto middleware(Options opts = {}) -> Middleware {
             detail::set_if_missing(resp.headers, "Strict-Transport-Security", hsts);
         }
 
-        slot.clear();
         return resp;
     };
 }
@@ -170,6 +175,16 @@ namespace detail {
     }
     if (b[0] == 0x20U && b[1] == 0x02U) {
         return true; // 2002::/16 (6to4)
+    }
+    if (b[0] == 0x20U && b[1] == 0x01U && b[2] == 0x00U && b[3] == 0x00U) {
+        return true; // 2001::/32 (Teredo)
+    }
+    if (b[0] == 0x01U && b[1] == 0x00U && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0) {
+        return true; // 100::/64 (RFC 6666 discard-only)
+    }
+    // 64:ff9b:1::/48 (RFC 8215 NAT64 local-use)
+    if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU && b[4] == 0x00U && b[5] == 0x01U) {
+        return true;
     }
     // 64:ff9b::/96 (NAT64 well-known prefix)
     if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {

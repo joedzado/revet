@@ -79,6 +79,7 @@ endif()
 # Parse revet.toml to detect database usage
 set(REVET_DB_BACKENDS "")
 if(EXISTS ${CMAKE_SOURCE_DIR}/revet.toml)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/revet.toml")
     file(READ ${CMAKE_SOURCE_DIR}/revet.toml TOML_CONTENT)
     if(TOML_CONTENT MATCHES "(^|\n)[ \t]*type[ \t]*=[ \t]*\"sqlite\"")
         list(APPEND REVET_DB_BACKENDS "sqlite")
@@ -133,6 +134,8 @@ endif()
 # zlib (websocket permessage-deflate) arrives through CURL::libcurl.
 target_link_libraries(revet_core INTERFACE
     libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre OpenSSL::Crypto)
+
+find_package(Threads REQUIRED)
 
 # ── Codegen & Build ──────────────────────────────────────────────────────────
 if(EXISTS ${CMAKE_SOURCE_DIR}/app)
@@ -213,12 +216,21 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     )
     file(GLOB_RECURSE _DEPS_STATES CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/states/**"
+        "${CMAKE_SOURCE_DIR}/app/routes/**"
+        "${CMAKE_SOURCE_DIR}/app/layouts/**"
+        "${CMAKE_SOURCE_DIR}/models/**"
     )
     file(GLOB_RECURSE _DEPS_FORMS CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/forms/**"
     )
     file(GLOB_RECURSE _DEPS_COMPONENTS CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/components/**"
+        "${CMAKE_SOURCE_DIR}/app/layouts/**"
+        "${CMAKE_SOURCE_DIR}/models/**"
+        "${CMAKE_SOURCE_DIR}/types/**"
+    )
+    file(GLOB_RECURSE _DEPS_TOGGLES CONFIGURE_DEPENDS
+        "${CMAKE_SOURCE_DIR}/app/states/**"
     )
     file(GLOB_RECURSE _DEPS_APIS CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/apis/**"
@@ -257,7 +269,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
     add_codegen(Queries   gen_queries   "${GEN_DIR}/queries.hpp" ${_DEPS_QUERIES} ${_DEPS_TOML})
     add_codegen(API       gen_api       "${GEN_DIR}/apis.hpp" ${_DEPS_APIS} ${_DEPS_TOML})
     add_codegen(Styles    gen_styles    "${GEN_DIR}/styles.hpp" ${_DEPS_STYLES} ${_DEPS_TOML})
-    add_codegen(Toggles   gen_toggles   "${GEN_DIR}/toggles.hpp" ${_DEPS_STATES} ${_DEPS_TOML})
+    add_codegen(Toggles   gen_toggles   "${GEN_DIR}/toggles.hpp" ${_DEPS_TOGGLES} ${_DEPS_TOML})
     add_codegen(Uploads   gen_uploads   "${GEN_DIR}/uploads.hpp" ${_DEPS_TOML})
     add_codegen(Server    gen_server    "${GEN_DIR}/server.hpp" ${_DEPS_TOML})
     add_codegen(Dependencies gen_dependencies "${GEN_DIR}/dependencies.cmake" ${_DEPS_TOML})
@@ -282,6 +294,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         ${GEN_DIR}/dependencies.cmake
         ${GEN_DIR}/i18n.hpp
     )
+    add_custom_target(_revet_codegen DEPENDS ${GENERATED_SOURCES})
 
     # Generate at configure time: Conan files from `revet build` must already exist for find_package.
     execute_process(COMMAND ${REVET_CODEGEN_BIN} gen_dependencies ${CMAKE_SOURCE_DIR} ${FRAMEWORK_DIR}
@@ -293,7 +306,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
 
     # Every .cpp in src/ is compiled, plus components and layouts. src/main.cpp is optional:
     # without it the framework's default entry point is used.
-    file(GLOB component_sources
+    file(GLOB component_sources CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/src/*.cpp"
         "${CMAKE_SOURCE_DIR}/app/components/*.cpp"
         "${CMAKE_SOURCE_DIR}/app/layouts/*.cpp"
@@ -304,7 +317,7 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         set(app_main ${FRAMEWORK_DIR}/src/app/main.cpp)
     endif()
 
-    file(GLOB site_init_sources
+    file(GLOB site_init_sources CONFIGURE_DEPENDS
         "${CMAKE_SOURCE_DIR}/app/routes/site_init.cpp"
     )
 
@@ -362,7 +375,6 @@ if(EXISTS ${CMAKE_SOURCE_DIR}/app)
         endif()
     endif()
 
-    find_package(Threads REQUIRED)
     target_link_libraries(revet PRIVATE Threads::Threads)
 
     if("sqlite" IN_LIST REVET_DB_BACKENDS)
@@ -385,9 +397,6 @@ if(Catch2_FOUND)
         set(_test_fw_lib _revet_test_fw)
     endif()
     # App code in src/ (minus main.cpp) as a static library: a test pulls in only the objects it uses.
-    if(GENERATED_SOURCES)
-        add_custom_target(_revet_codegen DEPENDS ${GENERATED_SOURCES})
-    endif()
     file(GLOB _test_app_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
     list(FILTER _test_app_sources EXCLUDE REGEX "/main\\.cpp$")
     set(_test_app_lib "")
@@ -442,6 +451,9 @@ if(REVET_FUZZ AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         foreach(fuzz_src ${fuzz_sources})
             get_filename_component(fuzz_name ${fuzz_src} NAME_WE)
             add_executable(${fuzz_name} ${fuzz_src})
+            if(TARGET _revet_codegen)
+                add_dependencies(${fuzz_name} _revet_codegen)
+            endif()
             target_include_directories(${fuzz_name} PRIVATE ${CMAKE_SOURCE_DIR}/src ${GEN_DIR})
             target_link_libraries(${fuzz_name} PRIVATE revet_core _revet_fuzz_fw Threads::Threads)
             target_compile_options(${fuzz_name} PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all)

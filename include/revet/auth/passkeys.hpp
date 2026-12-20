@@ -210,9 +210,10 @@ struct Consumed {
 template<typename H>
 auto issue_challenge(H& h, std::string_view purpose, std::string_view user_id, long long now) -> Issued {
     static std::atomic<long long> last_sweep{0};
-    if (auto prev = last_sweep.load(std::memory_order_relaxed);
-        now - prev >= 60 && last_sweep.compare_exchange_strong(prev, now, std::memory_order_relaxed)) {
+    const auto prev = last_sweep.load(std::memory_order_relaxed);
+    if (now < prev || now - prev >= 60) {
         h.exec("DELETE FROM auth_challenges WHERE expires_at <= ?", now);
+        last_sweep.store(now, std::memory_order_relaxed);
     }
     const auto hex = web::crypto::random_hex(16);
     const auto challenge = random_bytes(32);

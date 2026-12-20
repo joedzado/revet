@@ -1094,8 +1094,17 @@ inline auto has_header_ci(const ParamMap& headers, std::string_view key) -> bool
         }
         return true;
     };
-    return std::ranges::any_of(headers.data, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); }) ||
-           std::ranges::any_of(headers.views, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); });
+    if (std::ranges::any_of(headers.data, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); }) ||
+        std::ranges::any_of(headers.views, [&](const auto& kv) -> bool { return lower_eq(kv.first, key); })) {
+        return true;
+    }
+    for (std::size_t i = 0; i < headers.few_count; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        if (lower_eq(headers.few[i].first, key)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline auto accepts_gzip(std::string_view ae) noexcept -> bool {
@@ -1532,10 +1541,19 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
                                                  std::string_view key) noexcept -> std::optional<std::string_view> {
                     size_t pos = 0;
                     while (pos < header.size()) {
-                        const size_t semi = header.find(';', pos);
-                        std::string_view part =
-                            semi == std::string_view::npos ? header.substr(pos) : header.substr(pos, semi - pos);
-                        pos = semi == std::string_view::npos ? header.size() : semi + 1;
+                        size_t semi = pos;
+                        bool in_quotes = false;
+                        while (semi < header.size()) {
+                            const char c = header[semi];
+                            if (c == '"' && (semi == pos || header[semi - 1] != '\\')) {
+                                in_quotes = !in_quotes;
+                            } else if (c == ';' && !in_quotes) {
+                                break;
+                            }
+                            ++semi;
+                        }
+                        std::string_view part = header.substr(pos, semi - pos);
+                        pos = semi < header.size() ? semi + 1 : header.size();
                         while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) {
                             part.remove_prefix(1);
                         }
@@ -2625,7 +2643,8 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
         }
     }
     head.append("\r\n");
-    if (head_only || resp.payload().empty()) {
+    const bool no_wire_body = head_only || !has_body_length || resp.status.code == 304 || resp.payload().empty();
+    if (no_wire_body) {
         send_all(fd, head);
         return;
     }
@@ -3599,11 +3618,25 @@ inline auto request_wants_keep_alive(const Request& req) noexcept -> bool {
 }
 
 inline auto response_forces_close(const Response& resp) noexcept -> bool {
+    const auto is_conn = [](std::string_view k) noexcept -> bool {
+        return k.size() == 10 && std::ranges::equal(k, std::string_view("connection"), [](char a, char b) -> bool {
+                   return std::tolower(static_cast<unsigned char>(a)) == b;
+               });
+    };
     for (const auto& [k, v] : resp.headers.data) {
-        if (k.size() == 10 && std::ranges::equal(k, std::string_view("connection"), [](char a, char b) -> bool {
-                return std::tolower(static_cast<unsigned char>(a)) == b;
-            })) {
-            return token_list_contains_ci(v, "close");
+        if (is_conn(k) && token_list_contains_ci(v, "close")) {
+            return true;
+        }
+    }
+    for (std::size_t i = 0; i < resp.headers.few_count; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
+        if (is_conn(resp.headers.few[i].first) && token_list_contains_ci(resp.headers.few[i].second, "close")) {
+            return true;
+        }
+    }
+    for (const auto& [k, v] : resp.headers.views) {
+        if (is_conn(k) && token_list_contains_ci(v, "close")) {
+            return true;
         }
     }
     return false;

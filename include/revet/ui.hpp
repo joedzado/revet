@@ -459,7 +459,7 @@ inline auto debounce(int ms = 300) -> html::Node {
 inline auto kbd(std::string_view combo) -> html::Node {
     html::detail::ui_js_registry().emplace(
         "kbd", "document.addEventListener('keydown',e=>{"
-               "if(['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||e.target.isContentEditable)return;"
+               "if(!e.key||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||e.target.isContentEditable)return;"
                "const k=(e.metaKey?'cmd+':'')+(e.ctrlKey?'ctrl+':'')+(e.altKey?'alt+':'')"
                "+(e.shiftKey?'shift+':'')+e.key.toLowerCase();"
                "document.querySelectorAll('[data-kbd]').forEach(el=>{"
@@ -518,7 +518,8 @@ inline auto fullscreen(std::string_view target = "") -> html::Node {
                       "if(t.dataset.fullscreenTarget){try{el=document.querySelector(t.dataset.fullscreenTarget)}"
                       "catch{return}}"
                       "if(!el)return;"
-                      "(document.fullscreenElement?document.exitFullscreen():el.requestFullscreen()).catch(()=>{})});");
+                      "const p=document.fullscreenElement?document.exitFullscreen?.():el.requestFullscreen?.();"
+                      "p?.catch?.(()=>{})});");
     return html::fragment(html::Node{html::raw_tag{}, " data-fullscreen=\"\""},
                           target.empty() ? html::Node{} : html::attr.data("fullscreen-target", target));
 }

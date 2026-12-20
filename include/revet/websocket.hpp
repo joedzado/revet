@@ -560,6 +560,10 @@ public:
                 }
                 absorb(c_api::chars(std::span<const unsigned char>(out)).substr(0, out.size() - zin_.avail_out));
                 if (rc == Z_STREAM_END) {
+                    const uInt max_trailer = (flush == Z_SYNC_FLUSH) ? 4U : 0U;
+                    if (zin_.avail_in > max_trailer) {
+                        fail(CloseCode::InvalidData, "trailing data after deflate stream end");
+                    }
                     if (inflateReset(&zin_) != Z_OK) {
                         fail(CloseCode::InvalidData, "permessage-deflate reset failed");
                     }
@@ -1026,6 +1030,7 @@ private:
             }
             if (r <= 0) {
                 open_ = false;
+                ::shutdown(fd_, SHUT_RDWR);
                 return false;
             }
             sent += static_cast<size_t>(r);

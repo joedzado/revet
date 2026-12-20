@@ -512,6 +512,7 @@ auto gen_routes(const Ctx& ctx) -> int {
                         std::back_inserter(cpp), [](const auto& f) -> std::string {
                             const auto& type = std::get<1>(f);
                             return cat("            if (!req.cookies.get_view(\"_cw_", type,
+                                       R"(").empty() && resp.cookies.get_view("_cw_)", type,
                                        R"(").empty()) resp.cookies["_cw_)", type, R"("] = "";)");
                         });
                     cpp.emplace_back("            co_return resp;");
@@ -533,6 +534,7 @@ auto gen_routes(const Ctx& ctx) -> int {
                     std::back_inserter(cpp), [](const auto& f) -> std::string {
                         const auto& type = std::get<1>(f);
                         return cat("            if (!req.cookies.get_view(\"_cw_", type,
+                                   R"(").empty() && resp.cookies.get_view("_cw_)", type,
                                    R"(").empty()) resp.cookies["_cw_)", type, R"("] = "";)");
                     });
                 cpp.emplace_back("            return resp;");
