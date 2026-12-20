@@ -234,10 +234,13 @@ inline auto all_css_escaped_src() -> std::string& {
 }
 
 inline void set_static_css(std::string_view css, std::string_view url = {}) {
-    all_css_block().assign(css);
-    all_css_escaped_src().assign(css);
-    all_css_escaped() = css.empty() ? std::string{} : escape_closing_tag(css, "style");
-    static_css_url().assign(url);
+    std::string escaped = css.empty() ? std::string{} : escape_closing_tag(css, "style");
+    std::string src(css);
+    std::string url_str(url);
+    all_css_escaped() = std::move(escaped);
+    all_css_block() = src;
+    all_css_escaped_src() = std::move(src);
+    static_css_url() = std::move(url_str);
 }
 
 inline auto make_class_token(std::string_view name) -> std::string {

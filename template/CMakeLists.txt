@@ -117,8 +117,9 @@ endif()
 
 # ── Deps: vendored (libsodium, simdjson, ctre) + system/Conan (curl) ─────────
 include(${FRAMEWORK_DIR}/cmake/vendor.cmake)
-# Conan installs Release packages; map Debug cmake builds to use them too
+# Conan installs Release packages; map Debug/RelWithDebInfo cmake builds to use them too
 set(CMAKE_MAP_IMPORTED_CONFIG_DEBUG Release)
+set(CMAKE_MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release)
 # build/conan for host builds, build/<target>/conan for cross builds.
 list(APPEND CMAKE_PREFIX_PATH "${CMAKE_BINARY_DIR}/conan")
 find_package(CURL QUIET CONFIG)
@@ -384,13 +385,17 @@ if(Catch2_FOUND)
         set(_test_fw_lib _revet_test_fw)
     endif()
     # App code in src/ (minus main.cpp) as a static library: a test pulls in only the objects it uses.
+    if(GENERATED_SOURCES)
+        add_custom_target(_revet_codegen DEPENDS ${GENERATED_SOURCES})
+    endif()
     file(GLOB _test_app_sources CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/src/*.cpp")
     list(FILTER _test_app_sources EXCLUDE REGEX "/main\\.cpp$")
     set(_test_app_lib "")
     if(_test_app_sources)
-        add_custom_target(_revet_codegen DEPENDS ${GENERATED_SOURCES})
         add_library(_revet_test_app STATIC ${_test_app_sources})
-        add_dependencies(_revet_test_app _revet_codegen)
+        if(TARGET _revet_codegen)
+            add_dependencies(_revet_test_app _revet_codegen)
+        endif()
         target_include_directories(_revet_test_app PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/app/routes ${GEN_DIR})
         target_compile_options(_revet_test_app PRIVATE
             $<$<CXX_COMPILER_ID:GNU>:-Wno-attributes>
@@ -406,6 +411,9 @@ if(Catch2_FOUND)
     foreach(test_src ${test_sources})
         get_filename_component(test_name ${test_src} NAME_WE)
         add_executable(${test_name} ${test_src})
+        if(TARGET _revet_codegen)
+            add_dependencies(${test_name} _revet_codegen)
+        endif()
         target_include_directories(${test_name} PRIVATE ${CMAKE_SOURCE_DIR}/src ${GEN_DIR})
         target_link_libraries(${test_name} PRIVATE revet_core Catch2::Catch2WithMain ${_test_app_lib} ${_test_fw_lib} Threads::Threads)
         if(APPLE)

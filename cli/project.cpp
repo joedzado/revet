@@ -606,6 +606,8 @@ auto cmake_build_locked(bool release, bool asan, bool debug, const std::optional
         configure.insert(configure.end(), {"-B", build_dir.string(), "-S", ".", "-DCMAKE_BUILD_TYPE=" + build_type});
         if (profile) {
             configure.push_back("-DCMAKE_TOOLCHAIN_FILE=" + fs::absolute(conan_dir / "conan_toolchain.cmake").string());
+        } else {
+            configure.emplace_back("-UCMAKE_TOOLCHAIN_FILE");
         }
         configure.emplace_back(std::string("-DREVET_ASAN=") + (asan ? "ON" : "OFF"));
         return configure;

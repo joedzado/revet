@@ -54,12 +54,20 @@ struct Node {
     constexpr Node(std::string_view s) : str(escape_text(s)) {}
     // String literals (const char[N]) may use the " #id" and " .class" shorthand.
     // Runtime pointers (const char*, char*) and mutable char buffers NEVER can.
+    static constexpr auto bounded_len(const char* s, size_t n) noexcept -> size_t {
+        size_t i = 0;
+        while (i < n && s[i] != '\0') { // NOLINT(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+            ++i;
+        }
+        return i;
+    }
+
     template<size_t N>
     constexpr Node(const char (&s)[N]) // NOLINT(*-avoid-c-arrays)
-        : str(escape_literal(std::string_view(s, std::char_traits<char>::length(s)))) {}
+        : str(escape_literal(std::string_view(s, bounded_len(s, N)))) {}
     template<size_t N>
     constexpr Node(char (&s)[N]) // NOLINT(*-avoid-c-arrays)
-        : str(escape_text(std::string_view(s, std::char_traits<char>::length(s)))) {}
+        : str(escape_text(std::string_view(s, bounded_len(s, N)))) {}
     template<typename P>
         requires std::same_as<std::remove_cvref_t<P>, const char*> || std::same_as<std::remove_cvref_t<P>, char*>
     constexpr Node(P&& s) : str(s != nullptr ? escape_text(std::string_view(s)) : std::string{}) {}
@@ -773,7 +781,7 @@ struct NodeView {
     constexpr NodeView(const std::string& s) : NodeView(std::string_view(s)) {}
     template<size_t N>
     constexpr NodeView(const char (&s)[N]) { // NOLINT(*-avoid-c-arrays)
-        const std::string_view view(s, std::char_traits<char>::length(s));
+        const std::string_view view(s, Node::bounded_len(s, N));
         if !consteval {
             const bool shorthand = view.starts_with(" #") || view.starts_with(" .");
             if ((shorthand || !view.starts_with(' ')) &&
@@ -786,7 +794,7 @@ struct NodeView {
         sv = owned;
     }
     template<size_t N>
-    constexpr NodeView(char (&s)[N]) : NodeView(std::string_view(s, std::char_traits<char>::length(s))) {} // NOLINT(*-avoid-c-arrays)
+    constexpr NodeView(char (&s)[N]) : NodeView(std::string_view(s, Node::bounded_len(s, N))) {} // NOLINT(*-avoid-c-arrays)
     template<typename P>
         requires std::same_as<std::remove_cvref_t<P>, const char*> || std::same_as<std::remove_cvref_t<P>, char*>
     constexpr NodeView(P&& s) : NodeView(s != nullptr ? std::string_view(s) : std::string_view{}) {}

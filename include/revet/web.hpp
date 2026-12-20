@@ -1201,7 +1201,7 @@ inline void maybe_compress(const Request& req, Response& resp, bool is_head = fa
                 while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) {
                     tok.remove_suffix(1);
                 }
-                if (ci_eq(tok, "accept-encoding")) {
+                if (tok == "*" || ci_eq(tok, "accept-encoding")) {
                     return true;
                 }
                 if (comma == std::string_view::npos) {

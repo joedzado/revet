@@ -143,17 +143,16 @@ auto strip_css_comments(std::string_view src) -> std::string {
     return out;
 }
 
-// Extracts selector segments outside `{ ... }` declaration bodies on a single CSS line.
-// For `@media (...) { sel { props } }`, keeps inner selectors while stripping innermost `{ props }`.
+// Strips innermost `{ ... }` declaration bodies on a single CSS line while keeping outer selectors
+// (including selectors nested inside single-line `@media (...) { sel { props } }`).
 auto selectors_on_line(std::string_view line) -> std::string {
-    std::string out;
-    out.reserve(line.size());
+    std::string out(line);
+    std::vector<std::size_t> opens;
     char quote = '\0';
-    int depth = 0;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        const char c = line.at(i);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const char c = out.at(i);
         if (quote != '\0') {
-            if (c == '\\' && i + 1 < line.size()) {
+            if (c == '\\' && i + 1 < out.size()) {
                 ++i;
             } else if (c == quote) {
                 quote = '\0';
@@ -165,21 +164,35 @@ auto selectors_on_line(std::string_view line) -> std::string {
             continue;
         }
         if (c == '{') {
-            ++depth;
-            out.push_back(' ');
-            continue;
-        }
-        if (c == '}') {
-            if (depth > 0) {
-                --depth;
+            opens.push_back(i);
+        } else if (c == '}' && !opens.empty()) {
+            const std::size_t start = opens.back();
+            opens.pop_back();
+            // Only blank out declaration blocks (innermost `{...}` that didn't contain another `{`).
+            bool had_nested = false;
+            for (std::size_t j = start + 1; j < i; ++j) {
+                if (out.at(j) == '\x01') {
+                    had_nested = true;
+                    break;
+                }
             }
-            out.push_back(' ');
-            continue;
-        }
-        if (depth == 0) {
-            out.push_back(c);
+            if (!had_nested) {
+                for (std::size_t j = start; j <= i; ++j) {
+                    out.at(j) = ' ';
+                }
+                out.at(start) = '\x01'; // mark that an enclosing block had a nested rule
+            }
         }
     }
+    // Also drop any unclosed trailing `{ ...` (multi-line rule opening) if it's not an at-rule.
+    if (!opens.empty()) {
+        const std::size_t last_open = opens.back();
+        const std::string_view prefix = std::string_view(out).substr(0, last_open);
+        if (!strip(prefix).starts_with('@')) {
+            out.resize(last_open);
+        }
+    }
+    std::ranges::replace(out, '\x01', ' ');
     return out;
 }
 

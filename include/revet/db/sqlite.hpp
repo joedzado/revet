@@ -1199,6 +1199,9 @@ private:
                     continue;
                 }
                 const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt.get(), i));
+                if (txt == nullptr && sqlite3_errcode(conn_) == SQLITE_NOMEM) {
+                    throw std::bad_alloc();
+                }
                 const int len = sqlite3_column_bytes(stmt.get(), i);
                 const std::string_view sv = (txt != nullptr && len > 0) ? std::string_view(txt, static_cast<size_t>(len))
                                                                         : std::string_view();
