@@ -525,6 +525,39 @@ private:
     bool cached_;
 };
 
+// Whether sql holds no statement: only blanks, semicolons and comments.
+[[nodiscard]] constexpr auto is_blank_sql(std::string_view sql) noexcept -> bool {
+    while (!sql.empty()) {
+        if (std::string_view(" \t\n\r\f;").contains(sql.front())) {
+            sql.remove_prefix(1);
+        } else if (sql.starts_with("--")) {
+            sql.remove_prefix(std::min(sql.find('\n'), sql.size()));
+        } else if (sql.starts_with("/*")) {
+            const auto close = sql.find("*/", 2);
+            if (close == std::string_view::npos) {
+                return true; // SQLite ends an open comment at the end of the text
+            }
+            sql.remove_prefix(close + 2);
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(is_blank_sql("") && is_blank_sql(" ;\n-- x\n/* y */;") && is_blank_sql("/* open") && is_blank_sql("--"));
+static_assert(!is_blank_sql("-- x\nselect 1") && !is_blank_sql("/*/ select 1 */ select 2") && !is_blank_sql("-"));
+
+// SQLite reports some pragmas as writes even when they only read a setting, such as journal_mode.
+[[nodiscard]] constexpr auto is_pragma(std::string_view sql) -> bool {
+    constexpr std::string_view word = "pragma";
+    const auto start = sql.find_first_not_of(" \t\n\r\f;");
+    return start != std::string_view::npos && sql.size() - start >= word.size() &&
+           std::ranges::equal(sql.substr(start, word.size()), word, {}, [](char c) -> char {
+               return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+           });
+}
+static_assert(is_pragma("PRAGMA journal_mode") && is_pragma(" pragma x") && !is_pragma("delete") && !is_pragma("p"));
+
 } // namespace detail
 
 class Pool {
@@ -970,6 +1003,9 @@ private:
             Result result;
             std::exception_ptr ex;
         };
+        if constexpr (!std::is_same_v<Intent, Write>) {
+            return run_read_script(sql);
+        }
         const detail::SchemaWatch watch(true); // a script may hold anything
         ExecState state;
         char* err = nullptr;
@@ -1007,6 +1043,44 @@ private:
         return state.result;
     }
 
+    // A script on a read handle: each statement is prepared and checked before it runs.
+    [[nodiscard]] auto run_read_script(std::string_view sql) const -> Result {
+        if (sql.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw std::length_error("db::sqlite: SQL statement too large");
+        }
+        const detail::SchemaWatch watch(true);
+        Result rows;
+        while (!detail::is_blank_sql(sql)) {
+            sqlite3_stmt* raw = nullptr;
+            const char* tail = nullptr;
+            if (sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), 0U, &raw, &tail) != SQLITE_OK) {
+                throw std::runtime_error(sqlite3_errmsg(conn_));
+            }
+            const detail::StmtLease stmt(raw, false);
+            if (raw == nullptr) {
+                break; // SQLite stops at a NUL byte, as sqlite3_exec does
+            }
+            require_allowed(raw, sql);
+            std::ranges::move(step_rows<Row>(raw, ErrorText::plain, sql), std::back_inserter(rows));
+            sql = rest_of(sql, tail);
+        }
+        return rows;
+    }
+
+    // What sqlite3_prepare left unread; tail points into sql.
+    [[nodiscard]] static auto rest_of(std::string_view sql, const char* tail) -> std::string_view {
+        return tail == nullptr ? std::string_view{} : sql.substr(static_cast<size_t>(tail - sql.data()));
+    }
+
+    // A read handle holds no write lock, so a write through it would race the pool's writer.
+    static void require_allowed(sqlite3_stmt* stmt, std::string_view sql) {
+        if constexpr (!std::is_same_v<Intent, Write>) {
+            if (stmt != nullptr && sqlite3_stmt_readonly(stmt) == 0 && !detail::is_pragma(sql)) {
+                throw std::logic_error("db::sqlite: a write needs Handle<Write> (SQL: " + std::string(sql) + ")");
+            }
+        }
+    }
+
     // Whether sql is exactly one statement, so the prepared path runs all of it. The answer
     // is cached with the statement. Anything that does not prepare counts as a script, and
     // sqlite3_exec then reports the error as it always has.
@@ -1025,36 +1099,7 @@ private:
         sqlite3_stmt* raw = nullptr;
         const char* tail = nullptr;
         const int rc = sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), k_persistent, &raw, &tail);
-        const char* const end = std::to_address(sql.end());
-        auto rest_has_only_ws_and_comments = [](const char* p, const char* e) noexcept -> bool {
-            if (p == nullptr) {
-                return false;
-            }
-            while (p < e) {
-                const char ch = *p;
-                if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == ';') {
-                    ++p;
-                } else if (ch == '-' && p + 1 < e && p[1] == '-') {
-                    p += 2;
-                    while (p < e && *p != '\n') {
-                        ++p;
-                    }
-                } else if (ch == '/' && p + 1 < e && p[1] == '*') {
-                    p += 2;
-                    while (p + 1 < e && !(p[0] == '*' && p[1] == '/')) {
-                        ++p;
-                    }
-                    if (p + 1 >= e) {
-                        return false;
-                    }
-                    p += 2;
-                } else {
-                    return false;
-                }
-            }
-            return true;
-        };
-        const bool rest_is_blank = rest_has_only_ws_and_comments(tail, end);
+        const bool rest_is_blank = detail::is_blank_sql(rest_of(sql, tail));
         if (rc != SQLITE_OK || raw == nullptr || !rest_is_blank) {
             sqlite3_finalize(raw);
             if (rc == SQLITE_OK) {
@@ -1082,13 +1127,19 @@ private:
             throw std::length_error("db::sqlite: SQL statement too large");
         }
         sqlite3_stmt* raw = nullptr;
+        const char* tail = nullptr;
         // Passing the length: string_view does not guarantee a terminating NUL.
         if (sqlite3_prepare_v3(conn_, sql.data(), static_cast<int>(sql.size()), keep ? k_persistent : 0U, &raw,
-                               nullptr) != SQLITE_OK) {
+                               &tail) != SQLITE_OK) {
             const std::string err = sqlite3_errmsg(conn_);
             throw std::runtime_error(errors == ErrorText::plain
                                          ? err
                                          : "db::sqlite: prepare failed: " + err + " (SQL: " + std::string(sql) + ")");
+        }
+        if (!detail::is_blank_sql(rest_of(sql, tail))) {
+            // Only the first statement would run. Arguments and typed results belong to one statement.
+            sqlite3_finalize(raw);
+            throw std::runtime_error("db::sqlite: more than one statement (SQL: " + std::string(sql) + ")");
         }
         // Not kept when every cached statement is mid-run: this one is then finalized after use.
         const bool kept = keep && raw != nullptr && stmts.put(sql, raw, false);
@@ -1157,6 +1208,7 @@ private:
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, ErrorText::with_sql);
         const detail::StmtLease stmt(raw_stmt, cached);
+        require_allowed(stmt.get(), sql);
         bind_all(stmt.get(), sql, std::forward<Args>(args)...);
         int rc = SQLITE_OK;
         while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
@@ -1180,16 +1232,24 @@ private:
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, errors);
         const detail::StmtLease stmt(raw_stmt, cached);
+        require_allowed(stmt.get(), sql);
         bind_all(stmt.get(), sql, std::forward<Args>(args)...);
+        return step_rows<RowT>(stmt.get(), errors, sql);
+    }
+
+    // Steps stmt to its end and collects the rows.
+    template<typename RowT>
+    [[nodiscard]] auto step_rows(sqlite3_stmt* stmt, ErrorText errors, std::string_view sql) const
+        -> std::vector<RowT> {
         std::vector<RowT> result;
         int rc = SQLITE_OK;
-        while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW) {
+        while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
             // Counted after the step: a reused statement is re-prepared there if the schema changed.
-            const int cols = sqlite3_column_count(stmt.get());
+            const int cols = sqlite3_column_count(stmt);
             RowT row;
             row.reserve(static_cast<size_t>(cols));
             for (const auto i : std::views::iota(0, cols)) {
-                const int type = sqlite3_column_type(stmt.get(), i);
+                const int type = sqlite3_column_type(stmt, i);
                 if (type == SQLITE_NULL) {
                     if constexpr (std::is_same_v<RowT, NullableRow>) {
                         row.emplace_back(std::nullopt);
@@ -1198,13 +1258,13 @@ private:
                     }
                     continue;
                 }
-                const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt.get(), i));
+                const auto* txt = web::c_api::c_str(sqlite3_column_text(stmt, i));
                 if (txt == nullptr && sqlite3_errcode(conn_) == SQLITE_NOMEM) {
                     throw std::bad_alloc();
                 }
-                const int len = sqlite3_column_bytes(stmt.get(), i);
-                const std::string_view sv = (txt != nullptr && len > 0) ? std::string_view(txt, static_cast<size_t>(len))
-                                                                        : std::string_view();
+                const int len = sqlite3_column_bytes(stmt, i);
+                const std::string_view sv =
+                    (txt != nullptr && len > 0) ? std::string_view(txt, static_cast<size_t>(len)) : std::string_view();
                 if constexpr (std::is_same_v<RowT, NullableRow>) {
                     row.emplace_back(std::string(sv));
                 } else {
@@ -1330,7 +1390,17 @@ auto backup(Handle<Intent>& h, const BackupOptions& o) -> std::optional<std::fil
     };
     const DirCleanup cleanup(tmp_dir);
     const fs::path tmp_file = tmp_dir / file.filename();
-    h.query("VACUUM INTO ?", tmp_file.string());
+    // Straight to SQLite: VACUUM INTO writes only the new file, so a read handle may run it too.
+    // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg): sqlite3_mprintf quotes the path
+    const std::unique_ptr<char, decltype(&sqlite3_free)> vacuum(
+        sqlite3_mprintf("VACUUM INTO %Q", tmp_file.string().c_str()), &sqlite3_free);
+    // NOLINTEND(cppcoreguidelines-pro-type-vararg)
+    if (vacuum == nullptr) {
+        throw std::bad_alloc();
+    }
+    if (sqlite3_exec(h.native(), vacuum.get(), nullptr, nullptr, nullptr) != SQLITE_OK) {
+        throw std::runtime_error(std::string("db::sqlite: backup failed: ") + sqlite3_errmsg(h.native()));
+    }
     fs::permissions(tmp_file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
     fs::rename(tmp_file, file);
     auto kept = fs::directory_iterator(o.dir) | std::views::filter([&](const fs::directory_entry& e) -> bool {

@@ -204,3 +204,48 @@ TEST_CASE("sqlite: the bundled SQLite has stock defaults and the features apps u
     CHECK(h.scalar<double>("select median(value) from json_each('[1,2,3]')") == 2.0);
     CHECK(h.scalar<int>("select count(*) > 0 from dbstat") == 1);
 }
+
+TEST_CASE("sqlite: a second statement is refused when only the first would run", "[sqlite]") {
+    db::sqlite::Pool pool(temp_db(), 1);
+    db::sqlite::Handle<db::Write> h(pool);
+    h.exec("create table a (x integer); create table b (n integer)"); // no arguments: a script runs whole
+    h.exec("insert into a values (0); insert into b values (0)");
+
+    const std::string two = "update a set x = ?; update b set n = n + 1";
+    CHECK_THROWS_AS(h.exec(two, 7), std::runtime_error);
+    CHECK_THROWS_AS(h.exec(two, 7), std::runtime_error); // and again: the failure is not cached as a success
+    CHECK_THROWS_AS(h.scalar<int>("select 1; select 2"), std::runtime_error);
+    CHECK_THROWS_AS(h.query_as<int>("select 1; select 2"), std::runtime_error);
+    CHECK_THROWS_AS(h.query_nullable("select 1; select 2"), std::runtime_error);
+    CHECK(h.scalar<int>("select x from a") == 0); // refused before anything ran
+    CHECK(h.scalar<int>("select n from b") == 0);
+
+    // Blanks, semicolons and comments after the statement are not a second one.
+    CHECK_NOTHROW(h.exec("update a set x = ?; -- done\n ; /* really */ ", 7));
+    CHECK_NOTHROW(h.exec("update a set x = ? /* open comment", 8));
+    CHECK(h.scalar<int>("select x from a;") == 8);
+}
+
+TEST_CASE("sqlite: a read handle cannot write", "[sqlite]") {
+    db::sqlite::Pool pool(temp_db(), 1);
+    {
+        db::sqlite::Handle<db::Write> w(pool);
+        w.exec("create table t (x integer); insert into t values (1)");
+    }
+    db::sqlite::Handle<db::Read> r(pool);
+    CHECK_THROWS_AS(r.query("delete from t"), std::logic_error);
+    CHECK_THROWS_AS(r.query("delete from t where x = ?", 1), std::logic_error);
+    CHECK_THROWS_AS(r.query("select 1; delete from t"), std::logic_error);
+    CHECK_THROWS_AS(r.query_as<int>("delete from t returning x"), std::logic_error);
+    CHECK(r.scalar<int>("select count(*) from t") == 1);
+    CHECK(r.query("select 1; select 2") == db::sqlite::Result{{"1"}, {"2"}});
+    CHECK(r.query("pragma table_info(t)").size() == 1);
+    CHECK(r.query(std::string_view("select 1; \0 select 2", 20)) == db::sqlite::Result{{"1"}}); // ends at the NUL
+    {
+        db::sqlite::Handle<db::Write> w(pool); // the same connection, re-entrantly
+        w.query("delete from t");
+    }
+    CHECK(r.scalar<int>("select count(*) from t") == 0);
+    // A statement a write handle left in the shared cache is still refused.
+    CHECK_THROWS_AS(r.query("delete from t"), std::logic_error);
+}
