@@ -257,7 +257,7 @@ TEST_CASE("sqlite user pools: list_users returns sorted valid users and ignores 
     REQUIRE(users == std::vector<std::string>{"alpha", "bravo", "zulu"});
 }
 
-TEST_CASE("sqlite user pools: backup_user writes readable backup", "[db][sqlite][multi_user]") {
+TEST_CASE("sqlite user pools: db::sqlite::backup writes readable backup", "[db][sqlite][multi_user]") {
     const TempDir dir;
     db::sqlite::UserPools pools((dir.path / "data.db").string(), 2, 8);
     pools.set_init(create_items_schema);
@@ -273,14 +273,15 @@ TEST_CASE("sqlite user pools: backup_user writes readable backup", "[db][sqlite]
         .keep = 4,
         .daily = false,
     };
-    const auto backup_path = pools.backup_user("backup_u", opts);
+    auto r = pools.handle_for<db::Read>("backup_u");
+    const auto backup_path = db::sqlite::backup(r, opts);
     REQUIRE(backup_path.has_value());
     const fs::path& bpath = backup_path.value();
     REQUIRE(fs::exists(bpath));
 
     db::sqlite::Pool check(bpath.string(), 1);
-    const db::sqlite::Handle<db::Read> r(check);
-    REQUIRE(r.scalar<std::string>("SELECT val FROM items").value_or("") == "persisted");
+    const db::sqlite::Handle<db::Read> verify(check);
+    REQUIRE(verify.scalar<std::string>("SELECT val FROM items").value_or("") == "persisted");
 }
 
 TEST_CASE("sqlite user pools: env var resolution for base_path", "[db][sqlite][multi_user]") {

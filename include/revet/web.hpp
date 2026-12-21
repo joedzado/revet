@@ -2943,19 +2943,6 @@ struct Route {
 };
 
 namespace detail {
-inline auto extra_routes() -> std::vector<Route>& {
-    static std::vector<Route> r;
-    return r;
-}
-} // namespace detail
-
-// Register an extra route during startup (site_init(), before listen()).
-// Not thread-safe to call after listen() has started serving requests.
-inline void add_route(Route r) {
-    detail::extra_routes().push_back(std::move(r));
-}
-
-namespace detail {
 
 // A route has one handler per method, sync or async. Both set would leave the sync one dead
 // (the async one is dispatched), so it is refused at startup instead of ignored.
@@ -3745,9 +3732,6 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     const Route* it = as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params,
                                                             detail::RouteIndex::Params::borrowed)
                                   : find_route(all_routes, req.path.path, req.params);
-    if (it == nullptr && !detail::extra_routes().empty()) {
-        it = find_route(detail::extra_routes(), req.path.path, req.params);
-    }
 
     if (it == nullptr) {
         Response resp;
@@ -4176,9 +4160,6 @@ inline void listen(const std::vector<Route>& all_routes) {
     }
 
     detail::check_routes(all_routes);
-    if (!detail::extra_routes().empty()) {
-        detail::check_routes(detail::extra_routes());
-    }
 
     // Index the routes once before accepting traffic, and pin them for as long as this call serves.
     // The table must not change from here on: lookups no longer check it against its index.

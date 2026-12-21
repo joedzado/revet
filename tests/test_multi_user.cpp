@@ -243,13 +243,9 @@ TEST_CASE("identify: accepts loopback header, trims whitespace, ignores spoofed 
     REQUIRE(seen.empty());
 }
 
-TEST_CASE("identify: allow_empty_peer_for_tests and trust flags", "[multi_user]") {
+TEST_CASE("identify: trust flags and custom header", "[multi_user]") {
     const ContextReset reset;
     std::string seen;
-
-    const auto mw_empty_ok = wu::identify({.allow_empty_peer_for_tests = true});
-    REQUIRE(run(mw_empty_ok, make_req("/home", "", "alice"), &seen).status == 200);
-    REQUIRE(seen == "alice");
 
     const auto mw_no_loopback = wu::identify({.trust_loopback = false});
     REQUIRE(run(mw_no_loopback, make_req("/home", "127.0.0.1", "alice"), &seen).status == 200);
@@ -456,7 +452,7 @@ TEST_CASE("dev_switcher: disabled by default and ignores untrusted peers", "[mul
     REQUIRE(wu::detail::handle_dev_switch_post(untrusted_post, opts).status == 403);
 }
 
-TEST_CASE("dev_switcher: switches user on POST, validates ids/redirect, enforces require_owner", "[multi_user]") {
+TEST_CASE("dev_switcher: switches user on POST and validates ids/redirect", "[multi_user]") {
     const ContextReset reset;
     struct ResetDevSwitch {
         ~ResetDevSwitch() {
@@ -497,14 +493,6 @@ TEST_CASE("dev_switcher: switches user on POST, validates ids/redirect, enforces
     REQUIRE(safe_tab.status == web::status::see_other);
     REQUIRE(safe_tab.location == "/");
 
-    // Cross-site and same-site (sibling subdomain) browser POST rejected with 403 (case-insensitive).
-    web::Request xsite = post;
-    xsite.form.data["rd"] = "/";
-    xsite.headers.data["sec-fetch-site"] = "CROSS-SITE";
-    REQUIRE(wu::detail::handle_dev_switch_post(xsite, opts).status == 403);
-    xsite.headers.data["sec-fetch-site"] = "same-site";
-    REQUIRE(wu::detail::handle_dev_switch_post(xsite, opts).status == 403);
-
     // Invalid user id returns 400.
     post.form.data["user"] = "../evil";
     REQUIRE(wu::detail::handle_dev_switch_post(post, opts).status == 400);
@@ -525,8 +513,14 @@ TEST_CASE("dev_switcher: switches user on POST, validates ids/redirect, enforces
     REQUIRE(seen == "bob");
 }
 
-TEST_CASE("account_menu: renders active user and dev switcher only when enabled", "[multi_user]") {
+TEST_CASE("account_menu: renders active user and dev switcher only when installed", "[multi_user]") {
     const ContextReset reset;
+    struct ResetDevSwitch {
+        ~ResetDevSwitch() {
+            wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
+        }
+    };
+    const ResetDevSwitch rds;
     const web::Request req = make_req("/", "127.0.0.1", "alice");
 
     // Empty when unauthenticated.
@@ -534,7 +528,7 @@ TEST_CASE("account_menu: renders active user and dev switcher only when enabled"
 
     {
         const wu::ScopedUser scope("alice");
-        const ScopedEnv off("REVET_DEV_USER_SWITCH", nullptr);
+        wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
         const std::string prod_html =
             wu::account_menu(req, {.switch_url = "/switch", .logout_url = "/logout", .dev_users = {"alice", "bob"}})
                 .str;
@@ -544,7 +538,8 @@ TEST_CASE("account_menu: renders active user and dev switcher only when enabled"
         REQUIRE_FALSE(prod_html.contains("Switch user (dev)"));
         REQUIRE_FALSE(prod_html.contains("/_revet/dev-user"));
 
-        const ScopedEnv on("REVET_DEV_USER_SWITCH", "1");
+        wu::detail::dev_switch_state().opts = wu::DevSwitchOptions{};
+        wu::detail::dev_switch_state().active.store(true, std::memory_order_release);
         const std::string dev_html =
             wu::account_menu(req, {.switch_url = "/switch", .logout_url = "/logout", .dev_users = {"alice", "bob"}})
                 .str;
@@ -552,7 +547,7 @@ TEST_CASE("account_menu: renders active user and dev switcher only when enabled"
         REQUIRE(dev_html.contains("/_revet/dev-user"));
         REQUIRE(dev_html.contains("bob"));
 
-        // Untrusted peer must not see dev_users list even when REVET_DEV_USER_SWITCH=1.
+        // Untrusted peer must not see dev_users list even when dev switcher is active.
         const web::Request untrusted_req = make_req("/", "203.0.113.9", "alice");
         const std::string untrusted_html =
             wu::account_menu(untrusted_req,

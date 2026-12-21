@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <any>
+#include <arpa/inet.h>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -14,7 +15,6 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -35,8 +35,6 @@ namespace web::user {
 inline constexpr std::size_t k_max_id_len = 64;
 
 namespace detail {
-
-struct CurrentUserKey {};
 
 [[nodiscard]] constexpr auto is_lower_alnum(char c) noexcept -> bool {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
@@ -176,115 +174,25 @@ struct AlreadyValidated {};
 
 namespace detail {
 
-[[gnu::noinline]] [[nodiscard]] constexpr auto is_ipv6_loopback_slow(std::string_view ip) noexcept -> bool {
-    // Parse RFC 4291 IPv6 text into 8 16-bit words without libc inet_pton.
-    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
-    std::array<std::uint16_t, 8> words{};
-    std::size_t count = 0;
-    int compress_at = -1;
-    std::size_t i = 0;
-    const std::size_t n = ip.size();
-    if (n < 2) {
+[[gnu::noinline]] [[nodiscard]] inline auto is_ipv6_loopback_slow(std::string_view ip) noexcept -> bool {
+    if (ip.size() >= INET6_ADDRSTRLEN) {
         return false;
     }
-    if (ip[0] == ':') {
-        if (ip[1] != ':') {
-            return false;
-        }
-        compress_at = 0;
-        i = 2;
-    }
-    while (i < n) {
-        if (count == 8) {
-            return false;
-        }
-        const std::size_t group_start = i;
-        std::uint32_t val = 0;
-        int hex_digits = 0;
-        bool saw_dot = false;
-        while (i < n && ip[i] != ':') {
-            const char c = ip[i];
-            if (c == '.') {
-                saw_dot = true;
-                break;
-            }
-            std::uint32_t d = 0;
-            if (c >= '0' && c <= '9') {
-                d = static_cast<std::uint32_t>(c - '0');
-            } else if (c >= 'a' && c <= 'f') {
-                d = static_cast<std::uint32_t>(c - 'a' + 10);
-            } else if (c >= 'A' && c <= 'F') {
-                d = static_cast<std::uint32_t>(c - 'A' + 10);
-            } else {
-                return false;
-            }
-            val = (val << 4U) | d;
-            if (++hex_digits > 4) {
-                return false;
-            }
-            ++i;
-        }
-        if (saw_dot) {
-            if (count > 6) {
-                return false;
-            }
-            std::string_view tail = ip;
-            tail.remove_prefix(group_start);
-            if (!is_ipv4_loopback(tail)) {
-                return false;
-            }
-            words[count++] = 0x7F00U;
-            words[count++] = 0x0001U;
-            i = n;
-            break;
-        }
-        if (hex_digits == 0) {
-            return false;
-        }
-        words[count++] = static_cast<std::uint16_t>(val);
-        if (i == n) {
-            break;
-        }
-        ++i;
-        if (i == n) {
-            return false;
-        }
-        if (ip[i] == ':') {
-            if (compress_at != -1) {
-                return false;
-            }
-            compress_at = static_cast<int>(count);
-            ++i;
-            if (i == n) {
-                break;
-            }
-        }
-    }
-    if (compress_at != -1) {
-        if (count >= 8) {
-            return false;
-        }
-        const std::size_t zeros = 8 - count;
-        const auto tail_len = static_cast<std::size_t>(static_cast<int>(count) - compress_at);
-        for (std::size_t k = tail_len; k > 0; --k) {
-            const std::size_t src = static_cast<std::size_t>(compress_at) + k - 1;
-            words[src + zeros] = words[src];
-        }
-        for (std::size_t k = 0; k < zeros; ++k) {
-            words[static_cast<std::size_t>(compress_at) + k] = 0;
-        }
-    } else if (count != 8) {
+    std::array<char, INET6_ADDRSTRLEN> buf{};
+    std::memcpy(buf.data(), ip.data(), ip.size());
+    in6_addr addr{};
+    if (::inet_pton(AF_INET6, buf.data(), &addr) != 1) {
         return false;
     }
-    if (std::get<0>(words) != 0 || std::get<1>(words) != 0 || std::get<2>(words) != 0 || std::get<3>(words) != 0 ||
-        std::get<4>(words) != 0) {
-        return false;
-    }
-    if (std::get<5>(words) == 0 && std::get<6>(words) == 0 && std::get<7>(words) == 1) {
+    const auto* b = addr.s6_addr;
+    // ::1
+    if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+        b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 && b[12] == 0 && b[13] == 0 && b[14] == 0 && b[15] == 1) {
         return true;
     }
-    return std::get<5>(words) == 0xFFFFU && (std::get<6>(words) >> 8U) == 127U;
-    // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+    // ::ffff:127.0.0.0/8
+    return b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+           b[8] == 0 && b[9] == 0 && b[10] == 0xFFU && b[11] == 0xFFU && b[12] == 127U;
 }
 
 } // namespace detail
@@ -378,7 +286,6 @@ struct Options {
     std::string header = "remote-user";
     bool trust_loopback = true;
     bool trust_configured_proxies = true;
-    bool allow_empty_peer_for_tests = false;
     bool accept_api_key_owner = true;
     std::function<std::optional<std::string>(const Request&)> resolver;
     std::function<Response(const Request&)> on_unauthenticated;
@@ -386,14 +293,15 @@ struct Options {
 
 namespace detail {
 
-[[nodiscard]] inline auto is_peer_trusted(const Request& req, const Options& opts) -> bool {
+[[nodiscard]] inline auto is_peer_trusted(const Request& req, bool trust_loopback,
+                                          bool trust_configured_proxies) -> bool {
     if (req.peer_ip.empty()) {
-        return opts.allow_empty_peer_for_tests;
+        return false;
     }
-    if (opts.trust_loopback && is_loopback_ip(req.peer_ip)) {
+    if (trust_loopback && is_loopback_ip(req.peer_ip)) {
         return true;
     }
-    return opts.trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip);
+    return trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip);
 }
 
 enum class ResolveStatus : std::uint8_t { already_set, resolved, none, invalid };
@@ -435,54 +343,13 @@ struct ResolveResult {
             return {.status = ResolveStatus::resolved, .user_view = *owner};
         }
     }
-    if (!lower_header.empty() && is_peer_trusted(req, opts)) {
+    if (!lower_header.empty() && is_peer_trusted(req, opts.trust_loopback, opts.trust_configured_proxies)) {
         if (const auto raw = req.headers.get_view(lower_header); !raw.empty()) {
             const auto trimmed = trim_ascii_ws(raw);
             if (!is_valid_id(trimmed)) {
                 return {.status = ResolveStatus::invalid, .error = "invalid user header"};
             }
             return {.status = ResolveStatus::resolved, .user_view = trimmed};
-        }
-    }
-    return {.status = ResolveStatus::none};
-}
-
-struct ViewResolveResult {
-    ResolveStatus status = ResolveStatus::none;
-    std::string_view user_view;
-    std::string_view error;
-};
-
-[[nodiscard]] inline auto resolve_view_only(const Request& req, std::string_view lower_header, bool trust_loopback,
-                                            bool trust_configured_proxies, bool allow_empty_peer_for_tests,
-                                            bool accept_api_key_owner) -> ViewResolveResult {
-    if (!Context::current().user.empty()) {
-        return {.status = ResolveStatus::already_set};
-    }
-    if (const auto dev = dev_cookie_user(req)) {
-        return {.status = ResolveStatus::resolved, .user_view = *dev};
-    }
-    if (accept_api_key_owner) {
-        if (const auto owner = api_key_owner()) {
-            if (!is_valid_id(*owner)) {
-                return {.status = ResolveStatus::invalid, .error = "invalid api key owner"};
-            }
-            return {.status = ResolveStatus::resolved, .user_view = *owner};
-        }
-    }
-    if (!lower_header.empty()) {
-        const bool trusted = req.peer_ip.empty()
-                                 ? allow_empty_peer_for_tests
-                                 : ((trust_loopback && is_loopback_ip(req.peer_ip)) ||
-                                    (trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip)));
-        if (trusted) {
-            if (const auto raw = req.headers.get_view(lower_header); !raw.empty()) {
-                const auto trimmed = trim_ascii_ws(raw);
-                if (!is_valid_id(trimmed)) {
-                    return {.status = ResolveStatus::invalid, .error = "invalid user header"};
-                }
-                return {.status = ResolveStatus::resolved, .user_view = trimmed};
-            }
         }
     }
     return {.status = ResolveStatus::none};
@@ -516,28 +383,6 @@ struct ViewResolveResult {
 // or a default 401 (JSON for /api/*, plain text otherwise).
 [[nodiscard]] inline auto require(Options opts = {}) -> Middleware {
     std::string lower_header = detail::ascii_lower(opts.header);
-    if (!opts.resolver) {
-        return [lower_header = std::move(lower_header), trust_loopback = opts.trust_loopback,
-                trust_configured_proxies = opts.trust_configured_proxies,
-                allow_empty_peer = opts.allow_empty_peer_for_tests, accept_api_key = opts.accept_api_key_owner,
-                on_unauth = std::move(opts.on_unauthenticated)](const Request& req, const Next& next) -> Response {
-            const auto res = detail::resolve_view_only(req, lower_header, trust_loopback, trust_configured_proxies,
-                                                       allow_empty_peer, accept_api_key);
-            switch (res.status) {
-                case detail::ResolveStatus::already_set:
-                    return next();
-                case detail::ResolveStatus::invalid:
-                    return detail::default_bad_request(req, res.error);
-                case detail::ResolveStatus::none:
-                    return on_unauth ? on_unauth(req) : detail::default_unauthenticated(req);
-                case detail::ResolveStatus::resolved: {
-                    const ScopedUser scope(res.user_view, detail::AlreadyValidated{});
-                    return next();
-                }
-            }
-            return detail::default_unauthenticated(req);
-        };
-    }
     return [opts = std::move(opts), lower_header = std::move(lower_header)](const Request& req,
                                                                             const Next& next) -> Response {
         const auto res = detail::resolve_from_request(req, opts, lower_header);
@@ -632,7 +477,6 @@ struct DevSwitchOptions {
     std::string endpoint = "/_revet/dev-user";
     bool trust_loopback = true;
     bool trust_configured_proxies = true;
-    bool allow_empty_peer_for_tests = false;
 };
 
 [[nodiscard]] inline auto dev_switch_enabled(std::string_view env_var = "REVET_DEV_USER_SWITCH") noexcept -> bool {
@@ -646,27 +490,6 @@ struct DevSwitchOptions {
 }
 
 namespace detail {
-
-[[nodiscard]] inline auto safe_local_redirect(std::string_view rd) -> std::string_view {
-    if (rd.empty() || rd.front() != '/' || rd.starts_with("//") || rd.starts_with("/\\")) {
-        return "/";
-    }
-    for (const char c : rd) {
-        const auto u = static_cast<unsigned char>(c);
-        if (c == '\\' || u < 0x20U || u == 0x7FU) {
-            return "/";
-        }
-    }
-    return rd;
-}
-
-[[nodiscard]] inline auto is_same_origin_post(const Request& req) noexcept -> bool {
-    const auto sfs = req.headers.get_view("sec-fetch-site");
-    if (sfs.empty()) {
-        return true;
-    }
-    return web::detail::ascii_iequals(sfs, "same-origin") || web::detail::ascii_iequals(sfs, "none");
-}
 
 struct DevSwitchState {
     std::atomic<bool> active{false};
@@ -684,14 +507,7 @@ inline auto dev_switch_state() -> DevSwitchState& {
         return std::nullopt;
     }
     const auto& o = st.opts;
-    if (!dev_switch_enabled(o.env_var)) {
-        return std::nullopt;
-    }
-    const bool trusted = req.peer_ip.empty()
-                             ? o.allow_empty_peer_for_tests
-                             : ((o.trust_loopback && is_loopback_ip(req.peer_ip)) ||
-                                (o.trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip)));
-    if (!trusted) {
+    if (!is_peer_trusted(req, o.trust_loopback, o.trust_configured_proxies)) {
         return std::nullopt;
     }
     if (const auto raw = req.cookies.get_view(o.cookie_name); !raw.empty()) {
@@ -704,14 +520,7 @@ inline auto dev_switch_state() -> DevSwitchState& {
 }
 
 inline auto handle_dev_switch_post(const Request& req, const DevSwitchOptions& opts) -> Response {
-    if (!dev_switch_enabled(opts.env_var)) {
-        return detail::default_forbidden(req);
-    }
-    const bool trusted = req.peer_ip.empty()
-                             ? opts.allow_empty_peer_for_tests
-                             : ((opts.trust_loopback && is_loopback_ip(req.peer_ip)) ||
-                                (opts.trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip)));
-    if (!trusted || !is_same_origin_post(req)) {
+    if (!is_peer_trusted(req, opts.trust_loopback, opts.trust_configured_proxies)) {
         return detail::default_forbidden(req);
     }
     const std::string_view target = trim_ascii_ws(req.form.get_view("user"));
@@ -744,9 +553,8 @@ inline constexpr std::string_view k_account_menu_css =
 
 } // namespace detail
 
-// One-line setup in site_init(): registers the POST endpoint route (runs behind
-// global CSRF middleware) and enables dev-cookie resolution inside identify/require
-// ONLY when opts.env_var == "1" (zero route/overhead in prod).
+// One-line setup in site_init(): enables dev-cookie resolution inside identify/require
+// and registers a middleware for POST <endpoint> (validated by CSRF) ONLY when opts.env_var == "1".
 inline void install_dev_switcher(DevSwitchOptions opts = {}) {
     if (!dev_switch_enabled(opts.env_var)) {
         return;
@@ -754,26 +562,23 @@ inline void install_dev_switcher(DevSwitchOptions opts = {}) {
     auto& st = detail::dev_switch_state();
     st.opts = opts;
     st.active.store(true, std::memory_order_release);
-    add_route(Route{.path = opts.endpoint, .post = [opts = std::move(opts)](const Request& req) -> Response {
-                        return detail::handle_dev_switch_post(req, opts);
-                    }});
+    web::use([opts = std::move(opts)](const Request& req, const Next& next) -> Response {
+        if (req.method == Method::POST && req.path.path == opts.endpoint) {
+            return web::csrf::middleware(req, [&] -> Response { return detail::handle_dev_switch_post(req, opts); });
+        }
+        return next();
+    });
 }
 
 struct AccountMenuOptions {
     std::string switch_url;
     std::string logout_url;
-    std::string dev_endpoint = "/_revet/dev-user";
-    std::string dev_env_var = "REVET_DEV_USER_SWITCH";
-    std::string dev_cookie_name = "revet_dev_user";
     std::string return_to = "/";
-    bool trust_loopback = true;
-    bool trust_configured_proxies = true;
-    bool allow_empty_peer_for_tests = false;
     std::vector<std::string> dev_users;
 };
 
 // Zero-JS snap-in account menu showing the active user, Switch account, Sign out,
-// and (only when dev_switch_enabled() is true on a trusted peer) one-click dev user switching.
+// and (only when install_dev_switcher() is active on a trusted peer) one-click dev user switching.
 [[nodiscard]] inline auto account_menu(const Request& req, const AccountMenuOptions& opts = {}) -> html::Node {
     const auto active = current_opt();
     if (!active) {
@@ -781,12 +586,12 @@ struct AccountMenuOptions {
     }
     html::detail::ui_css_registry().emplace("revet_account_menu", detail::k_account_menu_css);
 
+    const auto& st = detail::dev_switch_state();
+    const bool dev_active = st.active.load(std::memory_order_acquire);
     const bool peer_trusted =
-        req.peer_ip.empty() ? opts.allow_empty_peer_for_tests
-                            : ((opts.trust_loopback && is_loopback_ip(req.peer_ip)) ||
-                               (opts.trust_configured_proxies && rate_limit::trusted_proxies().contains(req.peer_ip)));
-    const bool dev_on = peer_trusted && dev_switch_enabled(opts.dev_env_var) && !opts.dev_users.empty();
-    const bool dev_impersonating = dev_on && !req.cookies.get_view(opts.dev_cookie_name).empty();
+        dev_active && detail::is_peer_trusted(req, st.opts.trust_loopback, st.opts.trust_configured_proxies);
+    const bool dev_on = peer_trusted && !opts.dev_users.empty();
+    const bool dev_impersonating = dev_on && !req.cookies.get_view(st.opts.cookie_name).empty();
 
     html::Node pop;
     if (dev_on) {
@@ -799,7 +604,7 @@ struct AccountMenuOptions {
             const bool is_cur = (u == *active);
             list += html::form{
                 html::attr("method", "post"),
-                html::attr("action", opts.dev_endpoint),
+                html::attr("action", st.opts.endpoint),
                 web::csrf::field(req),
                 html::input{html::attr.type("hidden"), html::attr.name("user"), html::attr.value(u)},
                 html::input{html::attr.type("hidden"), html::attr.name("rd"), html::attr.value(opts.return_to)},
@@ -810,7 +615,7 @@ struct AccountMenuOptions {
         if (dev_impersonating) {
             pop += html::form{
                 html::attr("method", "post"),
-                html::attr("action", opts.dev_endpoint),
+                html::attr("action", st.opts.endpoint),
                 web::csrf::field(req),
                 html::input{html::attr.type("hidden"), html::attr.name("user"), html::attr.value("")},
                 html::input{html::attr.type("hidden"), html::attr.name("rd"), html::attr.value(opts.return_to)},

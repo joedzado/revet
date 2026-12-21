@@ -2,35 +2,22 @@
 #ifdef REVET_DB_SQLITE
 
 #include <algorithm>
-#include <array>
-#include <cerrno>
 #include <condition_variable>
 #include <cstdlib>
-#include <cstring>
-#include <dirent.h>
 #include <exception>
-#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <sys/stat.h>
 #include <system_error>
-#include <unistd.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#ifdef __APPLE__
-#include <sys/attr.h>
-#include <sys/vnode.h>
-#endif
 
-#include "../c_api.hpp"
 #include "../multi_user.hpp"
 #include "sqlite.hpp"
 
@@ -130,22 +117,17 @@ public:
 
             {
                 const std::scoped_lock lock(mu_);
-                if (const auto existing = index_.find(key); existing != index_.end()) {
-                    lru_.splice(lru_.begin(), lru_, existing->second);
-                    pool = existing->second->second;
-                } else {
-                    auto node_it = lru_.emplace(lru_.begin(), key, pool);
-                    try {
-                        index_.emplace(key, node_it);
-                    } catch (...) {
-                        lru_.erase(node_it);
-                        throw;
-                    }
-                    while (lru_.size() > max_open_pools_) {
-                        const auto victim = std::prev(lru_.end());
-                        index_.erase(victim->first);
-                        evicted.splice(evicted.end(), lru_, victim);
-                    }
+                auto node_it = lru_.emplace(lru_.begin(), key, pool);
+                try {
+                    index_.emplace(key, node_it);
+                } catch (...) {
+                    lru_.erase(node_it);
+                    throw;
+                }
+                while (lru_.size() > max_open_pools_) {
+                    const auto victim = std::prev(lru_.end());
+                    index_.erase(victim->first);
+                    evicted.splice(evicted.end(), lru_, victim);
                 }
                 pending_.erase(key);
             }
@@ -220,124 +202,18 @@ public:
 
     [[nodiscard]] auto list_users() const -> std::vector<std::string> {
         std::vector<std::string> users;
-        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,modernize-use-integer-sign-comparison)
-        const web::c_api::UniqueFd dir_fd(::open(users_root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (!dir_fd) {
-            return users;
-        }
-        const std::string& fname = filename_.native();
-        const auto check_user = [&](std::string_view name) -> void {
-            if (!web::user::is_valid_id(name)) {
-                return;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(users_root_, ec)) {
+            if (!entry.is_directory(ec)) {
+                continue;
             }
-            const std::size_t need = name.size() + 1 + fname.size();
-            if (need < 320) {
-                std::array<char, 320> rel{};
-                std::memcpy(rel.data(), name.data(), name.size());
-                rel[name.size()] = '/';
-                std::memcpy(rel.data() + name.size() + 1, fname.data(), fname.size());
-                struct stat ust{};
-                if (::fstatat(dir_fd.get(), rel.data(), &ust, 0) == 0 && S_ISREG(ust.st_mode)) {
-                    users.emplace_back(name);
-                }
-            } else {
-                std::string rel;
-                rel.reserve(need);
-                rel.append(name);
-                rel.push_back('/');
-                rel.append(fname);
-                struct stat ust{};
-                if (::fstatat(dir_fd.get(), rel.c_str(), &ust, 0) == 0 && S_ISREG(ust.st_mode)) {
-                    users.emplace_back(name);
-                }
-            }
-        };
-
-#ifdef __APPLE__
-        struct attrlist alist{};
-        alist.bitmapcount = ATTR_BIT_MAP_COUNT;
-        alist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
-        alignas(8) std::array<char, 16384> buf{};
-        for (;;) {
-            const int count = ::getattrlistbulk(dir_fd.get(), &alist, buf.data(), buf.size(), 0);
-            if (count <= 0) {
-                break;
-            }
-            const char* p = buf.data();
-            const char* const buf_end = buf.data() + buf.size();
-            for (int i = 0; i < count; ++i) {
-                if (static_cast<std::size_t>(buf_end - p) < sizeof(std::uint32_t) + sizeof(attribute_set_t)) {
-                    break;
-                }
-                std::uint32_t entry_len = 0;
-                std::memcpy(&entry_len, p, sizeof(entry_len));
-                if (entry_len < sizeof(entry_len) + sizeof(attribute_set_t) ||
-                    static_cast<std::size_t>(buf_end - p) < entry_len) {
-                    break;
-                }
-                const char* const entry_end = p + entry_len;
-                const char* cur = p + sizeof(entry_len);
-                attribute_set_t returned{};
-                std::memcpy(&returned, cur, sizeof(returned));
-                cur += sizeof(returned);
-                std::string_view name;
-                if ((returned.commonattr & ATTR_CMN_NAME) != 0U &&
-                    static_cast<std::size_t>(entry_end - cur) >= sizeof(attrreference_t)) {
-                    attrreference_t ref{};
-                    std::memcpy(&ref, cur, sizeof(ref));
-                    if (ref.attr_dataoffset >= 0 &&
-                        static_cast<std::size_t>(entry_end - cur) >= static_cast<std::size_t>(ref.attr_dataoffset)) {
-                        const char* nptr = cur + ref.attr_dataoffset;
-                        const std::size_t nlen =
-                            ref.attr_length > 0 ? static_cast<std::size_t>(ref.attr_length - 1) : 0U;
-                        if (static_cast<std::size_t>(entry_end - nptr) >= nlen) {
-                            name = std::string_view(nptr, nlen);
-                        }
-                    }
-                    cur += sizeof(ref);
-                }
-                fsobj_type_t obj_type = VNON;
-                if ((returned.commonattr & ATTR_CMN_OBJTYPE) != 0U &&
-                    static_cast<std::size_t>(entry_end - cur) >= sizeof(fsobj_type_t)) {
-                    std::memcpy(&obj_type, cur, sizeof(obj_type));
-                }
-                if (obj_type == VDIR && !name.empty()) {
-                    check_user(name);
-                }
-                p = entry_end;
+            const std::string name = entry.path().filename().string();
+            if (web::user::is_valid_id(name) && std::filesystem::is_regular_file(entry.path() / filename_, ec)) {
+                users.push_back(name);
             }
         }
-#else
-        const int dup_fd = ::dup(dir_fd.get());
-        if (dup_fd >= 0) {
-            struct DirCloser {
-                void operator()(DIR* d) const noexcept {
-                    if (d != nullptr) {
-                        ::closedir(d);
-                    }
-                }
-            };
-            const std::unique_ptr<DIR, DirCloser> dir(::fdopendir(dup_fd));
-            if (!dir) {
-                ::close(dup_fd);
-            } else {
-                while (const dirent* ent = ::readdir(dir.get())) {
-                    if (ent->d_type == DT_DIR || ent->d_type == DT_UNKNOWN) {
-                        check_user(ent->d_name);
-                    }
-                }
-            }
-        }
-#endif
-        // NOLINTEND(cppcoreguidelines-pro-type-vararg,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,modernize-use-integer-sign-comparison)
         std::ranges::sort(users);
-        users.erase(std::ranges::unique(users).begin(), users.end());
         return users;
-    }
-
-    auto backup_user(std::string_view user, const BackupOptions& opts) -> std::optional<std::filesystem::path> {
-        auto handle = handle_for<Read>(user);
-        return db::sqlite::backup(handle, opts);
     }
 
 private:

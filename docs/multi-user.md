@@ -126,7 +126,7 @@ max_open_pools = 32  # optional; default is 32
 
 - `per_user` and `max_open_pools` apply to `sqlite` resources only.
 - `pool_size` and `max_open_pools` must be positive.
-- Codegen emits `resources::<name>_pools()` returning `db::sqlite::UserPools&` (and `resources::db_pools()` when it is the default resource).
+- Codegen emits `resources::<name>()`, `resources::<name>_for(user)`, `resources::<name>_init(fn)`, and `resources::<name>_pools()` (plus `db*` aliases when it is the default resource).
 
 ## Account menu & opt-in dev switcher
 
@@ -161,7 +161,7 @@ auto route_guards() -> std::vector<web::Middleware> {
 
 auto render_get(const web::Request&) -> web::Response {
     auto h = resources::db_pools().current<db::Read>();
-    const auto dir = web::user::ensure_current_data_dir(web::data_dir(), "env:APP_OWNER");
+    const auto dir = web::user::ensure_current_data_dir();
     // read user's DB and files under dir
     return web::to_response(dir.string());
 }
