@@ -603,7 +603,7 @@ html::body{ web::csrf::htmx_headers(req), ... }
 
 Blocks POST, PUT, PATCH, DELETE without a valid token.
 
-**Cookie format.** The `_csrf` cookie holds the token **sealed with the framework's AEAD key** (`REVET_COOKIE_KEY` — XChaCha20-Poly1305). The raw token only ever appears in form fields / `x-csrf-token` headers. This kills the classic double-submit-cookie weakness where a malicious subdomain could set its own `_csrf` cookie on the parent domain and forge a matching token — without the key it can't produce a valid ciphertext, and any tampered cookie fails AEAD verification → 403.
+**Cookie format.** The `_csrf` cookie holds the token **sealed with the framework's AEAD key** (`REVET_COOKIE_KEY` — XChaCha20-Poly1305). The raw token only ever appears in form fields / `x-csrf-token` headers. This kills the classic double-submit-cookie weakness where a malicious subdomain could set its own `_csrf` cookie on the parent domain and forge a matching token — without the key it can't produce a valid ciphertext, and any tampered cookie fails AEAD verification → 403. It could still plant a cookie and token the server gave *it*, so a request the browser marks as coming from another site (`Sec-Fetch-Site`, or `Origin` not matching `Host`) is refused too. A proxy must pass `Host` through unchanged.
 
 **Constant-time compare.** Token equality uses `web::crypto::secure_eq` (libsodium `sodium_memcmp`), not `==`. Never compare any secret with `==` in your code — use the same helper.
 

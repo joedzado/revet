@@ -191,3 +191,24 @@ TEST_CASE("CSRF: /api routes are exempt, other paths are not", "[csrf][security]
         REQUIRE(web::dispatch(req, handler, {web::csrf::middleware}).status.code == 403);
     }
 }
+
+TEST_CASE("CSRF: the browser's word on where a request came from", "[csrf][security]") {
+    const auto status = [](std::string_view header, std::string_view value) -> int {
+        web::Request req;
+        req.method = web::Method::POST;
+        req.path = web::Url("/save");
+        req.cookies.data["_csrf"] = seal("token123");
+        req.form.data["csrf_token"] = "token123";
+        req.headers.data["host"] = "app.example.com:8443";
+        req.headers.data[std::string(header)] = std::string(value);
+        return web::csrf::middleware(req, [] -> web::Response { return {}; }).status.code;
+    };
+    CHECK(status("sec-fetch-site", "same-origin") == 200);
+    CHECK(status("sec-fetch-site", "none") == 200);
+    CHECK(status("sec-fetch-site", "same-site") == 403);
+    CHECK(status("sec-fetch-site", "cross-site") == 403);
+    CHECK(status("origin", "https://app.example.com:8443") == 200);
+    CHECK(status("origin", "https://evil.example.com") == 403);
+    CHECK(status("origin", "null") == 200);       // Referrer-Policy: no-referrer; the token still had to match
+    CHECK(status("user-agent", "a script") == 200); // no browser headers at all
+}

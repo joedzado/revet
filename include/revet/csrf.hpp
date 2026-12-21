@@ -151,6 +151,17 @@ inline auto htmx_headers(const Request& req) -> html::Node {
     return html::attr("hx-headers", std::format(R"({{"{}":"{}"}})", k_header_name, tok));
 }
 
+// True when the browser says another site sent the request. The token alone cannot tell: a sibling subdomain can
+// set this site's cookies, so it can plant a cookie and token it was given itself.
+// Browsers send Sec-Fetch-Site on HTTPS and localhost, and Origin on every form post. "null" is let through to the
+// token check: a page with Referrer-Policy: no-referrer sends it for its own forms.
+inline auto from_another_site(const Request& req) -> bool {
+    if (const auto site = req.headers.get_view("sec-fetch-site"); !site.empty()) {
+        return site != "same-origin" && site != "none";
+    }
+    return req.headers.get_view("origin") != "null" && !ws_origin_allowed(req);
+}
+
 // Middleware that ensures a CSRF token exists in cookies and validates it
 // for state-changing requests.
 //
@@ -198,14 +209,16 @@ inline auto middleware(const Request& req, const Next& next) -> Response {
             provided = req.headers.get_view(k_header_name);
         }
 
-        // Two conditions to reject:
+        // Three conditions to reject:
         //  1. We had no valid sealed cookie to begin with (need_rotate).
         //     The client could not possibly know a fresh-this-request token,
         //     so this is always a forgery.
         //  2. Provided token doesn't equal the unsealed raw token,
         //     constant-time compared.
-        if (need_rotate || provided.empty() || !web::crypto::secure_eq(provided, token)) {
-            log::warn("CSRF: token mismatch for {}", std::string(req.path));
+        //  3. The request came from another site.
+        if (need_rotate || provided.empty() || !web::crypto::secure_eq(provided, token) ||
+            from_another_site(req)) {
+            log::warn("CSRF: refused {}", std::string(req.path));
             Response resp = to_response(std::string(status::forbidden.text));
             resp.status = status::forbidden;
             return resp;
