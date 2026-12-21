@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -8,6 +10,7 @@
 #include <queue>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 #include <vector>
 
 class WorkerPool {
@@ -93,6 +96,44 @@ private:
 
 // Global pool singletons — created by web::listen()
 namespace web::detail {
+
+// The request a database connection is leased to. Unlike a thread id, it follows an async handler
+// across co_await.
+using LeaseOwner = std::uint64_t;
+
+inline auto new_lease_owner() noexcept -> LeaseOwner {
+    static std::atomic<LeaseOwner> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Outside an async handler, each thread is its own owner.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): set per request by LeaseOwnerScope
+inline thread_local LeaseOwner current_lease_owner = new_lease_owner();
+
+// Not inlined: inside a coroutine, the compiler could keep the address of the old thread's
+// variable across a co_await.
+[[gnu::noinline]] inline auto lease_owner() -> LeaseOwner {
+    return current_lease_owner;
+}
+
+[[gnu::noinline]] inline auto exchange_lease_owner(LeaseOwner owner) -> LeaseOwner {
+    return std::exchange(current_lease_owner, owner);
+}
+
+class LeaseOwnerScope {
+public:
+    explicit LeaseOwnerScope(LeaseOwner owner) : prev_(exchange_lease_owner(owner)) {}
+    LeaseOwnerScope(const LeaseOwnerScope&) = delete;
+    auto operator=(const LeaseOwnerScope&) -> LeaseOwnerScope& = delete;
+    LeaseOwnerScope(LeaseOwnerScope&&) = delete;
+    auto operator=(LeaseOwnerScope&&) -> LeaseOwnerScope& = delete;
+    ~LeaseOwnerScope() {
+        (void)exchange_lease_owner(prev_);
+    }
+
+private:
+    LeaseOwner prev_;
+};
 
 inline auto pool_mutex() -> std::mutex& {
     static std::mutex mu;

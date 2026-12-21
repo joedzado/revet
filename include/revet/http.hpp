@@ -24,7 +24,10 @@ public:
     }
 
     void await_suspend(std::coroutine_handle<> h) {
-        auto work = [this, h] mutable -> void {
+        const web::detail::LeaseOwner owner = web::detail::lease_owner();
+        auto work = [this, h, owner] mutable -> void {
+            // The request's owner, through the work and the resumed handler.
+            const web::detail::LeaseOwnerScope scope(owner);
             try {
                 response_ = client_->execute(method_, url_, {}, "");
             } catch (...) {

@@ -2935,6 +2935,8 @@ inline void dispatch_async(std::shared_ptr<const Request> req, const AsyncHandle
         }
     };
     const UserRestore restore(std::move(scoped_user));
+    // The handler is its own lease owner; this thread gets its own back when the handler suspends.
+    const detail::LeaseOwnerScope lease_scope(detail::new_lease_owner());
     detail::run_async_handler(std::move(req), handler, std::move(from_pipeline))
         .start([done = std::move(done)](const Response& resp) -> void { done(resp); });
 }

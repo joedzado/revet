@@ -229,7 +229,10 @@ public:
     }
 
     void await_suspend(std::coroutine_handle<> h) {
-        detail::io_submit([this, h] mutable -> auto {
+        const detail::LeaseOwner owner = detail::lease_owner();
+        detail::io_submit([this, h, owner] mutable -> auto {
+            // The request's owner, through the work and the resumed handler.
+            const detail::LeaseOwnerScope scope(owner);
             try {
                 if constexpr (std::is_void_v<R>) {
                     fn_();

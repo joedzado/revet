@@ -99,16 +99,16 @@ public:
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
 
-    // Thread-reentrant acquire: reuses a connection already leased by this thread from this pool
+    // Request-reentrant acquire: reuses a connection already leased by this request from this pool
     // to prevent pool self-deadlocks when helpers open nested handles. Leases live in the Pool
     // (not thread_local) so Handles destroyed on another thread after coroutine resume release cleanly.
     PGconn* acquire() {
-        const auto me = std::this_thread::get_id();
+        const auto owner = web::detail::lease_owner();
         PGconn* c = nullptr;
         {
             std::unique_lock lock(mu_);
             for (auto& lease : active_) {
-                if (lease.tid == me) {
+                if (lease.owner == owner) {
                     ++lease.depth;
                     return lease.conn;
                 }
@@ -116,7 +116,7 @@ public:
             cv_.wait(lock, [&] { return !conns_.empty(); });
             c = conns_.back();
             conns_.pop_back();
-            active_.push_back({.conn = c, .tid = me, .depth = 1});
+            active_.push_back({.conn = c, .owner = owner, .depth = 1});
         }
         // A reset at release can fail while the server is down, so try again here.
         if (PQstatus(c) != CONNECTION_OK) {
@@ -152,7 +152,7 @@ public:
 private:
     struct ActiveLease {
         PGconn* conn = nullptr;
-        std::thread::id tid{};
+        web::detail::LeaseOwner owner{};
         int depth = 0;
     };
     // Decrements lease depth for `c`; returns true if this was the final lease and `c` should be returned.

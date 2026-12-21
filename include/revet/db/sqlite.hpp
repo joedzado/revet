@@ -253,7 +253,7 @@ private:
 };
 
 // One connection's prepared statements, keyed by SQL text, least recently used evicted.
-// A connection serves one thread at a time, so there is no locking.
+// A connection serves one request at a time, so there is no locking.
 //
 // Everything lives in two arrays: `slots_` holds each statement with its text and its links in the
 // order of use, and `index_` maps a text's hash to its slot. A lookup reads one index cell and one
@@ -548,7 +548,7 @@ public:
         // A throw below closes the connections opened so far (all_ owns them).
         for (int i = 0; i < size; ++i) {
             sqlite3* c = nullptr;
-            // NOMUTEX: a pooled connection is leased to one thread at a time, so SQLite's per-call
+            // NOMUTEX: a pooled connection is used by one request at a time, so SQLite's per-call
             // connection mutex (stock THREADSAFE=1) is pure cost: a lock per sqlite3_column_* call.
             // Connections an app opens itself keep SQLite's default.
             // NOLINTNEXTLINE(*-signed-bitwise): SQLite's open flags are int
@@ -608,7 +608,7 @@ public:
     Pool(const Pool&) = delete;
     auto operator=(const Pool&) -> Pool& = delete;
 
-    // Thread-reentrant acquire: if the current thread already holds a connection from this
+    // Request-reentrant acquire: if the current request already holds a connection from this
     // pool, reuse it instead of blocking on a second slot (prevents pool self-deadlocks when
     // helper functions acquire a handle while the caller still holds one). Leases live in the
     // Pool (not thread_local) so Handles destroyed on another thread after coroutine resume
@@ -618,10 +618,10 @@ public:
     }
     // As acquire(), with the connection's statement cache; release with release(conn->db).
     auto acquire_conn() -> detail::Conn* {
-        const auto me = std::this_thread::get_id();
+        const auto owner = web::detail::lease_owner();
         std::unique_lock lock(mu_);
         for (auto& lease : active_) {
-            if (lease.tid == me) {
+            if (lease.owner == owner) {
                 ++lease.depth;
                 return lease.conn;
             }
@@ -629,7 +629,7 @@ public:
         cv_.wait(lock, [&] -> bool { return !idle_.empty(); });
         auto* const c = idle_.back();
         idle_.pop_back();
-        active_.push_back({.conn = c, .tid = me, .depth = 1});
+        active_.push_back({.conn = c, .owner = owner, .depth = 1});
         return c;
     }
     void release(sqlite3* c) {
@@ -665,10 +665,10 @@ public:
         cv_.notify_one();
     }
     void acquire_write() {
-        const auto me = std::this_thread::get_id();
+        const auto owner = web::detail::lease_owner();
         std::unique_lock lock(write_mu_);
-        write_cv_.wait(lock, [&] -> bool { return write_depth_ == 0 || write_owner_ == me; });
-        write_owner_ = me;
+        write_cv_.wait(lock, [&] -> bool { return write_depth_ == 0 || write_owner_ == owner; });
+        write_owner_ = owner;
         ++write_depth_;
     }
     void release_write() noexcept {
@@ -676,7 +676,7 @@ public:
         {
             const std::scoped_lock lock(write_mu_);
             if (write_depth_ > 0 && --write_depth_ == 0) {
-                write_owner_ = std::thread::id{};
+                write_owner_ = 0;
                 woke = true;
             }
         }
@@ -688,7 +688,7 @@ public:
 private:
     struct ActiveLease {
         detail::Conn* conn = nullptr;
-        std::thread::id tid{};
+        web::detail::LeaseOwner owner{};
         int depth = 0;
     };
 
@@ -699,7 +699,7 @@ private:
     std::condition_variable cv_;
     std::mutex write_mu_;
     std::condition_variable write_cv_;
-    std::thread::id write_owner_{};
+    web::detail::LeaseOwner write_owner_{}; // 0 means no holder
     int write_depth_ = 0;
 };
 
