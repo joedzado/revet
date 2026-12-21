@@ -11,10 +11,10 @@ namespace revet::codegen {
 namespace {
 
 // `[[revet::model]] struct Name { ... };` or `struct [[revet::model]] Name { ... };`
-// Captures: 1 = name, 2 = body.
+// Capture 1 = name. The match ends at the opening brace; body_at() reads the rest.
 constexpr auto find_models = ctre::search_all<
     R"RE((?:\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]\s*struct|struct\s*\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]))RE"
-    R"RE(\s+(\w+)\s*\{([^}]*)\}\s*;)RE">;
+    R"RE(\s+(\w+)\s*\{)RE">;
 
 struct Field {
     std::string type;
@@ -27,36 +27,141 @@ struct Model {
     std::vector<Field> fields;
 };
 
-// Strips a trailing `= ...` initializer from a single-line statement.
-auto drop_initializer(const std::string& line) -> std::string {
-    const size_t eq = line.find('=');
-    if (eq == std::string::npos) {
-        return line;
+// The position just past the string or character literal that opens at `at`.
+auto skip_literal(std::string_view text, size_t at) -> size_t {
+    const char quote = text.at(at++);
+    while (at < text.size() && text.at(at) != quote) {
+        at += text.at(at) == '\\' ? 2 : 1;
     }
-    if (line.find('\n', eq) != std::string::npos) {
-        return line;
-    }
-    const size_t last = eq == 0 ? std::string::npos : line.find_last_not_of(" \t\n\r", eq - 1);
-    return line.substr(0, last == std::string::npos ? 0 : last + 1);
+    return std::min(at + 1, text.size());
 }
 
-auto parse_fields(const std::string& body) -> std::vector<Field> {
-    // One statement per ';'. Functions and nested braces are not fields.
-    auto field_of = [](auto piece) -> std::optional<Field> {
-        std::string line = strip(std::string_view(piece));
-        if (line.empty() || line.contains('(') || line.contains('{')) {
-            return std::nullopt;
+// Whether a quote at `at` opens a literal; in 1'000 it separates digits.
+auto opens_literal(std::string_view text, size_t at) -> bool {
+    return text.at(at) == '"' ||
+           (text.at(at) == '\'' && (at == 0 || std::isalnum(static_cast<unsigned char>(text.at(at - 1))) == 0));
+}
+
+// The source with every comment replaced by a space.
+auto strip_comments(std::string_view text) -> std::string {
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        const std::string_view rest = text.substr(i);
+        if (rest.starts_with("//")) {
+            i = std::min(text.find('\n', i), text.size());
+            out += ' ';
+        } else if (rest.starts_with("/*")) {
+            const size_t close = text.find("*/", i + 2);
+            i = close == std::string_view::npos ? text.size() : close + 2;
+            out += ' ';
+        } else {
+            const size_t next = opens_literal(text, i) ? skip_literal(text, i) : i + 1;
+            out += text.substr(i, next - i);
+            i = next;
         }
-        line = strip(drop_initializer(line));
-        if (const auto m = ctre::match<R"RE(([\w:<>,\s]+?)\s+(\w+))RE">(line)) {
-            return Field{.type = collapse_ws(strip(m.get<1>().to_view())), .name = m.get<2>().to_string()};
+    }
+    return out;
+}
+
+// The text from `open` (just past a '{') to its matching '}'.
+auto body_at(std::string_view text, size_t open, const std::string& model) -> std::string_view {
+    int depth = 1;
+    size_t i = open;
+    while (i < text.size()) {
+        const char c = text.at(i);
+        if (opens_literal(text, i)) {
+            i = skip_literal(text, i);
+            continue;
         }
-        return std::nullopt;
+        depth += c == '{' ? 1 : 0;
+        depth -= c == '}' ? 1 : 0;
+        if (depth == 0) {
+            return text.substr(open, i - open);
+        }
+        ++i;
+    }
+    throw GenError(cat("models: ", model, ": no closing brace"));
+}
+
+// One member declaration, up to its initializer or function body.
+struct Member {
+    std::string head;
+    bool function = false; // a '(' comes before any initializer
+};
+
+// Splits a struct body into its member declarations. A function body needs no ';' after it.
+auto members_of(std::string_view body) -> std::vector<Member> {
+    std::vector<Member> members;
+    Member current;
+    int depth = 0;
+    bool in_head = true;
+    const auto finish = [&] -> void {
+        current.head = collapse_ws(strip(current.head));
+        if (!current.head.empty()) {
+            members.push_back(std::move(current));
+        }
+        current = {};
+        in_head = true;
     };
-    return body | std::views::split(';') | std::views::transform(field_of) |
-           std::views::filter([](const std::optional<Field>& f) -> bool { return f.has_value(); }) |
-           std::views::transform([](const std::optional<Field>& f) -> Field { return *f; }) |
-           std::ranges::to<std::vector<Field>>();
+    size_t i = 0;
+    while (i < body.size()) {
+        const char c = body.at(i);
+        const size_t next = opens_literal(body, i) ? skip_literal(body, i) : i + 1;
+        if (depth == 0 && c == ';') {
+            finish();
+            i = next;
+            continue;
+        }
+        if (depth == 0 && c == '(' && in_head) {
+            current.function = true;
+        }
+        if (depth == 0 && (c == '=' || c == '{') && !current.function && !current.head.contains("operator")) {
+            in_head = false;
+        }
+        if (in_head) {
+            current.head += body.substr(i, next - i);
+        }
+        depth += c == '{' ? 1 : 0;
+        depth -= c == '}' ? 1 : 0;
+        if (depth == 0 && c == '}' && current.function) {
+            finish();
+        }
+        i = next;
+    }
+    finish();
+    return members;
+}
+
+// The fields, in order. A member that is neither a field nor something known to hold no data is an error:
+// leaving it out would shift every column after it.
+auto parse_fields(std::string_view body, const std::string& model) -> std::vector<Field> {
+    std::vector<Field> fields;
+    for (const Member& member : members_of(body)) {
+        std::string head = member.head;
+        while (head.starts_with("[[") && head.contains("]]")) {
+            head = strip(head.substr(head.find("]]") + 2));
+        }
+        if (member.function ||
+            ctre::search<R"RE(\b(?:static|using|typedef|friend|struct|class|enum|template)\b)RE">(head)) {
+            continue;
+        }
+        const auto m = ctre::match<R"RE(([\w:<>,\s]+?)\s+(\w+))RE">(head);
+        // A comma outside <...> declares two members at once.
+        const std::string type = m ? strip(m.get<1>().to_view()) : std::string{};
+        int angle = 0;
+        const bool two = std::ranges::any_of(type, [&](char c) -> bool {
+            angle += c == '<' ? 1 : 0;
+            angle -= c == '>' ? 1 : 0;
+            return c == ',' && angle == 0;
+        });
+        if (!m || two) {
+            throw GenError(cat("models: ", model, ": cannot read field '", head, "'"));
+        }
+        fields.push_back({.type = type, .name = m.get<2>().to_string()});
+    }
+    return fields;
 }
 
 // Namespace that encloses `pos`: a brace-depth walk over the prefix.
@@ -249,15 +354,17 @@ auto gen_json_models(const Ctx& ctx) -> int {
 
     std::vector<Model> models;
     for (const auto& f : sources) {
-        std::string content = read_text(f);
-        std::ranges::transform(
-            find_models(std::string_view(content)), std::back_inserter(models), [&](const auto& m) -> Model {
-                const std::string name = m.template get<1>().to_string();
-                const std::string ns = ns_at(content, offset_in(content, m.template get<0>().to_view()));
-                return {.src_file = f.filename().string(),
-                        .qualified = ns.empty() ? name : cat(ns, "::", name),
-                        .fields = parse_fields(m.template get<2>().to_string())};
-            });
+        const std::string content = strip_comments(read_text(f));
+        std::ranges::transform(find_models(std::string_view(content)), std::back_inserter(models),
+                               [&](const auto& m) -> Model {
+                                   const std::string name = m.template get<1>().to_string();
+                                   const std::string_view head = m.template get<0>().to_view();
+                                   const size_t at = offset_in(content, head);
+                                   const std::string ns = ns_at(content, at);
+                                   return {.src_file = f.filename().string(),
+                                           .qualified = ns.empty() ? name : cat(ns, "::", name),
+                                           .fields = parse_fields(body_at(content, at + head.size(), name), name)};
+                               });
     }
 
     Lines lines =

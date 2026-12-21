@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "../../models/create_user.hpp"
+#include "../../models/fields.hpp"
 #include "../../models/nested.hpp"
 #include "../../models/session.hpp"
 #include "../../models/user.hpp"
@@ -123,6 +124,66 @@ template<> inline std::string to_json<CreateUser>([[maybe_unused]] const CreateU
     return out;
 }
 
+// Fields — from fields.hpp
+template<> inline Fields from_json_value<Fields>([[maybe_unused]] Value& v) {
+    Fields out{};
+    out.id = static_cast<std::string>(v.at("id"));
+    out.name = static_cast<std::string>(v.at("name"));
+    out.count = static_cast<int>(v.at("count"));
+    out.label = static_cast<std::string>(v.at("label"));
+    out.on = static_cast<bool>(v.at("on"));
+    out.last = static_cast<int64_t>(v.at("last"));
+    return out;
+}
+
+template<> inline Fields from_json<Fields>([[maybe_unused]] Document& doc) {
+    auto root = doc.root();
+    return from_json_value<Fields>(root);
+}
+
+template<> inline Fields from_row<Fields>([[maybe_unused]] const std::vector<std::string>& r) {
+    Fields out{};
+    out.id = r[0];
+    out.name = r[1];
+    out.count = static_cast<int>(std::stol(r[2]));
+    out.label = r[3];
+    out.on = (r[4] == "1" || r[4] == "true" || r[4] == "t");
+    out.last = static_cast<int64_t>(std::stoll(r[5]));
+    return out;
+}
+
+template<> struct from_columns<Fields> {
+    template<typename C> Fields operator()([[maybe_unused]] const C& c) const {
+        detail::need_columns(c, 6, "Fields");
+        Fields out{};
+        out.id = std::string(c.text(0));
+        out.name = std::string(c.text(1));
+        out.count = static_cast<int>(detail::col_long(c, 2));
+        out.label = std::string(c.text(3));
+        out.on = detail::col_bool(c, 4);
+        out.last = static_cast<int64_t>(detail::col_llong(c, 5));
+        return out;
+    }
+};
+
+template<> inline std::string to_json<Fields>([[maybe_unused]] const Fields& val) {
+    std::string out = "{";
+    out += "\"id\":";
+    revet::json::append_quoted(out, val.id);
+    out += ",\"name\":";
+    revet::json::append_quoted(out, val.name);
+    out += ",\"count\":";
+    revet::json::detail::append_int(out, val.count);
+    out += ",\"label\":";
+    revet::json::append_quoted(out, val.label);
+    out += ",\"on\":";
+    out += (val.on) ? "true" : "false";
+    out += ",\"last\":";
+    revet::json::detail::append_int(out, val.last);
+    out += "}";
+    return out;
+}
+
 // shop::catalog::Item — from nested.hpp
 template<> inline shop::catalog::Item from_json_value<shop::catalog::Item>([[maybe_unused]] Value& v) {
     shop::catalog::Item out{};
@@ -130,6 +191,7 @@ template<> inline shop::catalog::Item from_json_value<shop::catalog::Item>([[may
     out.title = static_cast<std::string>(v.at("title"));
     out.price = ([&]() -> std::optional<double> { revet::json::Value _f; return (v.try_at("price", _f) && !_f.is_null()) ? std::optional<double>(static_cast<double>(_f)) : std::nullopt; })();
     out.tags = (v.at("tags")).operator std::vector<std::string>();
+    out.active = static_cast<bool>(v.at("active"));
     return out;
 }
 
@@ -144,17 +206,19 @@ template<> inline shop::catalog::Item from_row<shop::catalog::Item>([[maybe_unus
     out.title = r[1];
     out.price = (r[2].empty() ? std::optional<double>{} : std::optional<double>(std::stod(r[2])));
     out.tags = std::vector<std::string>{};
+    out.active = (r[4] == "1" || r[4] == "true" || r[4] == "t");
     return out;
 }
 
 template<> struct from_columns<shop::catalog::Item> {
     template<typename C> shop::catalog::Item operator()([[maybe_unused]] const C& c) const {
-        detail::need_columns(c, 3, "shop::catalog::Item");
+        detail::need_columns(c, 5, "shop::catalog::Item");
         shop::catalog::Item out{};
         out.id = static_cast<int64_t>(detail::col_llong(c, 0));
         out.title = std::string(c.text(1));
         out.price = (c.empty(2) ? std::optional<double>{} : std::optional<double>(detail::col_double(c, 2)));
         out.tags = std::vector<std::string>{};
+        out.active = detail::col_bool(c, 4);
         return out;
     }
 };
@@ -182,6 +246,8 @@ template<> inline std::string to_json<shop::catalog::Item>([[maybe_unused]] cons
         }
     }
     out += "]";
+    out += ",\"active\":";
+    out += (val.active) ? "true" : "false";
     out += "}";
     return out;
 }
