@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <ctre.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -111,6 +112,7 @@ auto server_running() -> bool {
 
 // Ctrl-C while the terminal is cooked (during a build) or a kill: take the server down too.
 extern "C" void on_signal(int sig) {
+    signal_running_children(sig);
     const pid_t pid = server().pid;
     if (pid > 0) {
         if (server().own_group) {
@@ -134,6 +136,13 @@ void write_pid(pid_t pid) {
 class Watcher {
 public:
     Watcher() {
+        // Uploads are the app's data, not its source. These are the generator's default place and the ones set in
+        // revet.toml's [uploads.*].
+        data_dirs_.insert(fs::path(".") / "app" / "uploads");
+        const std::string toml = read_file("revet.toml").value_or("");
+        for (const auto m : ctre::search_all<R"RE((?:incoming|validated)\s*=\s*"([^"\n]+)")RE">(toml)) {
+            data_dirs_.insert(fs::path(".") / fs::path(m.get<1>().to_string()).lexically_normal());
+        }
         scan(true);
     }
 
@@ -156,14 +165,15 @@ public:
 
 private:
     // Dot entries (.git, .cache), build output, samply profiles and SQLite files.
-    static auto skipped(const fs::directory_entry& e) -> bool {
+    [[nodiscard]] auto skipped(const fs::directory_entry& e) const -> bool {
         std::error_code ec;
         const std::string name = e.path().filename().string();
         if (is_hidden(e)) {
             return true;
         }
         if (e.is_directory(ec)) {
-            return name == "build" || name == "profiles" || e.path() == fs::path(".") / "data";
+            return name == "build" || name == "profiles" || e.path() == fs::path(".") / "data" ||
+                   data_dirs_.contains(e.path());
         }
         // Database files change on every write; a rebuild per write would loop.
         const std::string ext = e.path().extension().string();
@@ -174,7 +184,7 @@ private:
         std::error_code ec;
         std::vector<std::string> changed;
         std::set<std::string> seen;
-        for (const auto& p : files_under(".", skipped)) {
+        for (const auto& p : files_under(".", [this](const fs::directory_entry& e) -> bool { return skipped(e); })) {
             const auto t = fs::last_write_time(p, ec);
             if (ec) {
                 continue;
@@ -205,6 +215,7 @@ private:
         }
     }
 
+    std::set<fs::path> data_dirs_; // set before the thread starts
     std::map<std::string, fs::file_time_type> mtimes_; // touched only by the scanning thread
     std::mutex mu_;
     std::set<std::string> pending_;

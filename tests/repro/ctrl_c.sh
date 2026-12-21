@@ -1,5 +1,5 @@
 #!/bin/bash
-# Known bug: Ctrl-C during `revet build` leaves the build running. Prints "BUG:" while it exists.
+# Ctrl-C during `revet build` stops the build tool too. Exits 1 and prints "BUG:" when it does not.
 #   ctrl_c.sh <revet> <framework> <scratch dir>
 set -um # job control: the command below gets its own process group, as in a terminal
 REVET=$1 WORK=$3

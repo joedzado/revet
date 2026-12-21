@@ -1,11 +1,13 @@
 // Output, processes, files, hashes and framework location.
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
 #include <csignal>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -238,6 +240,81 @@ auto wait_child(pid_t pid) -> int {
     return -1;
 }
 
+namespace {
+// Children of run(), each the leader of its own process group so that a timeout can kill all of it. Ctrl-C reaches
+// only the terminal's group, so it is passed on to these.
+constinit std::array<std::atomic<pid_t>, 64> running_children{}; // NOLINT(*-avoid-non-const-global-variables)
+
+extern "C" void on_stop_signal(int sig) {
+    signal_running_children(sig);
+    // Then die of it as if it had not been handled. It is delivered when this handler returns.
+    (void)std::signal(sig, SIG_DFL);
+    (void)std::raise(sig);
+}
+
+// Leaves alone a signal that is ignored (a background job) or that the program handles itself (revet dev).
+void install_stop_handlers() {
+    static std::once_flag once;
+    std::call_once(once, [] -> void {
+        for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            struct sigaction now {};
+            if (sigaction(sig, nullptr, &now) == 0 && now.sa_handler == SIG_DFL) {
+                struct sigaction sa {};
+                sa.sa_handler = on_stop_signal;
+                sigemptyset(&sa.sa_mask);
+                sigaction(sig, &sa, nullptr);
+            }
+        }
+    });
+}
+
+// Holds back the stop signals on this thread, so that none arrives between starting a child and listing it.
+class HoldStopSignals {
+public:
+    HoldStopSignals() {
+        sigset_t stop{};
+        sigemptyset(&stop);
+        for (const int sig : {SIGINT, SIGTERM, SIGHUP}) {
+            sigaddset(&stop, sig);
+        }
+        pthread_sigmask(SIG_BLOCK, &stop, &old_);
+    }
+    ~HoldStopSignals() {
+        pthread_sigmask(SIG_SETMASK, &old_, nullptr);
+    }
+    HoldStopSignals(const HoldStopSignals&) = delete;
+    auto operator=(const HoldStopSignals&) -> HoldStopSignals& = delete;
+    HoldStopSignals(HoldStopSignals&&) = delete;
+    auto operator=(HoldStopSignals&&) -> HoldStopSignals& = delete;
+
+private:
+    sigset_t old_{};
+};
+
+void list_child(pid_t pid) {
+    for (auto& slot : running_children) {
+        if (pid_t none = 0; slot.compare_exchange_strong(none, pid)) {
+            return;
+        }
+    }
+}
+void unlist_child(pid_t pid) {
+    for (auto& slot : running_children) {
+        if (pid_t mine = pid; slot.compare_exchange_strong(mine, 0)) {
+            return;
+        }
+    }
+}
+} // namespace
+
+void signal_running_children(int sig) noexcept {
+    for (const auto& slot : running_children) {
+        if (const pid_t pid = slot.load(); pid > 0) {
+            kill(-pid, sig);
+        }
+    }
+}
+
 auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_s,
          const std::stop_token& stop) -> Result {
     Result r;
@@ -247,7 +324,15 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
     opts.out = Io::Pipe;
     opts.err = Io::Pipe;
     opts.new_session = true;
-    const Child c = spawn(argv, opts);
+    install_stop_handlers();
+    Child c;
+    {
+        const HoldStopSignals hold;
+        c = spawn(argv, opts);
+        if (c.pid > 0) {
+            list_child(c.pid);
+        }
+    }
     if (c.pid < 0) {
         r.started = false;
         r.rc = -1;
@@ -311,6 +396,7 @@ auto run(const std::vector<std::string>& argv, const fs::path& cwd, int timeout_
     std::ranges::for_each(fds | std::views::filter([](const pollfd& f) -> bool { return f.fd >= 0; }),
                           [](const pollfd& f) -> void { close(f.fd); });
     r.rc = wait_child(c.pid);
+    unlist_child(c.pid);
     if (timed_out) {
         r.rc = -1;
     }

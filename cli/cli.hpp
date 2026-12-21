@@ -71,6 +71,8 @@ struct Result {
 // A stop request on `stop` kills the child, like a timeout.
 auto run(const std::vector<std::string>& argv, const fs::path& cwd = {}, int timeout_s = 0,
          const std::stop_token& stop = {}) -> Result;
+// Passes `sig` to every child run() has going. Async-signal-safe, for a handler that replaces run()'s own.
+void signal_running_children(int sig) noexcept;
 // Runs with the terminal attached; returns the exit status (-1 if it could not start).
 auto run_inherit(const std::vector<std::string>& argv, const fs::path& cwd = {}) -> int;
 // Starts the dev server in its own session, copying its stderr to log_path and the terminal.

@@ -83,6 +83,10 @@ auto gen_resources(const Ctx& ctx) -> int {
         const auto& [name, rnode] = item;
         Resource r;
         r.name = name;
+        if (!is_ident(name)) {
+            throw GenError("gen_resources: resource '" + name + "': the name becomes a C++ function, so it must be " +
+                           "letters, digits and _ and not a C++ keyword");
+        }
         const Node* type = rnode->find("type");
         r.type = (type != nullptr) ? py_str(*type) : "sqlite";
         if (const Node* p = rnode->find("path")) {
@@ -186,13 +190,13 @@ auto gen_resources(const Ctx& ctx) -> int {
     std::ranges::transform(resources, std::back_inserter(lines), [&](const Resource& r) -> std::string {
         if (r.per_user) {
             return subst(user_pools_fn_t, {{"name", r.name},
-                                           {"path", escape_quotes(r.path)},
+                                           {"path", escape_str(r.path)},
                                            {"pool", std::to_string(r.pool)},
                                            {"max_open_pools", std::to_string(r.max_open_pools)}}) +
                    "\n";
         }
         return subst(pool_fn_t,
-                     {{"ns", ns_for(r.type)}, {"name", r.name}, {"path", r.path}, {"pool", std::to_string(r.pool)}}) +
+                     {{"ns", ns_for(r.type)}, {"name", r.name}, {"path", escape_str(r.path)}, {"pool", std::to_string(r.pool)}}) +
                "\n";
     });
     lines.emplace_back("} // namespace _pools");
@@ -243,6 +247,10 @@ auto gen_uploads(const Ctx& ctx) -> int {
     };
     auto dirs = items_of(*table_or_empty(data, "uploads")) | std::views::transform([](const Pair& item) -> Bucket {
                     const auto& [name, d] = item;
+                    if (!is_ident(name)) {
+                        throw GenError("gen_uploads: upload '" + name + "': the name becomes a C++ namespace, so it " +
+                                       "must be letters, digits and _ and not a C++ keyword");
+                    }
                     const Node* inc = d->find("incoming");
                     const Node* val = d->find("validated");
                     return {.name = name,
@@ -277,7 +285,7 @@ auto gen_uploads(const Ctx& ctx) -> int {
     lines.emplace_back("");
     // Each namespace is followed by a blank line.
     std::ranges::transform(dirs, std::back_inserter(lines), [&](const Bucket& b) -> std::string {
-        return subst(ns_t, {{"name", b.name}, {"incoming", b.incoming}, {"validated", b.validated}}) + "\n";
+        return subst(ns_t, {{"name", b.name}, {"incoming", escape_str(b.incoming)}, {"validated", escape_str(b.validated)}}) + "\n";
     });
     lines.emplace_back("} // namespace uploads");
     lines.emplace_back("");

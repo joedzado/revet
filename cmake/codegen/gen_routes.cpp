@@ -50,25 +50,13 @@ auto route_and_ns(const fs::path& rel) -> std::pair<std::string, std::string> {
                              }) |
                              std::ranges::to<Lines>();
     const auto ns_parts = parts | std::views::transform([&](const std::string& part) -> std::string {
-                              if (auto p = param(part)) {
-                                  return "_" + *p + "_";
-                              }
-                              // Dots and other non-ident chars show up in real paths
-                              // (/.well-known/assetlinks.json); C++ namespaces cannot hold them.
-                              std::string ns = part;
-                              std::ranges::transform(ns, ns.begin(), [](char c) -> char {
-                                  return (std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_') ? c : '_';
-                              });
-                              return ns;
+                              const auto p = param(part);
+                              return p ? "_" + *p + "_" : part;
                           }) |
                           std::ranges::to<Lines>();
     const std::string route = "/" + join(route_parts, "/");
-    std::string ns = join(ns_parts, "_");
-    std::ranges::replace(ns, '-', '_');
-    if (ns.empty()) {
-        ns = "index";
-    }
-    return {route, ns};
+    // Real paths hold more than a C++ name can: /.well-known/assetlinks.json, /register, /404.
+    return {route, ns_parts.empty() ? "index" : to_ident(join(ns_parts, "_"))};
 }
 
 auto scan_model_names(const fs::path& models_dir) -> std::set<std::string> {
@@ -362,14 +350,25 @@ auto gen_routes(const Ctx& ctx) -> int {
                std::ranges::to<Lines>();
     };
     auto url_entry = [&](const Entry& e) -> std::string {
-        const Lines params = captures<R"RE(:(\w+))RE">(e.route);
+        // A parameter is a whole path segment, ":" and a name that may hold characters C++ does not take.
+        Lines params;
+        Lines segments;
+        for (const auto seg : std::views::split(std::string_view(e.route).substr(1), '/')) {
+            const std::string_view s(seg);
+            if (s.starts_with(':')) {
+                params.push_back(to_ident(s.substr(1)));
+                segments.emplace_back("{}");
+            } else {
+                segments.emplace_back(s);
+            }
+        }
         if (params.empty()) {
-            return subst(url_static_t, {{"ns", e.ns}, {"route", e.route}});
+            return subst(url_static_t, {{"ns", e.ns}, {"route", escape_str(e.route)}});
         }
         // Args are url-encoded with sanitize::url_encode when building a URL.
         return subst(url_param_t, {{"ns", e.ns},
                                    {"param_args", join(prefixed(params, "std::string_view "), ", ")},
-                                   {"fmt_route", replace_all<R"RE(:\w+)RE">(e.route, "{}")},
+                                   {"fmt_route", escape_str("/" + join(segments, "/"))},
                                    {"args_list", join(prefixed(params, "sanitize::url_encode(", ")"), ", ")}});
     };
     auto hpp_url_entries = entries | std::views::transform(url_entry) | std::ranges::to<Lines>();

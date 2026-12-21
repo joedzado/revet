@@ -1,4 +1,4 @@
-// A known `revet dev` bug. The watcher is private to dev.cpp, so this program compiles that file into itself.
+// A `revet dev` bug. The watcher is private to dev.cpp, so this program compiles that file into itself.
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <fstream>
@@ -6,7 +6,7 @@
 
 #include "../cli/dev.cpp" // NOLINT(bugprone-suspicious-include)
 
-TEST_CASE("dev: an upload does not count as a source change", "[repro][!shouldfail]") {
+TEST_CASE("dev: an upload does not count as a source change", "[repro]") {
     auto dir = (std::filesystem::temp_directory_path() / "revet_repro_dev_XXXXXX").string();
     REQUIRE(::mkdtemp(dir.data()) != nullptr);
     const auto home = std::filesystem::current_path();

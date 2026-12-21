@@ -1,0 +1,4 @@
+name = "x"
+
+[resources.my-db]
+type = "sqlite"

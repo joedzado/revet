@@ -78,6 +78,10 @@ auto split_args(std::string_view s) -> Lines;
 auto escape_str(std::string_view s) -> std::string;
 // Escapes only backslash and double quote.
 auto escape_quotes(std::string_view s) -> std::string;
+// True when `s` can name something in C++: letters, digits and _, no leading digit, not a keyword.
+auto is_ident(std::string_view s) -> bool;
+// The nearest such name: other characters become _, a leading digit gets one before it, a keyword one after it.
+auto to_ident(std::string_view s) -> std::string;
 // Collapses runs of whitespace to one space.
 auto collapse_ws(std::string_view s) -> std::string;
 // Counts newlines before `end`.

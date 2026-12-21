@@ -1,5 +1,5 @@
 #!/bin/bash
-# Known bugs in the generated urls:: helpers. Prints "BUG:" while it exists.
+# The generated urls:: helpers compile and give the right address. Exits 1 and prints "BUG:" when not.
 #   route_names.sh <codegen tool> <framework> <scratch dir> <c++ compiler> hyphen|keyword
 set -u
 TOOL=$1 FRAMEWORK=$2 WORK=$3 CXX=$4 CASE=$5

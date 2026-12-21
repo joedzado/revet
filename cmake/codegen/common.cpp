@@ -1,6 +1,7 @@
 #include "common.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <fstream>
 #include <ranges>
@@ -251,6 +252,42 @@ auto escape_quotes(std::string_view s) -> std::string {
         }
     }
     return out;
+}
+
+namespace {
+auto is_keyword(std::string_view s) -> bool {
+    static constexpr auto k_keywords = std::to_array<std::string_view>(
+        {"alignas",      "alignof",     "and",           "and_eq",    "asm",       "auto",         "bitand",
+         "bitor",        "bool",        "break",         "case",      "catch",     "char",         "char16_t",
+         "char32_t",     "char8_t",     "class",         "co_await",  "co_return", "co_yield",     "compl",
+         "concept",      "const",       "const_cast",    "consteval", "constexpr", "constinit",    "continue",
+         "contract_assert", "decltype", "default",       "delete",    "do",        "double",       "dynamic_cast",
+         "else",         "enum",        "explicit",      "export",    "extern",    "false",        "float",
+         "for",          "friend",      "goto",          "if",        "inline",    "int",          "long",
+         "mutable",      "namespace",   "new",           "noexcept",  "not",       "not_eq",       "nullptr",
+         "operator",     "or",          "or_eq",         "private",   "protected", "public",       "register",
+         "reinterpret_cast", "requires", "return",       "short",     "signed",    "sizeof",       "static",
+         "static_assert", "static_cast", "struct",       "switch",    "template",  "this",         "thread_local",
+         "throw",        "true",        "try",           "typedef",   "typeid",    "typename",     "union",
+         "unsigned",     "using",       "virtual",       "void",      "volatile",  "wchar_t",      "while",
+         "xor",          "xor_eq"});
+    return std::ranges::contains(k_keywords, s);
+}
+} // namespace
+
+auto to_ident(std::string_view s) -> std::string {
+    std::string out(s);
+    std::ranges::transform(out, out.begin(), [](char c) -> char {
+        return std::isalnum(static_cast<unsigned char>(c)) != 0 ? c : '_';
+    });
+    if (out.empty() || std::isdigit(static_cast<unsigned char>(out.front())) != 0) {
+        out.insert(out.begin(), '_');
+    }
+    return is_keyword(out) ? out + "_" : out;
+}
+
+auto is_ident(std::string_view s) -> bool {
+    return !s.empty() && to_ident(s) == s;
 }
 
 auto collapse_ws(std::string_view s) -> std::string {

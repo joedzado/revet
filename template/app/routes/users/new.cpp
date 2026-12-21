@@ -49,7 +49,9 @@ auto render_page(const web::Request& req, const UserNewForm& form) -> web::Respo
 }
 
 auto render_get(const web::Request& req) -> web::Response {
-    return render_page(req, {});
+    UserNewForm form;
+    forms::populate(form, {}); // sets the field names
+    return render_page(req, form);
 }
 
 // revet keeps req alive until the handler finishes.
