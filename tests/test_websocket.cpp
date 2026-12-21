@@ -1080,3 +1080,74 @@ TEST_CASE("an empty compressed message keeps the peer's deflate stream in step")
         ::close(client_fd);
     }
 }
+
+namespace {
+// Bytes in which a mask applied at the wrong offset, or a chunk out of place, shows.
+auto varied_bytes(size_t n) -> std::string {
+    std::string out(n, '\0');
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = static_cast<char>(((i * 31) + (i / 256)) & 0xFFU);
+    }
+    return out;
+}
+constexpr std::string_view k_key("\x11\x22\x33\x44", 4);
+} // namespace
+
+TEST_CASE("Conn::recv returns a large message unchanged, whole or in fragments") {
+    const std::string bytes = varied_bytes(300'000);
+    const std::string_view all(bytes);
+    const std::vector<std::string> wires = {
+        client_frame(0x82, all, k_key),
+        client_frame(0x02, all.substr(0, 70'001), k_key) + client_frame(0x00, all.substr(70'001, 150'003), k_key) +
+            client_frame(0x80, all.substr(220'004), k_key),
+    };
+    for (const auto& wire : wires) {
+        auto [server_fd, client_fd] = make_socketpair();
+        const auto conn = web::ws::Conn::make(server_fd);
+        const std::jthread peer([fd = client_fd, &wire] -> void {
+            for (std::string_view rest = wire; !rest.empty();) {
+                const ssize_t n = ::send(fd, rest.data(), rest.size(), 0);
+                if (n <= 0) {
+                    return;
+                }
+                rest.remove_prefix(static_cast<size_t>(n));
+            }
+        });
+        const auto msg = conn->recv();
+        REQUIRE((msg.has_value() && msg->data == bytes)); // not expanded: the bytes are not text
+        ::close(client_fd);
+    }
+}
+
+TEST_CASE("Conn::recv takes final deflate blocks, keeps the window across them, and limits their number") {
+    const std::string hello("\xf3\x48\xcd\xc9\xc9\x07\x00", 7); // RFC 7692 §7.2.3.4: "Hello", final block
+    const auto repeated = [&](int n) -> std::string {
+        std::string out;
+        for (int i = 0; i < n; ++i) {
+            out += hello;
+        }
+        return out + '\0';
+    };
+    auto [server_fd, client_fd] = make_socketpair();
+    const auto conn = web::ws::Conn::make(server_fd);
+    conn->set_deflate(web::ws::negotiate_deflate("permessage-deflate"));
+
+    send_raw(client_fd, client_frame(0xC1, repeated(1)));
+    REQUIRE(conn->recv().value().data == "Hello");
+    // RFC 7692 §7.2.3.2: "Hello" again, as a reference into the message before.
+    send_raw(client_fd, client_frame(0xC1, std::string("\xf2\x00\x11\x00\x00", 5)));
+    REQUIRE(conn->recv().value().data == "Hello");
+    // Without the closing 00: the message ends with its final block.
+    send_raw(client_fd, client_frame(0xC1, hello));
+    REQUIRE(conn->recv().value().data == "Hello");
+
+    std::string sixteen;
+    for (int i = 0; i < 16; ++i) {
+        sixteen += "Hello";
+    }
+    send_raw(client_fd, client_frame(0xC1, repeated(16)));
+    REQUIRE(conn->recv().value().data == sixteen);
+    send_raw(client_fd, client_frame(0xC1, repeated(17)));
+    REQUIRE_THROWS_AS(conn->recv(), web::ws::Error);
+    ::close(client_fd);
+}

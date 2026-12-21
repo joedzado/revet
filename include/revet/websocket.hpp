@@ -8,11 +8,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <ranges>
 #include <sodium.h>
 #include <stdexcept>
@@ -44,6 +46,8 @@ inline constexpr int k_idle_timeout_ms = 30'000;                   // ping after
 inline constexpr int k_max_connections = 256;                      // process-wide cap on open sockets
 inline constexpr int k_send_timeout_ms = 5'000;                    // a stalled peer can't hold the write lock forever
 inline constexpr auto k_frame_deadline = std::chrono::seconds(10); // bounds a slow-drip frame, not just one recv
+inline constexpr int k_max_final_blocks = 16;                      // deflate streams in one compressed message
+inline constexpr size_t k_read_ahead = size_t{64} << 10;           // memory taken before a frame's bytes arrive
 inline constexpr size_t k_max_buffered = size_t{256} << 20;        // bytes held by in-flight messages, process-wide
 
 enum class Opcode : uint8_t {
@@ -437,13 +441,16 @@ public:
     // The slot is released when the connection's fd is closed, however many references outlive the handler.
     [[nodiscard]] static auto make(int fd, Slot slot,
                                    int idle_timeout_ms = k_idle_timeout_ms) -> std::shared_ptr<Conn> {
-        if (idle_timeout_ms > 0) {
-            timeval tv{.tv_sec = idle_timeout_ms / 1000, .tv_usec = (idle_timeout_ms % 1000) * 1000};
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        // Non-blocking, with the waits in wait_for(): a blocking send takes its time limit anew for every few bytes
+        // a slow peer accepts, and macOS ignores MSG_DONTWAIT when sending.
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
+        if (const int flags = ::fcntl(fd, F_GETFL, 0); flags >= 0) {
+            (void)::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
         }
+        // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
         timeval send_tv{.tv_sec = k_send_timeout_ms / 1000, .tv_usec = (k_send_timeout_ms % 1000) * 1000};
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &send_tv, sizeof(send_tv));
-        return std::shared_ptr<Conn>(new Conn(fd, std::move(slot)));
+        return std::shared_ptr<Conn>(new Conn(fd, std::move(slot), idle_timeout_ms));
     }
     ~Conn() {
         if (deflate_) {
@@ -545,13 +552,16 @@ public:
             msg.data += bytes;
         };
 
+        int final_blocks = 0;         // in this message
+        bool at_stream_start = false; // the last block was final and nothing has followed it
+
         // Runs compressed bytes through the inflater. Z_SYNC_FLUSH only at the end of a message.
         auto inflate_into = [&](std::string_view input, int flush) -> void {
             zin_.next_in = c_api::zlib_input(input);
             zin_.avail_in = static_cast<uInt>(input.size());
             std::array<unsigned char, 16384> out{};
             // Until inflate leaves room in the buffer, there may be more output.
-            for (bool more = true; more; more = zin_.avail_out == 0) {
+            for (bool more = true; more;) {
                 zin_.next_out = out.data();
                 zin_.avail_out = static_cast<uInt>(out.size());
                 const int rc = inflate(&zin_, flush);
@@ -559,15 +569,18 @@ public:
                     fail(CloseCode::InvalidData, "invalid permessage-deflate data");
                 }
                 absorb(c_api::chars(std::span<const unsigned char>(out)).substr(0, out.size() - zin_.avail_out));
+                more = zin_.avail_out == 0;
                 if (rc == Z_STREAM_END) {
-                    const uInt max_trailer = (flush == Z_SYNC_FLUSH) ? 4U : 0U;
-                    if (zin_.avail_in > max_trailer) {
-                        fail(CloseCode::InvalidData, "trailing data after deflate stream end");
+                    // RFC 7692 §7.2.3.4: a final block may be followed by more blocks. Each restart copies the
+                    // 32 KiB window for as little as 2 bytes of input, so their number is limited.
+                    if (++final_blocks > k_max_final_blocks) {
+                        fail(CloseCode::InvalidData, "too many final deflate blocks");
                     }
-                    if (inflateReset(&zin_) != Z_OK) {
-                        fail(CloseCode::InvalidData, "permessage-deflate reset failed");
-                    }
-                    break;
+                    restart_inflate();
+                    more = zin_.avail_in > 0;
+                    at_stream_start = !more;
+                } else {
+                    at_stream_start = false;
                 }
             }
         };
@@ -647,40 +660,43 @@ public:
             if (!compressed && head->len > 0) {
                 // Fast path: read directly into msg.data and unmask in place (zero intermediate copy).
                 const auto flen = static_cast<size_t>(head->len);
-                if (!held.reserve(flen)) {
-                    fail(CloseCode::TryAgainLater, "too many bytes buffered");
-                }
                 const size_t base = msg.data.size();
+                size_t done = 0;
                 bool ok = true;
-                // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
-                msg.data.resize_and_overwrite(base + flen, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
-                    size_t done = 0;
-                    if (inbuf_pos_ < inbuf_.size()) {
-                        const size_t avail = inbuf_.size() - inbuf_pos_;
-                        const size_t take = std::min(flen, avail);
-                        detail::unmask_copy(buf + base, inbuf_.data() + inbuf_pos_, take, head->mask, 0);
-                        inbuf_pos_ += take;
-                        if (inbuf_pos_ == inbuf_.size()) {
-                            inbuf_.clear();
-                            inbuf_pos_ = 0;
-                        }
-                        done = take;
+                // The length is only the peer's word, so memory is taken as the bytes arrive, doubling each round.
+                while (ok && done < flen) {
+                    const size_t end = done + std::min(flen - done, std::max(k_read_ahead, done));
+                    if (!held.reserve(end - done)) {
+                        fail(CloseCode::TryAgainLater, "too many bytes buffered");
                     }
-                    while (done < flen) {
-                        const size_t got = read_some(buf + base + done, flen - done, st);
-                        if (got == 0) {
-                            if (st == IoStatus::Timeout) {
-                                st = IoStatus::Closed;
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                    msg.data.resize_and_overwrite(base + end, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+                        if (inbuf_pos_ < inbuf_.size()) {
+                            const size_t take = std::min(end - done, inbuf_.size() - inbuf_pos_);
+                            detail::unmask_copy(buf + base + done, inbuf_.data() + inbuf_pos_, take, head->mask, done);
+                            inbuf_pos_ += take;
+                            if (inbuf_pos_ == inbuf_.size()) {
+                                inbuf_.clear();
+                                inbuf_pos_ = 0;
                             }
-                            ok = false;
-                            return base + done;
+                            done += take;
                         }
-                        detail::unmask_bytes(buf + base + done, got, head->mask, done);
-                        done += got;
-                    }
-                    return base + flen;
-                });
-                // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                        while (done < end) {
+                            const size_t got = read_some(buf + base + done, end - done, st);
+                            if (got == 0) {
+                                if (st == IoStatus::Timeout) {
+                                    st = IoStatus::Closed;
+                                }
+                                ok = false;
+                                break;
+                            }
+                            detail::unmask_bytes(buf + base + done, got, head->mask, done);
+                            done += got;
+                        }
+                        return base + done;
+                    });
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                }
                 if (!ok) {
                     open_ = false;
                     return std::nullopt;
@@ -719,7 +735,8 @@ public:
                 return std::nullopt;
             }
             if (head->fin) {
-                if (compressed) {
+                // After a final block with nothing behind it there is no block for these bytes to complete.
+                if (compressed && !at_stream_start) {
                     // RFC 7692 §7.2.2: the removed 00 00 FF FF is restored before the final flush.
                     inflate_into(std::string_view("\0\0\xff\xff", 4), Z_SYNC_FLUSH);
                 }
@@ -753,7 +770,8 @@ public:
     }
 
 private:
-    Conn(int fd, Slot slot) : fd_(fd), slot_(std::move(slot)) {}
+    Conn(int fd, Slot slot, int idle_timeout_ms)
+        : fd_(fd), idle_timeout_ms_(idle_timeout_ms > 0 ? idle_timeout_ms : -1), slot_(std::move(slot)) {}
 
     enum class IoStatus : std::uint8_t { Ok, Closed, Timeout };
 
@@ -816,8 +834,11 @@ private:
             if (r < 0 && errno == EINTR) {
                 continue;
             }
-            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && st == IoStatus::Ok) {
-                st = IoStatus::Timeout;
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (wait_for(POLLIN, idle_timeout_ms_)) {
+                    continue;
+                }
+                st = st == IoStatus::Ok ? IoStatus::Timeout : IoStatus::Closed;
                 return 0;
             }
             st = IoStatus::Closed;
@@ -909,6 +930,16 @@ private:
             return fail_mid_frame<Header>(st);
         }
         return h;
+    }
+
+    // Starts a new raw deflate stream, keeping the window: the sender may refer back across a final block.
+    void restart_inflate() {
+        std::array<unsigned char, 32768> window{};
+        uInt len = 0;
+        if (inflateGetDictionary(&zin_, window.data(), &len) != Z_OK || inflateReset(&zin_) != Z_OK ||
+            (len > 0 && inflateSetDictionary(&zin_, window.data(), len) != Z_OK)) {
+            fail(CloseCode::InvalidData, "permessage-deflate reset failed");
+        }
     }
 
     // Reads and unmasks a payload in pieces; on_bytes sees each piece before the rest of the frame arrives.
@@ -1012,57 +1043,67 @@ private:
                 hdr[hlen++] = static_cast<char>((static_cast<uint64_t>(n) >> shift) & 0xFF);
             }
         }
-        const size_t total = hlen + n;
-        size_t sent = 0;
-        while (sent < total) {
-            std::array<iovec, 2> iov{};
-            int cnt = 0;
-            if (sent < hlen) {
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-                iov[cnt++] = {.iov_base = const_cast<char*>(hdr.data() + sent), .iov_len = hlen - sent};
-                if (n > 0) {
-                    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-                    iov[cnt++] = {.iov_base = const_cast<char*>(payload.data()), .iov_len = n};
-                }
-            } else {
-                const size_t poff = sent - hlen;
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
-                iov[cnt++] = {.iov_base = const_cast<char*>(payload.data() + poff), .iov_len = n - poff};
-            }
-            const ssize_t r = ::writev(fd_, iov.data(), cnt);
-            if (r < 0 && errno == EINTR) {
-                continue;
-            }
-            if (r <= 0) {
-                open_ = false;
-                ::shutdown(fd_, SHUT_RDWR);
-                return false;
-            }
-            sent += static_cast<size_t>(r);
-        }
-        return true;
+        return write_all(std::string_view(hdr.data(), hlen), payload);
     }
 
     // Caller holds write_mu_.
-    auto send_all(const std::string& bytes) -> bool {
-        size_t sent = 0;
-        while (sent < bytes.size()) {
-            const ssize_t r = ::send(fd_, std::string_view(bytes).substr(sent).data(), bytes.size() - sent, 0);
+    auto send_all(std::string_view bytes) -> bool {
+        return write_all(bytes, {});
+    }
+
+    // Caller holds write_mu_. The whole write shares one time limit: SO_SNDTIMEO alone starts again whenever a
+    // slow peer takes a few bytes, which would hold the lock for as long as the peer likes.
+    auto write_all(std::string_view head, std::string_view body) -> bool {
+        std::optional<std::chrono::steady_clock::time_point> deadline;
+        while (!head.empty() || !body.empty()) {
+            std::array<iovec, 2> iov = {c_api::iov_of(head), c_api::iov_of(body)};
+            msghdr msg{};
+            msg.msg_iov = iov.data();
+            msg.msg_iovlen = 2;
+            const ssize_t r = ::sendmsg(fd_, &msg, 0);
+            if (r > 0) {
+                const auto n = static_cast<size_t>(r);
+                const size_t from_head = std::min(n, head.size());
+                head.remove_prefix(from_head);
+                body.remove_prefix(n - from_head);
+                continue;
+            }
             if (r < 0 && errno == EINTR) {
                 continue;
             }
-            if (r <= 0) {
-                // A partial frame can't be resumed; shutting down lets the peer see EOF, not garbage.
-                open_ = false;
-                ::shutdown(fd_, SHUT_RDWR);
-                return false;
+            if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && wait_writable(deadline)) {
+                continue;
             }
-            sent += static_cast<size_t>(r);
+            // A partial frame can't be resumed; shutting down lets the peer see EOF, not garbage.
+            open_ = false;
+            ::shutdown(fd_, SHUT_RDWR);
+            return false;
         }
         return true;
     }
 
+    // False once the socket's send timeout has passed since the first wait of this write.
+    auto wait_writable(std::optional<std::chrono::steady_clock::time_point>& deadline) const -> bool {
+        const auto now = std::chrono::steady_clock::now();
+        if (!deadline) {
+            timeval tv{};
+            socklen_t len = sizeof(tv);
+            (void)::getsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, &len);
+            deadline = now + std::chrono::seconds(tv.tv_sec) + std::chrono::microseconds(tv.tv_usec);
+        }
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+        return left > 0 && wait_for(POLLOUT, static_cast<int>(left));
+    }
+
+    // False when nothing happened on the socket in that time (-1: no limit).
+    [[nodiscard]] auto wait_for(short events, int timeout_ms) const -> bool {
+        pollfd p{.fd = fd_, .events = events, .revents = 0};
+        const int rc = ::poll(&p, 1, timeout_ms);
+        return rc > 0 || (rc < 0 && errno == EINTR);
+    }
+
     int fd_;
+    int idle_timeout_ms_; // -1: none
     Slot slot_;
     bool deflate_ = false;
     bool server_no_ctx_ = false; // we reset our compressor after each message
