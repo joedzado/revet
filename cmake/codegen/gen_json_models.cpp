@@ -242,7 +242,7 @@ auto row_expr(const std::string& ftype, const std::string& cell) -> std::string 
         return cat("std::stod(", cell, ")");
     }
     if (ftype == "int" || ftype == "int32_t" || ftype == "uint32_t" || ftype == "short") {
-        return cat("static_cast<", ftype, ">(std::stol(", cell, "))");
+        return cat("detail::narrow<", ftype, ">(std::stoll(", cell, "))");
     }
     if (ftype == "int64_t" || ftype == "long" || ftype == "long long") {
         return cat("static_cast<", ftype, ">(std::stoll(", cell, "))");
@@ -277,7 +277,7 @@ auto column_expr(const std::string& ftype, const std::string& idx) -> std::strin
         return cat("detail::col_double(c, ", idx, ")");
     }
     if (ftype == "int" || ftype == "int32_t" || ftype == "uint32_t" || ftype == "short") {
-        return cat("static_cast<", ftype, ">(detail::col_long(c, ", idx, "))");
+        return cat("detail::narrow<", ftype, ">(detail::col_llong(c, ", idx, "))");
     }
     if (ftype == "int64_t" || ftype == "long" || ftype == "long long") {
         return cat("static_cast<", ftype, ">(detail::col_llong(c, ", idx, "))");

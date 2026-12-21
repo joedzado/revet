@@ -32,9 +32,12 @@ template<typename C> void need_columns(const C& c, std::size_t needed, const cha
                                  " reads " + std::to_string(needed));
     }
 }
-template<typename C> long col_long(const C& c, std::size_t i) {
-    if (const auto v = c.integer(i); v && std::in_range<long>(*v)) return static_cast<long>(*v);
-    return std::stol(std::string(c.text(i)));
+// A stored number the field cannot hold is an error; a plain conversion would give another number.
+template<typename T> T narrow(long long v) {
+    if (!std::in_range<T>(v)) {
+        throw std::out_of_range("db: " + std::to_string(v) + " does not fit the model's field");
+    }
+    return static_cast<T>(v);
 }
 template<typename C> long long col_llong(const C& c, std::size_t i) {
     if (const auto v = c.integer(i)) return *v;
@@ -145,7 +148,7 @@ template<> inline Fields from_row<Fields>([[maybe_unused]] const std::vector<std
     Fields out{};
     out.id = r[0];
     out.name = r[1];
-    out.count = static_cast<int>(std::stol(r[2]));
+    out.count = detail::narrow<int>(std::stoll(r[2]));
     out.label = r[3];
     out.on = (r[4] == "1" || r[4] == "true" || r[4] == "t");
     out.last = static_cast<int64_t>(std::stoll(r[5]));
@@ -158,7 +161,7 @@ template<> struct from_columns<Fields> {
         Fields out{};
         out.id = std::string(c.text(0));
         out.name = std::string(c.text(1));
-        out.count = static_cast<int>(detail::col_long(c, 2));
+        out.count = detail::narrow<int>(detail::col_llong(c, 2));
         out.label = std::string(c.text(3));
         out.on = detail::col_bool(c, 4);
         out.last = static_cast<int64_t>(detail::col_llong(c, 5));
@@ -268,7 +271,7 @@ template<> inline shop::catalog::inner::LineItem from_json<shop::catalog::inner:
 template<> inline shop::catalog::inner::LineItem from_row<shop::catalog::inner::LineItem>([[maybe_unused]] const std::vector<std::string>& r) {
     shop::catalog::inner::LineItem out{};
     out.item = Item{};
-    out.qty = static_cast<int>(std::stol(r[1]));
+    out.qty = detail::narrow<int>(std::stoll(r[1]));
     return out;
 }
 
@@ -277,7 +280,7 @@ template<> struct from_columns<shop::catalog::inner::LineItem> {
         detail::need_columns(c, 2, "shop::catalog::inner::LineItem");
         shop::catalog::inner::LineItem out{};
         out.item = Item{};
-        out.qty = static_cast<int>(detail::col_long(c, 1));
+        out.qty = detail::narrow<int>(detail::col_llong(c, 1));
         return out;
     }
 };
@@ -361,8 +364,8 @@ template<> inline usgs_gov::CountResponse from_json<usgs_gov::CountResponse>([[m
 
 template<> inline usgs_gov::CountResponse from_row<usgs_gov::CountResponse>([[maybe_unused]] const std::vector<std::string>& r) {
     usgs_gov::CountResponse out{};
-    out.count = static_cast<uint32_t>(std::stol(r[0]));
-    out.maxAllowed = static_cast<uint32_t>(std::stol(r[1]));
+    out.count = detail::narrow<uint32_t>(std::stoll(r[0]));
+    out.maxAllowed = detail::narrow<uint32_t>(std::stoll(r[1]));
     return out;
 }
 
@@ -370,8 +373,8 @@ template<> struct from_columns<usgs_gov::CountResponse> {
     template<typename C> usgs_gov::CountResponse operator()([[maybe_unused]] const C& c) const {
         detail::need_columns(c, 2, "usgs_gov::CountResponse");
         usgs_gov::CountResponse out{};
-        out.count = static_cast<uint32_t>(detail::col_long(c, 0));
-        out.maxAllowed = static_cast<uint32_t>(detail::col_long(c, 1));
+        out.count = detail::narrow<uint32_t>(detail::col_llong(c, 0));
+        out.maxAllowed = detail::narrow<uint32_t>(detail::col_llong(c, 1));
         return out;
     }
 };

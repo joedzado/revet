@@ -253,8 +253,12 @@ private:
     int count_;
 };
 
+class Transaction;
+
 template<typename Intent = Read>
 class Handle {
+    friend class Transaction;
+
 public:
     Handle(Pool& pool) : pool_(pool) {
         if constexpr (std::is_same_v<Intent, Write>) {
@@ -430,6 +434,10 @@ private:
     ResultPtr run(std::string_view sql, Args&&... args) {
         const std::array<std::optional<std::string>, sizeof...(Args)> values{
             detail::to_nullable_pg_param(std::forward<Args>(args))...};
+        // The text format ends at a NUL, so the server would store or compare a shortened value.
+        if (std::ranges::any_of(values, [](const auto& v) -> bool { return v && v->contains('\0'); })) {
+            throw std::invalid_argument("db::postgres: a text parameter contains a NUL byte");
+        }
         std::array<const char*, sizeof...(Args)> params{};
         std::ranges::transform(values, params.begin(),
                                [](const auto& v) -> const char* { return v ? v->c_str() : nullptr; });
@@ -558,15 +566,23 @@ private:
 // ── Transaction ───────────────────────────────────────────────────────────────
 
 // Rolls back on scope exit unless commit() was called. Must not outlive its Handle.
+// Inside another transaction on the same connection (a helper called in the same request) it is a savepoint:
+// rolling back undoes only its own work, and nothing is stored until the outer one commits.
 class Transaction {
 public:
-    explicit Transaction(Handle<Write>& handle) : handle_(handle) {
-        handle_.exec("BEGIN");
+    explicit Transaction(Handle<Write>& handle)
+        : handle_(handle), nested_(PQtransactionStatus(handle.conn_) != PQTRANS_IDLE) {
+        handle_.exec(nested_ ? "SAVEPOINT revet_tx" : "BEGIN");
     }
     ~Transaction() {
         if (open_) {
             try {
-                handle_.exec("ROLLBACK");
+                if (nested_) {
+                    handle_.exec("ROLLBACK TO SAVEPOINT revet_tx");
+                    handle_.exec("RELEASE SAVEPOINT revet_tx");
+                } else {
+                    handle_.exec("ROLLBACK");
+                }
             } catch (...) {
                 // Connection lost: the server has already rolled back, and the
                 // pool resets the connection on release.
@@ -576,13 +592,20 @@ public:
     Transaction(const Transaction&) = delete;
     Transaction& operator=(const Transaction&) = delete;
 
+    // Throws if nothing was stored.
     void commit() {
-        handle_.exec("COMMIT");
+        const auto res = handle_.run(nested_ ? "RELEASE SAVEPOINT revet_tx" : "COMMIT");
+        handle_.check(res);
         open_ = false;
+        // After a failed statement the server answers COMMIT with a rollback, and calls that a success.
+        if (std::string_view(PQcmdStatus(res.get())) == "ROLLBACK") {
+            throw std::runtime_error("db::postgres: rolled back, because a statement in the transaction failed");
+        }
     }
 
 private:
     Handle<Write>& handle_;
+    bool nested_ = false;
     bool open_ = true;
 };
 

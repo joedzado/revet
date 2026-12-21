@@ -1,4 +1,4 @@
-// Known db::postgres bugs, one failing test each. See test_repro_server.cpp for [!shouldfail].
+// db::postgres bugs, one test each, written before the fix (see test_repro_server.cpp).
 // No server is needed: this file defines the libpq functions the header calls. They follow the transaction rules
 // in the PostgreSQL manual: an error aborts the transaction; COMMIT of an aborted one rolls back and still
 // succeeds, with the tag ROLLBACK; BEGIN inside a transaction only warns.
@@ -120,7 +120,7 @@ using db::postgres::Handle;
 using db::postgres::Pool;
 using db::postgres::Transaction;
 
-TEST_CASE("postgres: commit() reports a transaction the server rolled back", "[repro][!shouldfail]") {
+TEST_CASE("postgres: commit() reports a transaction the server rolled back", "[repro]") {
     Pool pool("postgres://stand-in", 1);
     Handle<Write> h(pool);
     Transaction tx(h);
@@ -136,7 +136,7 @@ TEST_CASE("postgres: commit() reports a transaction the server rolled back", "[r
     CHECK(reported);
 }
 
-TEST_CASE("postgres: an inner transaction does not commit the outer one", "[repro][!shouldfail]") {
+TEST_CASE("postgres: an inner transaction does not commit the outer one", "[repro]") {
     Pool pool("postgres://stand-in", 1);
     Handle<Write> h(pool);
     try {
@@ -154,7 +154,7 @@ TEST_CASE("postgres: an inner transaction does not commit the outer one", "[repr
     CHECK_FALSE(server().rows.contains("1"));
 }
 
-TEST_CASE("postgres: text after a NUL byte is not dropped from a parameter", "[repro][!shouldfail]") {
+TEST_CASE("postgres: text after a NUL byte is not dropped from a parameter", "[repro]") {
     Pool pool("postgres://stand-in", 1);
     Handle<Write> h(pool);
     try {
@@ -162,4 +162,18 @@ TEST_CASE("postgres: text after a NUL byte is not dropped from a parameter", "[r
     } catch (const std::exception&) { // NOLINT(bugprone-empty-catch): refusing the value is correct too
     }
     CHECK(server().param != "admin");
+}
+
+TEST_CASE("postgres: work in a transaction and a nested one is stored when both commit", "[repro]") {
+    Pool pool("postgres://stand-in", 1);
+    Handle<Write> h(pool);
+    Transaction outer(h);
+    h.exec("INSERT 1");
+    {
+        Transaction inner(h);
+        h.exec("INSERT 2");
+        inner.commit();
+    }
+    outer.commit();
+    CHECK(server().rows == std::set<std::string>{"1", "2"});
 }

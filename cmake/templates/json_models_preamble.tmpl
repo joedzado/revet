@@ -13,9 +13,12 @@ template<typename C> void need_columns(const C& c, std::size_t needed, const cha
                                  " reads " + std::to_string(needed));
     }
 }
-template<typename C> long col_long(const C& c, std::size_t i) {
-    if (const auto v = c.integer(i); v && std::in_range<long>(*v)) return static_cast<long>(*v);
-    return std::stol(std::string(c.text(i)));
+// A stored number the field cannot hold is an error; a plain conversion would give another number.
+template<typename T> T narrow(long long v) {
+    if (!std::in_range<T>(v)) {
+        throw std::out_of_range("db: " + std::to_string(v) + " does not fit the model's field");
+    }
+    return static_cast<T>(v);
 }
 template<typename C> long long col_llong(const C& c, std::size_t i) {
     if (const auto v = c.integer(i)) return *v;
