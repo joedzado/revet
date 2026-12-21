@@ -393,3 +393,11 @@ TEST_CASE("sqlite: query_map hands each row to the function", "[sqlite][models]"
         return c.integer(0).value_or(-1);
     }) == std::vector<std::int64_t>{1, 2, 3});
 }
+
+// Known bug; see test_repro_server.cpp for [!shouldfail].
+TEST_CASE("sqlite: a model field refuses a number it cannot hold", "[repro][!shouldfail]") {
+    db::sqlite::Pool pool(temp_db(), 1);
+    const db::sqlite::Handle<db::Read> h(pool);
+    CHECK_THROWS(h.query_as<uint32_t>("select -1")); // what the typed queries already do
+    CHECK_THROWS(h.query_map("select -1, 5000000000", revet::json::from_columns<Counts>{}));
+}

@@ -54,6 +54,13 @@ check "search shows the query" 1 "$(curl -s "localhost:$PORT/users/search?q=zzqx
 check "GET /account/passkeys signed out redirects" 303 "$(code "localhost:$PORT/account/passkeys")"
 check "GET /account/passkeys/list signed out is 401" 401 "$(code "localhost:$PORT/account/passkeys/list")"
 
+# Known bug: the first render of the form has no field names, so what is typed is never sent.
+# Once this fails, the bug is fixed: turn it into a check.
+known_bug() { # name want got
+    if [ "$2" = "$3" ]; then echo "FAIL $1: fixed, make it a check"; fails=$((fails + 1)); else echo "bug  $1: want $2, got $3"; fi
+}
+known_bug "new user form names its fields" 2 "$(curl -s "localhost:$PORT/users/new" | grep -oE 'name="(name|email)"' | wc -l | tr -d ' ')"
+
 # The generated .gitignore keeps the app's database and build output out of git.
 check "data/ is ignored" "data/app.db" "$(git check-ignore data/app.db)"
 check "build/ is ignored" "build/revet" "$(git check-ignore build/revet)"

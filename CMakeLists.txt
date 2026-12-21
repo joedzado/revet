@@ -187,6 +187,18 @@ add_test(NAME template_e2e
             ${CMAKE_BINARY_DIR}/template_e2e)
 set_tests_properties(template_e2e PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77 LABELS slow)
 
+# Known bugs outside the reach of a Catch2 test: each script prints "BUG:" while its bug exists, and
+# that is what passes here. Once the bug is fixed the test fails: drop the PASS_REGULAR_EXPRESSION.
+# (The Catch2 ones are tagged [repro][!shouldfail].)
+add_test(NAME repro_ctrl_c COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/repro/ctrl_c.sh $<TARGET_FILE:revet_cli>
+    ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/repro_ctrl_c)
+foreach(case hyphen keyword)
+    add_test(NAME repro_route_${case} COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/repro/route_names.sh
+        $<TARGET_FILE:revet_codegen_tool> ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_BINARY_DIR}/repro_route_${case}
+        ${CMAKE_CXX_COMPILER} ${case})
+endforeach()
+set_tests_properties(repro_ctrl_c repro_route_hyphen repro_route_keyword PROPERTIES PASS_REGULAR_EXPRESSION "BUG:" TIMEOUT 60)
+
 # The engine behind the sqlite tests and benchmarks: -DREVET_SQLITE_ENGINE=sqlite|libsql|turso.
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sqlite_engine.cmake)
 # The bundled SQLite goes to prebuilt/ with the other vendored libs, for app builds to link.
@@ -238,7 +250,7 @@ if(Catch2_FOUND)
             target_link_libraries(${test_name} PRIVATE ${REVET_TEST_PQ_LIB})
         endif()
         target_link_libraries(${test_name} PRIVATE revet_core Catch2::Catch2WithMain)
-        if(${test_name} STREQUAL "test_cli")
+        if(${test_name} STREQUAL "test_cli" OR ${test_name} STREQUAL "test_repro_dev")
             target_link_libraries(${test_name} PRIVATE revet_cli_core)
         endif()
         if(${test_name} MATCHES "mail")
