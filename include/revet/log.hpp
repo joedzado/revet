@@ -2,13 +2,15 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <mutex>
-#include <print>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+
+#include "detail/stderr.hpp"
 
 namespace web::log {
 
@@ -109,7 +111,7 @@ inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
     const std::string_view safe_msg = needs_sanitize(msg) ? std::string_view(msg_buf = sanitize(msg)) : msg;
     std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), safe_tag, safe_msg);
     const std::scoped_lock lock(log_mutex());
-    std::println(stderr, "{}", output);
+    revet::detail::report(output);
 }
 } // namespace detail
 

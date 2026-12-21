@@ -1,13 +1,23 @@
 // Logging: the level filters, and messages carry their tag and formatted text.
+#include <array>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <csignal>
 #include <cstdio>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
 #include <revet/log.hpp>
+#include <revet/thread_pool.hpp>
+#include <revet/web.hpp>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <string_view>
+#include <sys/socket.h>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace {
 // Everything written to stderr while `body` runs.
@@ -94,4 +104,81 @@ TEST_CASE("log::init_from_env accepts case-insensitive LOG_LEVEL", "[logging]") 
     CHECK(web::log::get_level() == web::log::Level::DEBUG);
     ::unsetenv("LOG_LEVEL");
     web::log::set_level(prev);
+}
+
+namespace {
+// Points stderr at a pipe nobody reads, as when the log collector has died: every write fails with EPIPE.
+class DeadStderr {
+public:
+    DeadStderr() : saved_(::dup(STDERR_FILENO)), old_(std::signal(SIGPIPE, SIG_IGN)) {
+        std::array<int, 2> fds{};
+        REQUIRE(::pipe(fds.data()) == 0);
+        ::close(fds[0]);
+        ::dup2(fds[1], STDERR_FILENO);
+        ::close(fds[1]);
+    }
+    ~DeadStderr() {
+        ::dup2(saved_, STDERR_FILENO);
+        ::close(saved_);
+        std::clearerr(stderr);
+        (void)std::signal(SIGPIPE, old_);
+    }
+    DeadStderr(const DeadStderr&) = delete;
+    auto operator=(const DeadStderr&) -> DeadStderr& = delete;
+    DeadStderr(DeadStderr&&) = delete;
+    auto operator=(DeadStderr&&) -> DeadStderr& = delete;
+
+private:
+    int saved_;
+    void (*old_)(int);
+};
+} // namespace
+
+TEST_CASE("logging to a dead stderr does not throw", "[logging]") {
+    bool threw = false;
+    {
+        const DeadStderr dead;
+        try {
+            web::log::error("nobody reads this");
+        } catch (...) {
+            threw = true;
+        }
+    }
+    CHECK_FALSE(threw);
+}
+
+TEST_CASE("a failing task with a dead stderr does not end the process", "[logging]") {
+    std::atomic<bool> ran_after{false};
+    {
+        const DeadStderr dead;
+        WorkerPool pool(1);
+        pool.submit([] -> void { throw std::runtime_error("task failed"); });
+        pool.submit([&] -> void { ran_after = true; });
+    } // joins
+    CHECK(ran_after);
+}
+
+TEST_CASE("a throwing handler still answers 500 when stderr is dead", "[logging]") {
+    const std::vector<web::Route> routes = {
+        {.path = "/",
+         .get = [](const auto&) -> web::Response { throw std::runtime_error("handler failed"); },
+         .post = {}}};
+    std::array<int, 2> fds{};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    const std::string_view request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    REQUIRE(std::cmp_equal(::send(fds[1], request.data(), request.size(), 0), request.size()));
+    bool threw = false;
+    {
+        const DeadStderr dead;
+        try {
+            web::on_client(fds[0], routes);
+        } catch (...) {
+            threw = true;
+        }
+    }
+    CHECK_FALSE(threw);
+    std::array<char, 256> buf{};
+    const ssize_t n = ::recv(fds[1], buf.data(), buf.size(), MSG_DONTWAIT);
+    CHECK(std::string_view(buf.data(), n > 0 ? static_cast<std::size_t>(n) : 0).starts_with("HTTP/1.1 500"));
+    ::close(fds[1]);
 }

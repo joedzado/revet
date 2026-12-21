@@ -9,6 +9,7 @@
 #include <bit>
 
 #include "detail/reactor.hpp"
+#include "detail/stderr.hpp"
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -2880,10 +2881,10 @@ inline auto run_async_handler(std::shared_ptr<const Request> req, AsyncHandler h
     try {
         resp = co_await handler(*req);
     } catch (const std::exception& e) {
-        std::println(stderr, "Error handling request: {}", e.what());
+        revet::detail::report("Error handling request", e.what());
         resp = internal_error_response(*req);
     } catch (...) {
-        std::println(stderr, "Error handling request: unknown exception");
+        revet::detail::report("Error handling request: unknown exception");
         resp = internal_error_response(*req);
     }
     // Keep what middleware added on the way out, such as a CSRF cookie.
@@ -2911,11 +2912,11 @@ inline void dispatch_async(std::shared_ptr<const Request> req, const AsyncHandle
         };
         from_pipeline = dispatch(*req, sentinel, guards);
     } catch (const std::exception& e) {
-        std::println(stderr, "Error handling request: {}", e.what());
+        revet::detail::report("Error handling request", e.what());
         done(detail::internal_error_response(*req));
         return;
     } catch (...) {
-        std::println(stderr, "Error handling request: unknown exception");
+        revet::detail::report("Error handling request: unknown exception");
         done(detail::internal_error_response(*req));
         return;
     }
@@ -3703,12 +3704,12 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     try {
         req = parse_request(client_fd, &leftover, &io_buf);
     } catch (const std::exception& e) {
-        std::println(stderr, "Error parsing request: {}", e.what());
+        revet::detail::report("Error parsing request", e.what());
         send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
         close(client_fd);
         return false;
     } catch (...) {
-        std::println(stderr, "Error parsing request: unknown exception");
+        revet::detail::report("Error parsing request: unknown exception");
         send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
         close(client_fd);
         return false;
@@ -3819,11 +3820,11 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 try {
                     refused = detail::sse_gate(req, guards, &scoped_user);
                 } catch (const std::exception& e) {
-                    std::println(stderr, "WebSocket middleware error: {}", e.what());
+                    revet::detail::report("WebSocket middleware error", e.what());
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
                 } catch (...) {
-                    std::println(stderr, "WebSocket middleware error: unknown exception");
+                    revet::detail::report("WebSocket middleware error: unknown exception");
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
                 }
@@ -3864,9 +3865,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                     conn->set_deflate(deflate);
                     ws_fn(req, *conn);
                 } catch (const std::exception& e) {
-                    std::println(stderr, "WebSocket handler error: {}", e.what());
+                    revet::detail::report("WebSocket handler error", e.what());
                 } catch (...) {
-                    std::println(stderr, "WebSocket handler error: unknown exception");
+                    revet::detail::report("WebSocket handler error: unknown exception");
                 }
                 conn->close();
             });
@@ -3874,10 +3875,10 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 close(client_fd);
             }
         } catch (const std::exception& e) {
-            std::println(stderr, "WebSocket thread: {}", e.what());
+            revet::detail::report("WebSocket thread", e.what());
             close(client_fd);
         } catch (...) {
-            std::println(stderr, "WebSocket thread: unknown exception");
+            revet::detail::report("WebSocket thread: unknown exception");
             close(client_fd);
         }
         return false;
@@ -3916,11 +3917,11 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 try {
                     refused = detail::sse_gate(req, guards, &scoped_user);
                 } catch (const std::exception& e) {
-                    std::println(stderr, "SSE middleware error: {}", e.what());
+                    revet::detail::report("SSE middleware error", e.what());
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
                 } catch (...) {
-                    std::println(stderr, "SSE middleware error: unknown exception");
+                    revet::detail::report("SSE middleware error: unknown exception");
                     refused = to_response(std::string("500 Internal Server Error"));
                     refused->status = status::internal_error;
                 }
@@ -3939,9 +3940,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                     try {
                         sse_fn(req, writer);
                     } catch (const std::exception& e) {
-                        std::println(stderr, "SSE handler error: {}", e.what());
+                        revet::detail::report("SSE handler error", e.what());
                     } catch (...) {
-                        std::println(stderr, "SSE handler error: unknown exception");
+                        revet::detail::report("SSE handler error: unknown exception");
                     }
                 }
             });
@@ -3949,10 +3950,10 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 close(client_fd);
             }
         } catch (const std::exception& e) {
-            std::println(stderr, "SSE thread: {}", e.what());
+            revet::detail::report("SSE thread", e.what());
             close(client_fd);
         } catch (...) {
-            std::println(stderr, "SSE thread: unknown exception");
+            revet::detail::report("SSE thread: unknown exception");
             close(client_fd);
         }
         return false;
@@ -4006,7 +4007,7 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
             }
         }
     } catch (const std::exception& e) {
-        std::println(stderr, "Error handling request: {}", e.what());
+        revet::detail::report("Error handling request", e.what());
         if (const auto handler = detail::error_handler_for(status::internal_error)) {
             resp = handler(req);
         } else {
@@ -4014,7 +4015,7 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
             resp.status = status::internal_error;
         }
     } catch (...) {
-        std::println(stderr, "Error handling request: unknown exception");
+        revet::detail::report("Error handling request: unknown exception");
         if (const auto handler = detail::error_handler_for(status::internal_error)) {
             resp = handler(req);
         } else {
@@ -4304,9 +4305,9 @@ inline void listen(const std::vector<Route>& all_routes) {
             try {
                 detail::serve_client_reactor(std::move(*conn), all_routes, reactor);
             } catch (const std::exception& e) {
-                std::println(stderr, "connection error: {}", e.what());
+                revet::detail::report("connection error", e.what());
             } catch (...) {
-                std::println(stderr, "connection error: unknown exception");
+                revet::detail::report("connection error: unknown exception");
             }
         }
     };

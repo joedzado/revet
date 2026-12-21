@@ -6,12 +6,13 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <print>
 #include <queue>
 #include <stdexcept>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#include "detail/stderr.hpp"
 
 class WorkerPool {
 public:
@@ -80,9 +81,9 @@ private:
             try {
                 task();
             } catch (const std::exception& e) {
-                std::println(stderr, "worker task failed: {}", e.what());
+                revet::detail::report("worker task failed", e.what());
             } catch (...) {
-                std::println(stderr, "worker task failed: unknown exception");
+                revet::detail::report("worker task failed: unknown exception");
             }
         }
     }
