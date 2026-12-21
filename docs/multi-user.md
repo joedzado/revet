@@ -35,14 +35,15 @@ auto route_guards() -> std::vector<web::Middleware> {
 | `web::user::identify(opts)` | Calls `next()` with no user set |
 | `web::user::require(opts)` | `opts.on_unauthenticated` or `401` |
 
-For `/api/*` paths, default error responses (`400`, `401`, `403`) are JSON (`web::api::error`); other paths return `text/plain; charset=utf-8`.
+For `/api` and `/api/*` paths, default error responses (`400`, `401`) are JSON (`web::api::error`); other paths return `text/plain; charset=utf-8`.
 
 ### Resolution order
 
 1. Existing user already set in `web::Context` (`web::user::current_opt()`)
-2. `opts.resolver(req)` if set and returns a non-empty string
-3. Authenticated API key principal's `.owner` (when `opts.accept_api_key_owner` is `true` and `.owner` is non-empty)
-4. Reverse-proxy header (`opts.header`, default `"remote-user"`), matched case-insensitively **only if the socket peer is trusted**
+2. Dev user-switcher cookie (only when `install_dev_switcher()` is active and peer is trusted)
+3. `opts.resolver(req)` if set and returns a non-empty string
+4. Authenticated API key principal's `.owner` (when `opts.accept_api_key_owner` is `true`; ownerless keys fail closed instead of falling through)
+5. Reverse-proxy header (`opts.header`, default `"remote-user"`), matched case-insensitively **only if the socket peer is trusted**
 
 If any step produces a non-empty invalid id, the guard responds with `400 Bad Request` instead of silently treating the request as anonymous.
 
@@ -50,7 +51,7 @@ If any step produces a non-empty invalid id, the guard responds with `400 Bad Re
 
 Proxy headers are inspected only when `req.peer_ip` is trusted:
 
-- Empty `req.peer_ip` fails closed unless `opts.allow_empty_peer_for_tests = true`.
+- Empty `req.peer_ip` always fails closed.
 - `opts.trust_loopback` (default `true`) accepts `127.0.0.0/8`, `::1` (including expanded forms), and IPv4-mapped `::ffff:127.0.0.0/8` (case-insensitive), with optional `[...]` brackets stripped.
 - `opts.trust_configured_proxies` (default `true`) checks `web::rate_limit::trusted_proxies().contains(req.peer_ip)`.
 - Headers from untrusted peers are ignored completely.
@@ -124,7 +125,7 @@ pool_size = 2        # optional; default is 2 for per_user resources
 max_open_pools = 32  # optional; default is 32
 ```
 
-- `per_user` and `max_open_pools` apply to `sqlite` resources only.
+- `per_user` applies to `sqlite` resources only; `max_open_pools` applies to `per_user` `sqlite` resources only.
 - `pool_size` and `max_open_pools` must be positive.
 - Codegen emits `resources::<name>()`, `resources::<name>_for(user)`, `resources::<name>_init(fn)`, and `resources::<name>_pools()` (plus `db*` aliases when it is the default resource).
 

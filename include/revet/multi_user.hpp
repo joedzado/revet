@@ -15,6 +15,8 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -112,7 +114,7 @@ namespace detail {
 }
 
 [[nodiscard]] inline auto is_api_path(const Request& req) noexcept -> bool {
-    return req.path.path.starts_with("/api/");
+    return req.path.path == "/api" || req.path.path.starts_with("/api/");
 }
 
 [[nodiscard]] inline auto default_unauthenticated(const Request& req) -> Response {
@@ -136,6 +138,8 @@ namespace detail {
     return {.body = std::string(msg), .content_type = "text/plain; charset=utf-8", .status = status::bad_request};
 }
 
+// Returns std::nullopt when no API key principal is present, "" when an ownerless API key
+// authenticated, or the non-empty owner string view.
 [[nodiscard]] inline auto api_key_owner() -> std::optional<std::string_view> {
     const auto& states = Context::current().states;
     if (states.empty()) {
@@ -146,7 +150,7 @@ namespace detail {
         return std::nullopt;
     }
     const auto* key = std::any_cast<auth::api_keys::Key>(&it->second);
-    if (key == nullptr || key->owner.empty()) {
+    if (key == nullptr) {
         return std::nullopt;
     }
     return std::string_view(key->owner);
@@ -254,7 +258,7 @@ namespace detail {
 // the previous user (if any) on destruction.
 class ScopedUser {
 public:
-    explicit ScopedUser(std::string user_id) {
+    [[nodiscard]] explicit ScopedUser(std::string user_id) {
         if (!is_valid_id(user_id)) {
             throw std::invalid_argument("web::user: invalid user id");
         }
@@ -263,10 +267,13 @@ public:
         active = std::move(user_id);
     }
 
-    ScopedUser(std::string_view user_id, detail::AlreadyValidated /*tag*/) {
+    [[nodiscard]] ScopedUser(std::string_view user_id, detail::AlreadyValidated /*tag*/) {
+        // Copy before moving active so aliasing Context::current().user is safe and bad_alloc
+        // leaves Context::current().user intact.
+        std::string next(user_id.data(), user_id.size());
         auto& active = Context::current().user;
         prev_ = std::move(active);
-        active.assign(user_id.data(), user_id.size());
+        active = std::move(next);
     }
 
     ~ScopedUser() noexcept {
@@ -317,14 +324,15 @@ struct ResolveResult {
     }
 };
 
-[[nodiscard]] inline auto dev_cookie_user(const Request& req) -> std::optional<std::string_view>;
+[[nodiscard]] inline auto dev_cookie_user(const Request& req, bool allow_loopback, bool allow_proxies)
+    -> std::optional<std::string_view>;
 
 [[nodiscard]] inline auto resolve_from_request(const Request& req, const Options& opts, std::string_view lower_header)
     -> ResolveResult {
     if (!Context::current().user.empty()) {
         return {.status = ResolveStatus::already_set};
     }
-    if (const auto dev = dev_cookie_user(req)) {
+    if (const auto dev = dev_cookie_user(req, opts.trust_loopback, opts.trust_configured_proxies)) {
         return {.status = ResolveStatus::resolved, .user_view = *dev};
     }
     if (opts.resolver) {
@@ -337,6 +345,9 @@ struct ResolveResult {
     }
     if (opts.accept_api_key_owner) {
         if (const auto owner = api_key_owner()) {
+            if (owner->empty()) {
+                return {.status = ResolveStatus::none};
+            }
             if (!is_valid_id(*owner)) {
                 return {.status = ResolveStatus::invalid, .error = "invalid api key owner"};
             }
@@ -476,7 +487,7 @@ struct DevSwitchOptions {
     std::string cookie_name = "revet_dev_user";
     std::string endpoint = "/_revet/dev-user";
     bool trust_loopback = true;
-    bool trust_configured_proxies = true;
+    bool trust_configured_proxies = false;
 };
 
 [[nodiscard]] inline auto dev_switch_enabled(std::string_view env_var = "REVET_DEV_USER_SWITCH") noexcept -> bool {
@@ -493,7 +504,17 @@ namespace detail {
 
 struct DevSwitchState {
     std::atomic<bool> active{false};
-    DevSwitchOptions opts;
+    std::mutex mu;
+    bool middleware_installed = false;
+    std::shared_ptr<const DevSwitchOptions> opts;
+
+    [[nodiscard]] auto snapshot() -> std::shared_ptr<const DevSwitchOptions> {
+        if (!active.load(std::memory_order_acquire)) {
+            return {};
+        }
+        const std::scoped_lock lk(mu);
+        return opts;
+    }
 };
 
 inline auto dev_switch_state() -> DevSwitchState& {
@@ -501,16 +522,16 @@ inline auto dev_switch_state() -> DevSwitchState& {
     return s;
 }
 
-[[nodiscard]] inline auto dev_cookie_user(const Request& req) -> std::optional<std::string_view> {
-    const auto& st = dev_switch_state();
-    if (!st.active.load(std::memory_order_acquire)) {
+[[nodiscard]] inline auto dev_cookie_user(const Request& req, bool allow_loopback, bool allow_proxies)
+    -> std::optional<std::string_view> {
+    const auto o = dev_switch_state().snapshot();
+    if (!o) {
         return std::nullopt;
     }
-    const auto& o = st.opts;
-    if (!is_peer_trusted(req, o.trust_loopback, o.trust_configured_proxies)) {
+    if (!is_peer_trusted(req, o->trust_loopback && allow_loopback, o->trust_configured_proxies && allow_proxies)) {
         return std::nullopt;
     }
-    if (const auto raw = req.cookies.get_view(o.cookie_name); !raw.empty()) {
+    if (const auto raw = req.cookies.get_view(o->cookie_name); !raw.empty()) {
         const auto trimmed = trim_ascii_ws(raw);
         if (is_valid_id(trimmed)) {
             return trimmed;
@@ -559,15 +580,30 @@ inline void install_dev_switcher(DevSwitchOptions opts = {}) {
     if (!dev_switch_enabled(opts.env_var)) {
         return;
     }
+    if (opts.endpoint.empty() || opts.endpoint.front() != '/' || opts.endpoint == "/api" ||
+        opts.endpoint.starts_with("/api/")) {
+        throw std::invalid_argument("web::user: dev switcher endpoint must start with '/' and not be under /api");
+    }
     auto& st = detail::dev_switch_state();
-    st.opts = opts;
-    st.active.store(true, std::memory_order_release);
-    web::use([opts = std::move(opts)](const Request& req, const Next& next) -> Response {
-        if (req.method == Method::POST && req.path.path == opts.endpoint) {
-            return web::csrf::middleware(req, [&] -> Response { return detail::handle_dev_switch_post(req, opts); });
+    bool install_mw = false;
+    {
+        const std::scoped_lock lk(st.mu);
+        st.opts = std::make_shared<const DevSwitchOptions>(std::move(opts));
+        st.active.store(true, std::memory_order_release);
+        if (!st.middleware_installed) {
+            st.middleware_installed = true;
+            install_mw = true;
         }
-        return next();
-    });
+    }
+    if (install_mw) {
+        web::use([](const Request& req, const Next& next) -> Response {
+            const auto o = detail::dev_switch_state().snapshot();
+            if (o && req.method == Method::POST && req.path.path == o->endpoint) {
+                return web::csrf::middleware(req, [&] -> Response { return detail::handle_dev_switch_post(req, *o); });
+            }
+            return next();
+        });
+    }
 }
 
 struct AccountMenuOptions {
@@ -586,12 +622,12 @@ struct AccountMenuOptions {
     }
     html::detail::ui_css_registry().emplace("revet_account_menu", detail::k_account_menu_css);
 
-    const auto& st = detail::dev_switch_state();
-    const bool dev_active = st.active.load(std::memory_order_acquire);
+    const auto dev_opts = detail::dev_switch_state().snapshot();
     const bool peer_trusted =
-        dev_active && detail::is_peer_trusted(req, st.opts.trust_loopback, st.opts.trust_configured_proxies);
+        dev_opts && detail::is_peer_trusted(req, dev_opts->trust_loopback, dev_opts->trust_configured_proxies);
+    const bool dev_impersonating =
+        peer_trusted && detail::dev_cookie_user(req, dev_opts->trust_loopback, dev_opts->trust_configured_proxies).has_value();
     const bool dev_on = peer_trusted && !opts.dev_users.empty();
-    const bool dev_impersonating = dev_on && !req.cookies.get_view(st.opts.cookie_name).empty();
 
     html::Node pop;
     if (dev_on) {
@@ -603,8 +639,8 @@ struct AccountMenuOptions {
             }
             const bool is_cur = (u == *active);
             list += html::form{
-                html::attr("method", "post"),
-                html::attr("action", st.opts.endpoint),
+                html::attr.post(),
+                html::attr.action(dev_opts->endpoint),
                 web::csrf::field(req),
                 html::input{html::attr.type("hidden"), html::attr.name("user"), html::attr.value(u)},
                 html::input{html::attr.type("hidden"), html::attr.name("rd"), html::attr.value(opts.return_to)},
@@ -612,24 +648,24 @@ struct AccountMenuOptions {
                              is_cur ? html::attr("aria-current", "true") : html::Node{}, u}};
         }
         pop += html::div{html::attr.class_("rv-acct-list"), std::move(list)};
-        if (dev_impersonating) {
-            pop += html::form{
-                html::attr("method", "post"),
-                html::attr("action", st.opts.endpoint),
-                web::csrf::field(req),
-                html::input{html::attr.type("hidden"), html::attr.name("user"), html::attr.value("")},
-                html::input{html::attr.type("hidden"), html::attr.name("rd"), html::attr.value(opts.return_to)},
-                html::button{html::attr.class_("rv-acct-item"), html::attr.type("submit"), "Reset to signed-in user"}};
-        }
-        if (!opts.switch_url.empty() || !opts.logout_url.empty()) {
-            pop += html::hr{html::attr.class_("rv-acct-sep")};
-        }
+    }
+    if (dev_impersonating) {
+        pop += html::form{
+            html::attr.post(),
+            html::attr.action(dev_opts->endpoint),
+            web::csrf::field(req),
+            html::input{html::attr.type("hidden"), html::attr.name("user"), html::attr.value("")},
+            html::input{html::attr.type("hidden"), html::attr.name("rd"), html::attr.value(opts.return_to)},
+            html::button{html::attr.class_("rv-acct-item"), html::attr.type("submit"), "Reset to signed-in user"}};
+    }
+    if ((dev_on || dev_impersonating) && (!opts.switch_url.empty() || !opts.logout_url.empty())) {
+        pop += html::hr{html::attr.class_("rv-acct-sep")};
     }
     if (!opts.switch_url.empty()) {
         pop += html::a{html::attr.class_("rv-acct-item"), html::attr.href(opts.switch_url), "Switch account"};
     }
     if (!opts.logout_url.empty()) {
-        pop += html::form{html::attr("method", "post"), html::attr("action", opts.logout_url), web::csrf::field(req),
+        pop += html::form{html::attr.post(), html::attr.action(opts.logout_url), web::csrf::field(req),
                           html::button{html::attr.class_("rv-acct-item"), html::attr.type("submit"), "Sign out"}};
     }
 

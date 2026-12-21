@@ -2901,10 +2901,12 @@ inline auto run_async_handler(std::shared_ptr<const Request> req, AsyncHandler h
 inline void dispatch_async(std::shared_ptr<const Request> req, const AsyncHandler& handler,
                            const std::vector<Middleware>& guards, std::function<void(const Response&)> done) {
     bool reached = false;
+    std::string scoped_user;
     Response from_pipeline;
     try {
-        const Handler sentinel = [&reached](const Request&) -> Response {
+        const Handler sentinel = [&reached, &scoped_user](const Request&) -> Response {
             reached = true;
+            scoped_user = Context::current().user;
             return {};
         };
         from_pipeline = dispatch(*req, sentinel, guards);
@@ -2921,6 +2923,18 @@ inline void dispatch_async(std::shared_ptr<const Request> req, const AsyncHandle
         done(from_pipeline);
         return;
     }
+    struct UserRestore {
+        std::string prev;
+        explicit UserRestore(std::string u) noexcept : prev(std::exchange(Context::current().user, std::move(u))) {}
+        UserRestore(const UserRestore&) = delete;
+        auto operator=(const UserRestore&) -> UserRestore& = delete;
+        UserRestore(UserRestore&&) = delete;
+        auto operator=(UserRestore&&) -> UserRestore& = delete;
+        ~UserRestore() {
+            Context::current().user = std::move(prev);
+        }
+    };
+    const UserRestore restore(std::move(scoped_user));
     detail::run_async_handler(std::move(req), handler, std::move(from_pipeline))
         .start([done = std::move(done)](const Response& resp) -> void { done(resp); });
 }
@@ -3526,11 +3540,15 @@ inline auto open_listener(const std::string& address, int port) -> std::expected
     return fd;
 }
 
-// Runs global middleware and route guards. A response means do not take over the socket.
-inline auto sse_gate(const Request& req, const std::vector<Middleware>& guards) -> std::optional<Response> {
+// Runs route guards and global middleware. A response means do not take over the socket.
+inline auto sse_gate(const Request& req, const std::vector<Middleware>& guards, std::string* out_user = nullptr)
+    -> std::optional<Response> {
     bool reached = false;
-    const auto sentinel = [&reached](const Request&) -> Response {
+    const auto sentinel = [&reached, out_user](const Request&) -> Response {
         reached = true;
+        if (out_user != nullptr) {
+            *out_user = Context::current().user;
+        }
         return {};
     };
     Response refused = dispatch(req, sentinel, guards);
@@ -3795,8 +3813,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 // At shutdown, unblock reads and writes so the handler returns and the thread can be joined.
                 std::optional<std::stop_callback<decltype(shutdown_fd)>> on_stop(std::in_place, stop, shutdown_fd);
                 std::optional<Response> refused;
+                std::string scoped_user;
                 try {
-                    refused = detail::sse_gate(req, guards);
+                    refused = detail::sse_gate(req, guards, &scoped_user);
                 } catch (const std::exception& e) {
                     std::println(stderr, "WebSocket middleware error: {}", e.what());
                     refused = to_response(std::string("500 Internal Server Error"));
@@ -3812,6 +3831,7 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                     close(client_fd);
                     return;
                 }
+                Context::current().user = std::move(scoped_user);
                 // Conn owns fd from here: it closes when the last reference drops.
                 conn = ws::Conn::make(client_fd, std::move(slot));
                 conn->prime(std::move(leftover));
@@ -3890,8 +3910,9 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 // At shutdown, unblock writes so the handler returns and the thread can be joined.
                 const std::stop_callback on_stop(stop, [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); });
                 std::optional<Response> refused;
+                std::string scoped_user;
                 try {
-                    refused = detail::sse_gate(req, guards);
+                    refused = detail::sse_gate(req, guards, &scoped_user);
                 } catch (const std::exception& e) {
                     std::println(stderr, "SSE middleware error: {}", e.what());
                     refused = to_response(std::string("500 Internal Server Error"));
@@ -3904,6 +3925,7 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                 if (refused) {
                     send_response(client_fd, *refused);
                 } else {
+                    Context::current().user = std::move(scoped_user);
                     const std::string_view sse_head = "HTTP/1.1 200 OK\r\n"
                                                       "Content-Type: text/event-stream\r\n"
                                                       "Cache-Control: no-cache\r\n"

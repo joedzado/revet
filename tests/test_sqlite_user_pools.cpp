@@ -182,12 +182,26 @@ TEST_CASE("sqlite user pools: init hook runs once and retries after throw", "[db
     REQUIRE(pools.open_pool_count() == 1);
 }
 
-TEST_CASE("sqlite user pools: bounded LRU eviction keeps active Handle alive", "[db][sqlite][multi_user]") {
+TEST_CASE("sqlite user pools: bounded LRU eviction promotes recent user and keeps active Handle alive",
+          "[db][sqlite][multi_user]") {
     const TempDir dir;
     constexpr std::size_t k_max_open = 3;
     db::sqlite::UserPools pools((dir.path / "data.db").string(), 2, k_max_open);
-    pools.set_init(create_items_schema);
+    std::atomic<int> init_calls{0};
+    pools.set_init([&](db::sqlite::Handle<db::Write>& h) {
+        init_calls.fetch_add(1);
+        create_items_schema(h);
+    });
     REQUIRE(pools.max_open_pools() == k_max_open);
+
+    // Touch u0 after u1 and u2 so u1 (not u0) is LRU and gets evicted when u3 opens.
+    const auto p0 = pools.pool_for("u0");
+    (void)pools.pool_for("u1");
+    (void)pools.pool_for("u2");
+    REQUIRE(pools.pool_for("u0") == p0);
+    (void)pools.pool_for("u3");
+    REQUIRE(pools.open_pool_count() == k_max_open);
+    REQUIRE(pools.pool_for("u0") == p0); // u0 survived because it was promoted
 
     {
         auto held_w = pools.handle_for<db::Write>("u0");
@@ -207,6 +221,7 @@ TEST_CASE("sqlite user pools: bounded LRU eviction keeps active Handle alive", "
     const auto reopened = pools.handle_for<db::Read>("u0");
     REQUIRE(reopened.scalar<std::int64_t>("SELECT COUNT(*) FROM items").value_or(-1) == 2);
     REQUIRE(pools.open_pool_count() <= k_max_open);
+    REQUIRE(init_calls.load() > 3);
 }
 
 TEST_CASE("sqlite user pools: evict and evict_all safe with active handles", "[db][sqlite][multi_user]") {

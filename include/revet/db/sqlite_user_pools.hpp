@@ -77,6 +77,7 @@ public:
         bool is_creator = false;
         std::function<void(Handle<Write>&)> init;
         std::filesystem::path db_path;
+        std::uint64_t gen = 0;
 
         {
             const std::scoped_lock lock(mu_);
@@ -87,11 +88,14 @@ public:
             if (const auto pit = pending_.find(key); pit != pending_.end()) {
                 inflight = pit->second;
             } else {
+                // Prepare throwing operations BEFORE inserting into pending_ so an exception
+                // can never leave a permanently wedged pending_ entry.
+                init = init_hook_;
+                db_path = users_root_ / key / filename_;
+                gen = generation_;
                 inflight = std::make_shared<Pending>();
                 pending_.emplace(key, inflight);
                 is_creator = true;
-                init = init_hook_;
-                db_path = users_root_ / key / filename_;
             }
         }
 
@@ -117,17 +121,19 @@ public:
 
             {
                 const std::scoped_lock lock(mu_);
-                auto node_it = lru_.emplace(lru_.begin(), key, pool);
-                try {
-                    index_.emplace(key, node_it);
-                } catch (...) {
-                    lru_.erase(node_it);
-                    throw;
-                }
-                while (lru_.size() > max_open_pools_) {
-                    const auto victim = std::prev(lru_.end());
-                    index_.erase(victim->first);
-                    evicted.splice(evicted.end(), lru_, victim);
+                if (gen == generation_) {
+                    auto node_it = lru_.emplace(lru_.begin(), key, pool);
+                    try {
+                        index_.emplace(key, node_it);
+                    } catch (...) {
+                        lru_.erase(node_it);
+                        throw;
+                    }
+                    while (lru_.size() > max_open_pools_) {
+                        const auto victim = std::prev(lru_.end());
+                        index_.erase(victim->first);
+                        evicted.splice(evicted.end(), lru_, victim);
+                    }
                 }
                 pending_.erase(key);
             }
@@ -182,6 +188,7 @@ public:
         LruList evicted;
         {
             const std::scoped_lock lock(mu_);
+            ++generation_;
             const auto it = index_.find(std::string(user));
             if (it == index_.end()) {
                 return;
@@ -195,20 +202,36 @@ public:
         LruList evicted;
         {
             const std::scoped_lock lock(mu_);
+            ++generation_;
             evicted.swap(lru_);
             index_.clear();
         }
     }
 
     [[nodiscard]] auto list_users() const -> std::vector<std::string> {
+        namespace fs = std::filesystem;
         std::vector<std::string> users;
         std::error_code ec;
-        for (const auto& entry : std::filesystem::directory_iterator(users_root_, ec)) {
-            if (!entry.is_directory(ec)) {
+        auto it = fs::directory_iterator(users_root_, ec);
+        if (ec) {
+            return users;
+        }
+        for (const auto end = fs::directory_iterator{}; it != end; it.increment(ec)) {
+            if (ec) {
+                ec.clear();
                 continue;
             }
-            const std::string name = entry.path().filename().string();
-            if (web::user::is_valid_id(name) && std::filesystem::is_regular_file(entry.path() / filename_, ec)) {
+            const auto st = fs::symlink_status(it->path(), ec);
+            if (ec || st.type() != fs::file_type::directory) {
+                ec.clear();
+                continue;
+            }
+            const std::string name = it->path().filename().string();
+            if (!web::user::is_valid_id(name)) {
+                continue;
+            }
+            const auto db_st = fs::symlink_status(it->path() / filename_, ec);
+            if (!ec && db_st.type() == fs::file_type::regular) {
                 users.push_back(name);
             }
         }
@@ -264,6 +287,7 @@ private:
     std::size_t max_open_pools_;
 
     mutable std::mutex mu_;
+    std::uint64_t generation_ = 0;
     LruList lru_;
     std::unordered_map<std::string, LruList::iterator> index_;
     std::unordered_map<std::string, std::shared_ptr<Pending>> pending_;

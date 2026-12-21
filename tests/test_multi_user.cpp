@@ -423,12 +423,15 @@ TEST_CASE("dev_switcher: disabled by default and ignores untrusted peers", "[mul
     const ContextReset reset;
     struct ResetDevSwitch {
         ~ResetDevSwitch() {
-            wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
+            auto& st = wu::detail::dev_switch_state();
+            const std::scoped_lock lk(st.mu);
+            st.active.store(false, std::memory_order_release);
+            st.opts.reset();
         }
     };
     const ResetDevSwitch rds;
     const ScopedEnv off("REVET_DEV_USER_SWITCH", nullptr);
-    const wu::DevSwitchOptions opts{};
+    wu::install_dev_switcher();
 
     web::Request req = make_req("/home", "127.0.0.1", "alice");
     req.cookies.data["revet_dev_user"] = "bob";
@@ -438,8 +441,11 @@ TEST_CASE("dev_switcher: disabled by default and ignores untrusted peers", "[mul
 
     // Even when enabled, untrusted peer cannot use dev_switcher cookie or POST endpoint.
     const ScopedEnv on("REVET_DEV_USER_SWITCH", "1");
-    wu::detail::dev_switch_state().opts = opts;
-    wu::detail::dev_switch_state().active.store(true, std::memory_order_release);
+    const wu::DevSwitchOptions opts{};
+    wu::install_dev_switcher(opts);
+
+    // Endpoint under /api is rejected so CSRF cannot be bypassed.
+    REQUIRE_THROWS_AS(wu::install_dev_switcher({.endpoint = "/api/dev-user"}), std::invalid_argument);
 
     web::Request untrusted = make_req("/home", "203.0.113.9");
     untrusted.cookies.data["revet_dev_user"] = "bob";
@@ -456,14 +462,16 @@ TEST_CASE("dev_switcher: switches user on POST and validates ids/redirect", "[mu
     const ContextReset reset;
     struct ResetDevSwitch {
         ~ResetDevSwitch() {
-            wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
+            auto& st = wu::detail::dev_switch_state();
+            const std::scoped_lock lk(st.mu);
+            st.active.store(false, std::memory_order_release);
+            st.opts.reset();
         }
     };
     const ResetDevSwitch rds;
     const ScopedEnv on("REVET_DEV_USER_SWITCH", "1");
     const wu::DevSwitchOptions opts{};
-    wu::detail::dev_switch_state().opts = opts;
-    wu::detail::dev_switch_state().active.store(true, std::memory_order_release);
+    wu::install_dev_switcher(opts);
 
     // POST valid user + safe redirect.
     web::Request post;
@@ -505,19 +513,23 @@ TEST_CASE("dev_switcher: switches user on POST and validates ids/redirect", "[mu
     REQUIRE(cleared.cookies.has("revet_dev_user"));
     REQUIRE(cleared.cookies.get_view("revet_dev_user").empty());
 
-    // Cookie overrides active user BEFORE require().
+    // Cookie overrides active user BEFORE require(), respecting guard trust flags.
     web::Request get = make_req("/home", "127.0.0.1", "alice");
     get.cookies.data["revet_dev_user"] = "bob";
     std::string seen;
     REQUIRE(run(wu::require(), get, &seen).status == 200);
     REQUIRE(seen == "bob");
+    REQUIRE(run(wu::require({.trust_loopback = false}), get, &seen).status == 401);
 }
 
 TEST_CASE("account_menu: renders active user and dev switcher only when installed", "[multi_user]") {
     const ContextReset reset;
     struct ResetDevSwitch {
         ~ResetDevSwitch() {
-            wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
+            auto& st = wu::detail::dev_switch_state();
+            const std::scoped_lock lk(st.mu);
+            st.active.store(false, std::memory_order_release);
+            st.opts.reset();
         }
     };
     const ResetDevSwitch rds;
@@ -528,7 +540,6 @@ TEST_CASE("account_menu: renders active user and dev switcher only when installe
 
     {
         const wu::ScopedUser scope("alice");
-        wu::detail::dev_switch_state().active.store(false, std::memory_order_release);
         const std::string prod_html =
             wu::account_menu(req, {.switch_url = "/switch", .logout_url = "/logout", .dev_users = {"alice", "bob"}})
                 .str;
@@ -538,14 +549,21 @@ TEST_CASE("account_menu: renders active user and dev switcher only when installe
         REQUIRE_FALSE(prod_html.contains("Switch user (dev)"));
         REQUIRE_FALSE(prod_html.contains("/_revet/dev-user"));
 
-        wu::detail::dev_switch_state().opts = wu::DevSwitchOptions{};
-        wu::detail::dev_switch_state().active.store(true, std::memory_order_release);
+        const ScopedEnv on("REVET_DEV_USER_SWITCH", "1");
+        wu::install_dev_switcher();
         const std::string dev_html =
             wu::account_menu(req, {.switch_url = "/switch", .logout_url = "/logout", .dev_users = {"alice", "bob"}})
                 .str;
         REQUIRE(dev_html.contains("Switch user (dev)"));
         REQUIRE(dev_html.contains("/_revet/dev-user"));
         REQUIRE(dev_html.contains("bob"));
+
+        // Dev badge & reset button render while impersonating even when dev_users is empty.
+        web::Request imp = req;
+        imp.cookies.data["revet_dev_user"] = "bob";
+        const std::string imp_html = wu::account_menu(imp, {.logout_url = "/logout"}).str;
+        REQUIRE(imp_html.contains("rv-acct-badge"));
+        REQUIRE(imp_html.contains("Reset to signed-in user"));
 
         // Untrusted peer must not see dev_users list even when dev switcher is active.
         const web::Request untrusted_req = make_req("/", "203.0.113.9", "alice");
@@ -556,6 +574,25 @@ TEST_CASE("account_menu: renders active user and dev switcher only when installe
         REQUIRE_FALSE(untrusted_html.contains("Switch user (dev)"));
         REQUIRE_FALSE(untrusted_html.contains("bob"));
     }
+}
+
+TEST_CASE("ScopedUser: self-aliasing view and ownerless API key fail closed", "[multi_user]") {
+    const ContextReset reset;
+    {
+        const wu::ScopedUser outer("alice_long_identifier_past_sso_buffer");
+        const wu::ScopedUser inner(wu::current(), wu::detail::AlreadyValidated{});
+        REQUIRE(wu::current() == "alice_long_identifier_past_sso_buffer");
+    }
+    REQUIRE_FALSE(wu::current_opt().has_value());
+
+    // Ownerless API key does not fall through to Remote-User header.
+    auto& states = web::Context::current().states;
+    states[std::type_index(typeid(web::detail::PrincipalKey<web::auth::api_keys::Key>))] =
+        web::auth::api_keys::Key{.id = "k1", .name = "svc", .owner = ""};
+    const web::Request req = make_req("/api", "127.0.0.1", "alice");
+    const auto r = run(wu::require(), req);
+    REQUIRE(r.status == 401);
+    REQUIRE(r.content_type == "application/json");
 }
 
 TEST_CASE("ensure_data_dir: rejects symlink at user directory", "[multi_user]") {
