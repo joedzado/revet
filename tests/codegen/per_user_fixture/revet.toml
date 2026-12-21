@@ -6,7 +6,6 @@ type = "sqlite"
 path = "app/data/notes.db"
 per_user = true
 max_open_pools = 16
-owner = "env:APP_OWNER"
 default = true
 
 [resources.scratch]

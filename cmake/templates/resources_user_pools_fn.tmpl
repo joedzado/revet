@@ -3,7 +3,6 @@ inline db::sqlite::UserPools& _user_pools_$name() {
         .base_path = "$path",
         .pool_size = $pool,
         .max_open_pools = $max_open_pools,
-        .owner = "$owner",
     }};
     return p;
 }

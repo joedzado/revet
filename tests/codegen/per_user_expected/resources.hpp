@@ -14,7 +14,6 @@ inline db::sqlite::UserPools& _user_pools_notes() {
         .base_path = "app/data/notes.db",
         .pool_size = 2,
         .max_open_pools = 16,
-        .owner = "env:APP_OWNER",
     }};
     return p;
 }
@@ -24,7 +23,6 @@ inline db::sqlite::UserPools& _user_pools_scratch() {
         .base_path = "app/data/scratch.db",
         .pool_size = 3,
         .max_open_pools = 32,
-        .owner = "",
     }};
     return p;
 }

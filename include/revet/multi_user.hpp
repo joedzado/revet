@@ -176,48 +176,6 @@ struct AlreadyValidated {};
 
 namespace detail {
 
-[[nodiscard]] inline auto resolve_owner_view(std::string_view spec) -> std::string_view {
-    if (spec.empty()) {
-        return {};
-    }
-    std::string_view resolved;
-    if (spec.starts_with("env:")) {
-        const std::string_view var = spec.substr(4);
-        if (var.empty()) {
-            return {};
-        }
-        const char* val = nullptr;
-        if (var.size() < 128) {
-            std::array<char, 128> buf{};
-            std::memcpy(buf.data(), var.data(), var.size());
-            val = std::getenv(buf.data());
-        } else {
-            const std::string owned(var);
-            val = std::getenv(owned.c_str());
-        }
-        if (val == nullptr || *val == '\0') {
-            return {};
-        }
-        resolved = val;
-    } else {
-        resolved = spec;
-    }
-    if (!is_valid_id(resolved)) {
-        throw std::invalid_argument("web::user: invalid owner id");
-    }
-    return resolved;
-}
-
-} // namespace detail
-
-// Resolves an owner spec ("" | "env:VAR" | literal user id).
-// Empty/unset specs return ""; non-empty invalid ids throw std::invalid_argument.
-[[nodiscard]] inline auto resolve_owner(std::string_view spec) -> std::string {
-    return std::string(detail::resolve_owner_view(spec));
-}
-
-namespace detail {
-
 [[gnu::noinline]] [[nodiscard]] constexpr auto is_ipv6_loopback_slow(std::string_view ip) noexcept -> bool {
     // Parse RFC 4291 IPv6 text into 8 16-bit words without libc inet_pton.
     // NOLINTBEGIN(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
@@ -599,80 +557,11 @@ struct ViewResolveResult {
     };
 }
 
-// Like require(), and additionally requires the authenticated user to match
-// the resolved owner_spec. Empty/unset owner_spec fails closed with 403.
-[[nodiscard]] inline auto require_owner(std::string_view owner_spec, Options opts = {}) -> Middleware {
-    std::string resolved_owner = resolve_owner(owner_spec);
-    std::string lower_header = detail::ascii_lower(opts.header);
-    if (!opts.resolver) {
-        return [resolved_owner = std::move(resolved_owner), lower_header = std::move(lower_header),
-                trust_loopback = opts.trust_loopback, trust_configured_proxies = opts.trust_configured_proxies,
-                allow_empty_peer = opts.allow_empty_peer_for_tests, accept_api_key = opts.accept_api_key_owner,
-                on_unauth = std::move(opts.on_unauthenticated)](const Request& req, const Next& next) -> Response {
-            if (resolved_owner.empty()) {
-                return detail::default_forbidden(req);
-            }
-            const auto res = detail::resolve_view_only(req, lower_header, trust_loopback, trust_configured_proxies,
-                                                       allow_empty_peer, accept_api_key);
-            switch (res.status) {
-                case detail::ResolveStatus::already_set:
-                    if (Context::current().user != resolved_owner) {
-                        return detail::default_forbidden(req);
-                    }
-                    return next();
-                case detail::ResolveStatus::invalid:
-                    return detail::default_bad_request(req, res.error);
-                case detail::ResolveStatus::none:
-                    return on_unauth ? on_unauth(req) : detail::default_unauthenticated(req);
-                case detail::ResolveStatus::resolved: {
-                    if (res.user_view != resolved_owner) {
-                        return detail::default_forbidden(req);
-                    }
-                    const ScopedUser scope(res.user_view, detail::AlreadyValidated{});
-                    return next();
-                }
-            }
-            return detail::default_forbidden(req);
-        };
-    }
-    return [resolved_owner = std::move(resolved_owner), opts = std::move(opts),
-            lower_header = std::move(lower_header)](const Request& req, const Next& next) -> Response {
-        if (resolved_owner.empty()) {
-            return detail::default_forbidden(req);
-        }
-        const auto res = detail::resolve_from_request(req, opts, lower_header);
-        switch (res.status) {
-            case detail::ResolveStatus::already_set:
-                if (Context::current().user != resolved_owner) {
-                    return detail::default_forbidden(req);
-                }
-                return next();
-            case detail::ResolveStatus::invalid:
-                return detail::default_bad_request(req, res.error);
-            case detail::ResolveStatus::none:
-                return opts.on_unauthenticated ? opts.on_unauthenticated(req) : detail::default_unauthenticated(req);
-            case detail::ResolveStatus::resolved: {
-                const auto uid = res.view();
-                if (uid != resolved_owner) {
-                    return detail::default_forbidden(req);
-                }
-                const ScopedUser scope(uid, detail::AlreadyValidated{});
-                return next();
-            }
-        }
-        return detail::default_forbidden(req);
-    };
-}
-
-// Returns base when user matches a non-empty resolved owner, else base/"users"/user.
-[[nodiscard]] inline auto data_dir(std::string_view user, const std::filesystem::path& base = web::data_dir(),
-                                   std::string_view owner = {}) -> std::filesystem::path {
+// Returns base/"users"/user after validating user.
+[[nodiscard]] inline auto data_dir(std::string_view user, const std::filesystem::path& base = web::data_dir())
+    -> std::filesystem::path {
     if (!is_valid_id(user)) {
         throw std::invalid_argument("web::user: invalid user id");
-    }
-    const std::string_view resolved_owner = detail::resolve_owner_view(owner);
-    if (!resolved_owner.empty() && user == resolved_owner) {
-        return base;
     }
     const auto& base_str = base.native();
     std::string out;
@@ -716,28 +605,23 @@ inline void ensure_private_dir(const std::filesystem::path& dir) {
 
 } // namespace detail
 
-// Creates the user's data directory if missing. For non-owner directories, creates
-// users/ and the user dir atomically with 0700 permissions (no world-readable window).
-[[nodiscard]] inline auto ensure_data_dir(std::string_view user, const std::filesystem::path& base = web::data_dir(),
-                                          std::string_view owner = {}) -> std::filesystem::path {
-    const std::filesystem::path dir = data_dir(user, base, owner);
-    if (dir == base) {
-        std::filesystem::create_directories(dir);
-        return dir;
-    }
+// Creates users/ and the user's data directory atomically with 0700 permissions (no world-readable window).
+[[nodiscard]] inline auto ensure_data_dir(std::string_view user, const std::filesystem::path& base = web::data_dir())
+    -> std::filesystem::path {
+    const std::filesystem::path dir = data_dir(user, base);
     detail::ensure_private_dir(base / "users");
     detail::ensure_private_dir(dir);
     return dir;
 }
 
-[[nodiscard]] inline auto current_data_dir(const std::filesystem::path& base = web::data_dir(),
-                                           std::string_view owner = {}) -> std::filesystem::path {
-    return data_dir(current(), base, owner);
+[[nodiscard]] inline auto current_data_dir(const std::filesystem::path& base = web::data_dir())
+    -> std::filesystem::path {
+    return data_dir(current(), base);
 }
 
-[[nodiscard]] inline auto ensure_current_data_dir(const std::filesystem::path& base = web::data_dir(),
-                                                  std::string_view owner = {}) -> std::filesystem::path {
-    return ensure_data_dir(current(), base, owner);
+[[nodiscard]] inline auto ensure_current_data_dir(const std::filesystem::path& base = web::data_dir())
+    -> std::filesystem::path {
+    return ensure_data_dir(current(), base);
 }
 
 // ── Dev user switcher & snap-in account menu ──────────────────────────────────
@@ -861,8 +745,8 @@ inline constexpr std::string_view k_account_menu_css =
 } // namespace detail
 
 // One-line setup in site_init(): registers the POST endpoint route (runs behind
-// global CSRF middleware) and enables dev-cookie resolution inside identify/require/
-// require_owner ONLY when opts.env_var == "1" (zero route/overhead in prod).
+// global CSRF middleware) and enables dev-cookie resolution inside identify/require
+// ONLY when opts.env_var == "1" (zero route/overhead in prod).
 inline void install_dev_switcher(DevSwitchOptions opts = {}) {
     if (!dev_switch_enabled(opts.env_var)) {
         return;

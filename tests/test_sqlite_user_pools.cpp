@@ -79,29 +79,20 @@ void create_items_schema(db::sqlite::Handle<db::Write>& w) {
 
 } // namespace
 
-TEST_CASE("sqlite user pools: owner uses legacy base_path with existing rows", "[db][sqlite][multi_user]") {
+TEST_CASE("sqlite user pools: uniform per-user paths with 0700 directories", "[db][sqlite][multi_user]") {
     const TempDir dir;
     const fs::path base = dir.path / "app.db";
 
-    {
-        db::sqlite::Pool legacy(base.string(), 1);
-        db::sqlite::Handle<db::Write> w(legacy);
-        create_items_schema(w);
-        w.exec("INSERT INTO items (val) VALUES (?)", std::string("legacy_row"));
-    }
-
-    db::sqlite::UserPools pools(base.string(), 2, 8, "owner");
+    db::sqlite::UserPools pools(base.string(), 2, 8);
     pools.set_init(create_items_schema);
 
-    REQUIRE(pools.path_for("owner") == base);
+    REQUIRE(pools.path_for("alice") == dir.path / "users" / "alice" / "app.db");
     REQUIRE(pools.path_for("second") == dir.path / "users" / "second" / "app.db");
-    REQUIRE(pools.owner() == "owner");
     REQUIRE(pools.base_path() == base);
 
     {
-        const auto owner_r = pools.handle_for<db::Read>("owner");
-        REQUIRE(owner_r.scalar<std::int64_t>("SELECT COUNT(*) FROM items").value_or(-1) == 1);
-        REQUIRE(owner_r.scalar<std::string>("SELECT val FROM items").value_or("") == "legacy_row");
+        auto w = pools.handle_for<db::Write>("alice");
+        w.exec("INSERT INTO items (val) VALUES (?)", std::string("alice_row"));
     }
 
     {
@@ -109,6 +100,7 @@ TEST_CASE("sqlite user pools: owner uses legacy base_path with existing rows", "
         REQUIRE(second_r.scalar<std::int64_t>("SELECT COUNT(*) FROM items").value_or(-1) == 0);
     }
 
+    REQUIRE(fs::exists(dir.path / "users" / "alice" / "app.db"));
     REQUIRE(fs::exists(dir.path / "users" / "second" / "app.db"));
 
     struct stat users_st{};
@@ -245,11 +237,11 @@ TEST_CASE("sqlite user pools: evict and evict_all safe with active handles", "[d
 TEST_CASE("sqlite user pools: list_users returns sorted valid users and ignores invalid dirs",
           "[db][sqlite][multi_user]") {
     const TempDir dir;
-    db::sqlite::UserPools pools((dir.path / "data.db").string(), 2, 8, "owner");
+    db::sqlite::UserPools pools((dir.path / "data.db").string(), 2, 8);
     pools.set_init(create_items_schema);
 
     (void)pools.handle_for<db::Read>("zulu");
-    (void)pools.handle_for<db::Read>("owner");
+    (void)pools.handle_for<db::Read>("alpha");
     (void)pools.handle_for<db::Read>("bravo");
 
     // Invalid directory name and directory missing the DB file should be ignored.
@@ -262,7 +254,7 @@ TEST_CASE("sqlite user pools: list_users returns sorted valid users and ignores 
     fs::create_directories(dir.path / "users" / "emptyuser");
 
     const auto users = pools.list_users();
-    REQUIRE(users == std::vector<std::string>{"bravo", "owner", "zulu"});
+    REQUIRE(users == std::vector<std::string>{"alpha", "bravo", "zulu"});
 }
 
 TEST_CASE("sqlite user pools: backup_user writes readable backup", "[db][sqlite][multi_user]") {
@@ -291,23 +283,19 @@ TEST_CASE("sqlite user pools: backup_user writes readable backup", "[db][sqlite]
     REQUIRE(r.scalar<std::string>("SELECT val FROM items").value_or("") == "persisted");
 }
 
-TEST_CASE("sqlite user pools: env var resolution for base_path and owner", "[db][sqlite][multi_user]") {
+TEST_CASE("sqlite user pools: env var resolution for base_path", "[db][sqlite][multi_user]") {
     const TempDir dir;
     const fs::path base = dir.path / "env_app.db";
     const EnvGuard db_env("REVET_TEST_UP_DB", base.c_str());
-    const EnvGuard owner_env("REVET_TEST_UP_OWNER", "env_owner");
 
     db::sqlite::UserPools pools(db::sqlite::UserPoolOptions{
         .base_path = "env:REVET_TEST_UP_DB",
         .pool_size = 2,
         .max_open_pools = 4,
-        .owner = "env:REVET_TEST_UP_OWNER",
     });
     pools.set_init(create_items_schema);
 
     REQUIRE(pools.base_path() == base);
-    REQUIRE(pools.owner() == "env_owner");
-    REQUIRE(pools.path_for("env_owner") == base);
     REQUIRE(pools.path_for("guest") == dir.path / "users" / "guest" / "env_app.db");
 }
 

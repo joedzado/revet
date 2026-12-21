@@ -69,54 +69,22 @@ auto bench_guard_require() -> double {
     return dt / static_cast<double>(k_iters);
 }
 
-auto bench_guard_require_owner() -> double {
-    web::Context::current().reset();
-    const auto mw = wu::require_owner("alice");
-    web::Request req;
-    req.method = web::Method::GET;
-    req.path = web::Url("/admin");
-    req.peer_ip = "127.0.0.1";
-    req.headers.data["remote-user"] = "alice";
-
-    auto handler = [](const web::Request&) -> web::Response {
-        const auto u = wu::current();
-        do_not_optimize(u);
-        return {.body = "ok", .status = web::status::ok};
-    };
-    const std::vector<web::Middleware> chain{mw};
-
-    constexpr int k_iters = 500'000;
-    for (int i = 0; i < 5'000; ++i) {
-        auto r = web::dispatch(req, handler, chain);
-        do_not_optimize(r.status);
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < k_iters; ++i) {
-        auto r = web::dispatch(req, handler, chain);
-        do_not_optimize(r.status);
-    }
-    const auto dt = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-    return dt / static_cast<double>(k_iters);
-}
-
-auto bench_data_dir_env_owner() -> double {
-    ::setenv("REVET_BENCH_OWNER", "owner0", 1);
+auto bench_data_dir() -> double {
     web::Context::current().reset();
     const wu::ScopedUser scope("alice");
     const fs::path base("/var/app/data");
 
     constexpr int k_iters = 1'000'000;
     for (int i = 0; i < 10'000; ++i) {
-        auto p = wu::current_data_dir(base, "env:REVET_BENCH_OWNER");
+        auto p = wu::current_data_dir(base);
         do_not_optimize(p);
     }
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < k_iters; ++i) {
-        auto p = wu::current_data_dir(base, "env:REVET_BENCH_OWNER");
+        auto p = wu::current_data_dir(base);
         do_not_optimize(p);
     }
     const auto dt = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count();
-    ::unsetenv("REVET_BENCH_OWNER");
     return dt / static_cast<double>(k_iters);
 }
 
@@ -142,13 +110,13 @@ auto bench_is_loopback_ip() -> double {
 
 auto bench_user_pools_hit() -> double {
     const TempDir dir("hit");
-    db::sqlite::UserPools pools((dir.path / "app.db").string(), 2, 16, "owner0");
+    db::sqlite::UserPools pools((dir.path / "app.db").string(), 2, 16);
     pools.set_init([](db::sqlite::Handle<db::Write>& h) -> void {
         h.exec("CREATE TABLE IF NOT EXISTS kv (k INTEGER PRIMARY KEY, v TEXT)");
         h.exec("INSERT OR IGNORE INTO kv (k, v) VALUES (1, 'hello')");
     });
 
-    const std::array<std::string, 8> users = {"owner0", "u1", "u2", "u3", "u4", "u5", "u6", "u7"};
+    const std::array<std::string, 8> users = {"u0", "u1", "u2", "u3", "u4", "u5", "u6", "u7"};
     for (const auto& u : users) {
         (void)pools.handle_for<db::Read>(u);
     }
@@ -172,7 +140,7 @@ auto bench_user_pools_hit() -> double {
 
 auto bench_user_pools_concurrent() -> double {
     const TempDir dir("conc");
-    db::sqlite::UserPools pools((dir.path / "app.db").string(), 4, 32, "owner0");
+    db::sqlite::UserPools pools((dir.path / "app.db").string(), 4, 32);
     pools.set_init([](db::sqlite::Handle<db::Write>& h) -> void {
         h.exec("CREATE TABLE IF NOT EXISTS kv (k INTEGER PRIMARY KEY, v TEXT)");
         h.exec("INSERT OR IGNORE INTO kv (k, v) VALUES (1, 'hello')");
@@ -181,8 +149,7 @@ auto bench_user_pools_concurrent() -> double {
     constexpr int k_users = 16;
     std::vector<std::string> users;
     users.reserve(k_users);
-    users.emplace_back("owner0");
-    for (int i = 1; i < k_users; ++i) {
+    for (int i = 0; i < k_users; ++i) {
         users.push_back("user" + std::to_string(i));
     }
     for (const auto& u : users) {
@@ -217,9 +184,8 @@ auto bench_user_pools_concurrent() -> double {
 
 auto bench_user_pools_list() -> double {
     const TempDir dir("list");
-    db::sqlite::UserPools pools((dir.path / "app.db").string(), 1, 8, "owner0");
-    (void)pools.handle_for<db::Read>("owner0");
-    for (int i = 1; i < 64; ++i) {
+    db::sqlite::UserPools pools((dir.path / "app.db").string(), 1, 8);
+    for (int i = 0; i < 64; ++i) {
         (void)pools.handle_for<db::Read>("user_" + std::to_string(i));
     }
 
@@ -242,7 +208,7 @@ auto bench_user_pools_list() -> double {
 
 auto main(int argc, char** argv) -> int {
     if (argc < 2) {
-        std::cerr << "usage: multi_user_bench <guard_require|guard_require_owner|data_dir_env_owner|is_loopback_ip|"
+        std::cerr << "usage: multi_user_bench <guard_require|data_dir|is_loopback_ip|"
                      "user_pools_hit|user_pools_concurrent|user_pools_list>\n";
         return 2;
     }
@@ -250,10 +216,8 @@ auto main(int argc, char** argv) -> int {
     double ns = 0.0;
     if (name == "guard_require") {
         ns = bench_guard_require();
-    } else if (name == "guard_require_owner") {
-        ns = bench_guard_require_owner();
-    } else if (name == "data_dir_env_owner") {
-        ns = bench_data_dir_env_owner();
+    } else if (name == "data_dir") {
+        ns = bench_data_dir();
     } else if (name == "is_loopback_ip") {
         ns = bench_is_loopback_ip();
     } else if (name == "user_pools_hit") {

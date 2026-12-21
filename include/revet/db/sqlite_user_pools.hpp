@@ -40,20 +40,17 @@ struct UserPoolOptions {
     std::string base_path; // supports "env:VAR"
     int pool_size = 2;
     std::size_t max_open_pools = 32;
-    std::string owner; // optional owner username or "env:VAR"
 };
 
 // Bounded LRU cache of per-user SQLite pools.
-// The configured owner keeps the legacy base_path; every other user gets
-// <base_dir>/users/<user>/<filename> inside 0700 directories.
+// Every user gets <base_dir>/users/<user>/<filename> inside 0700 directories.
 class UserPools {
 public:
     explicit UserPools(const UserPoolOptions& opts)
         : base_path_(resolve_base_path(opts.base_path)), filename_(base_path_.filename()),
           users_root_((base_path_.parent_path().empty() ? std::filesystem::path(".") : base_path_.parent_path()) /
                       "users"),
-          pool_size_(opts.pool_size), max_open_pools_(opts.max_open_pools),
-          owner_(web::user::resolve_owner(opts.owner)) {
+          pool_size_(opts.pool_size), max_open_pools_(opts.max_open_pools) {
         if (pool_size_ <= 0) {
             throw std::invalid_argument("db::sqlite::UserPools: pool_size must be positive");
         }
@@ -62,13 +59,11 @@ public:
         }
     }
 
-    explicit UserPools(std::string_view base_path, int pool_size = 2, std::size_t max_open_pools = 32,
-                       std::string_view owner = {})
+    explicit UserPools(std::string_view base_path, int pool_size = 2, std::size_t max_open_pools = 32)
         : UserPools(UserPoolOptions{
               .base_path = std::string(base_path),
               .pool_size = pool_size,
               .max_open_pools = max_open_pools,
-              .owner = std::string(owner),
           }) {}
 
     ~UserPools() = default;
@@ -85,9 +80,6 @@ public:
 
     [[nodiscard]] auto path_for(std::string_view user) const -> std::filesystem::path {
         validate_user(user);
-        if (!owner_.empty() && user == owner_) {
-            return base_path_;
-        }
         return users_root_ / std::string(user) / filename_;
     }
 
@@ -97,7 +89,6 @@ public:
         std::shared_ptr<Pending> inflight;
         bool is_creator = false;
         std::function<void(Handle<Write>&)> init;
-        bool is_owner = false;
         std::filesystem::path db_path;
 
         {
@@ -113,8 +104,7 @@ public:
                 pending_.emplace(key, inflight);
                 is_creator = true;
                 init = init_hook_;
-                is_owner = !owner_.empty() && key == owner_;
-                db_path = is_owner ? base_path_ : (users_root_ / key / filename_);
+                db_path = users_root_ / key / filename_;
             }
         }
 
@@ -129,19 +119,8 @@ public:
 
         LruList evicted;
         try {
-            if (is_owner) {
-                if (const auto parent = db_path.parent_path(); !parent.empty()) {
-                    std::error_code ec;
-                    std::filesystem::create_directories(parent, ec);
-                    if (ec) {
-                        throw std::filesystem::filesystem_error("db::sqlite::UserPools: cannot create parent directory",
-                                                                parent, ec);
-                    }
-                }
-            } else {
-                web::user::detail::ensure_private_dir(users_root_);
-                web::user::detail::ensure_private_dir(db_path.parent_path());
-            }
+            web::user::detail::ensure_private_dir(users_root_);
+            web::user::detail::ensure_private_dir(db_path.parent_path());
 
             auto pool = std::make_shared<Pool>(db_path.string(), pool_size_);
             if (init) {
@@ -213,10 +192,6 @@ public:
         return max_open_pools_;
     }
 
-    [[nodiscard]] auto owner() const noexcept -> std::string_view {
-        return owner_;
-    }
-
     [[nodiscard]] auto base_path() const noexcept -> const std::filesystem::path& {
         return base_path_;
     }
@@ -245,10 +220,6 @@ public:
 
     [[nodiscard]] auto list_users() const -> std::vector<std::string> {
         std::vector<std::string> users;
-        struct stat st{};
-        if (!owner_.empty() && ::stat(base_path_.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-            users.push_back(owner_);
-        }
         // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-bounds-constant-array-index,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,modernize-use-integer-sign-comparison)
         const web::c_api::UniqueFd dir_fd(::open(users_root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (!dir_fd) {
@@ -257,9 +228,6 @@ public:
         const std::string& fname = filename_.native();
         const auto check_user = [&](std::string_view name) -> void {
             if (!web::user::is_valid_id(name)) {
-                return;
-            }
-            if (!owner_.empty() && name == owner_) {
                 return;
             }
             const std::size_t need = name.size() + 1 + fname.size();
@@ -418,7 +386,6 @@ private:
     std::filesystem::path users_root_;
     int pool_size_;
     std::size_t max_open_pools_;
-    std::string owner_;
 
     mutable std::mutex mu_;
     LruList lru_;

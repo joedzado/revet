@@ -149,31 +149,6 @@ TEST_CASE("is_valid_id: rejects unsafe, uppercase, traversal, and oversized ids"
     REQUIRE_FALSE(wu::is_valid_id("caf\xc3\xa9"));
 }
 
-TEST_CASE("resolve_owner: handles literal, empty, env:, and invalid values", "[multi_user]") {
-    REQUIRE(wu::resolve_owner("").empty());
-    REQUIRE(wu::resolve_owner("alice") == "alice");
-    REQUIRE(wu::resolve_owner("env:").empty());
-    REQUIRE_THROWS_AS(wu::resolve_owner("Alice"), std::invalid_argument);
-    REQUIRE_THROWS_AS(wu::resolve_owner("../root"), std::invalid_argument);
-
-    {
-        const ScopedEnv unset("REVET_TEST_OWNER_UNSET", nullptr);
-        REQUIRE(wu::resolve_owner("env:REVET_TEST_OWNER_UNSET").empty());
-    }
-    {
-        const ScopedEnv empty("REVET_TEST_OWNER_EMPTY", "");
-        REQUIRE(wu::resolve_owner("env:REVET_TEST_OWNER_EMPTY").empty());
-    }
-    {
-        const ScopedEnv ok("REVET_TEST_OWNER_OK", "owner-1");
-        REQUIRE(wu::resolve_owner("env:REVET_TEST_OWNER_OK") == "owner-1");
-    }
-    {
-        const ScopedEnv bad("REVET_TEST_OWNER_BAD", "BadOwner");
-        REQUIRE_THROWS_AS(wu::resolve_owner("env:REVET_TEST_OWNER_BAD"), std::invalid_argument);
-    }
-}
-
 TEST_CASE("is_loopback_ip: validates IPv4, IPv6, brackets, and mapped loopback", "[multi_user]") {
     REQUIRE(wu::is_loopback_ip("127.0.0.1"));
     REQUIRE(wu::is_loopback_ip("127.42.0.99"));
@@ -361,53 +336,6 @@ TEST_CASE("require: returns 401 on missing or spoofed user and supports custom c
     REQUIRE(redir.location == "/login");
 }
 
-TEST_CASE("require_owner: enforces owner match and fails closed on empty owner", "[multi_user]") {
-    const ContextReset reset;
-    REQUIRE_THROWS_AS(wu::require_owner("BadOwner"), std::invalid_argument);
-
-    // Empty owner fails closed with 403 even with a valid user header.
-    bool reached = false;
-    const auto mw_empty = wu::require_owner("");
-    auto closed = run(mw_empty, make_req("/admin", "127.0.0.1", "alice"), nullptr, &reached);
-    REQUIRE_FALSE(reached);
-    REQUIRE(closed.status == 403);
-
-    const ScopedEnv unset("REVET_TEST_REQ_OWNER", nullptr);
-    const auto mw_unset = wu::require_owner("env:REVET_TEST_REQ_OWNER");
-    REQUIRE(run(mw_unset, make_req("/api/admin", "127.0.0.1", "alice"), nullptr, &reached).status == 403);
-
-    const ScopedEnv set("REVET_TEST_REQ_OWNER", "alice");
-    const auto mw_owner = wu::require_owner("env:REVET_TEST_REQ_OWNER");
-
-    // Unauthenticated -> 401.
-    REQUIRE(run(mw_owner, make_req("/admin"), nullptr, &reached).status == 401);
-    REQUIRE_FALSE(reached);
-
-    // Wrong user -> 403.
-    auto forb_page = run(mw_owner, make_req("/admin", "127.0.0.1", "bob"), nullptr, &reached);
-    REQUIRE_FALSE(reached);
-    REQUIRE(forb_page.status == 403);
-    REQUIRE(forb_page.content_type == "text/plain; charset=utf-8");
-
-    auto forb_api = run(mw_owner, make_req("/api/admin", "127.0.0.1", "bob"), nullptr, &reached);
-    REQUIRE_FALSE(reached);
-    REQUIRE(forb_api.status == 403);
-    REQUIRE(forb_api.content_type == "application/json");
-
-    // Matching user -> 200.
-    std::string seen;
-    auto ok = run(mw_owner, make_req("/admin", "127.0.0.1", "alice"), &seen, &reached);
-    REQUIRE(ok.status == 200);
-    REQUIRE(reached);
-    REQUIRE(seen == "alice");
-
-    // Pre-existing non-owner context user -> 403.
-    const wu::ScopedUser pre("bob");
-    reached = false;
-    REQUIRE(run(mw_owner, make_req("/admin"), nullptr, &reached).status == 403);
-    REQUIRE_FALSE(reached);
-}
-
 TEST_CASE("custom resolver: takes precedence, falls through on nullopt, rejects invalid", "[multi_user]") {
     const ContextReset reset;
     std::string seen;
@@ -463,41 +391,32 @@ TEST_CASE("API key owner integration: accepts valid owner, rejects empty or inva
     REQUIRE_FALSE(reached);
 }
 
-TEST_CASE("data_dir and ensure_data_dir: owner vs isolated user dirs with 0700 perms", "[multi_user]") {
+TEST_CASE("data_dir and ensure_data_dir: isolated user dirs with 0700 perms", "[multi_user]") {
     const ContextReset reset;
     const TempDir tmp("revet-multiuser");
     const fs::path base = tmp.path / "data";
 
     // Path computation.
-    REQUIRE(wu::data_dir("alice", base, "alice") == base);
-    REQUIRE(wu::data_dir("bob", base, "alice") == base / "users" / "bob");
     REQUIRE(wu::data_dir("alice", base) == base / "users" / "alice");
-    REQUIRE_THROWS_AS(wu::data_dir("../escape", base, "alice"), std::invalid_argument);
-    REQUIRE_THROWS_AS(wu::data_dir("Alice", base, "alice"), std::invalid_argument);
-
-    const ScopedEnv owner_env("REVET_TEST_DIR_OWNER", "alice");
-    REQUIRE(wu::data_dir("alice", base, "env:REVET_TEST_DIR_OWNER") == base);
-    REQUIRE(wu::data_dir("bob", base, "env:REVET_TEST_DIR_OWNER") == base / "users" / "bob");
+    REQUIRE(wu::data_dir("bob", base) == base / "users" / "bob");
+    REQUIRE_THROWS_AS(wu::data_dir("../escape", base), std::invalid_argument);
+    REQUIRE_THROWS_AS(wu::data_dir("Alice", base), std::invalid_argument);
 
     // Directory creation and permissions.
-    const fs::path bob_dir = wu::ensure_data_dir("bob", base, "env:REVET_TEST_DIR_OWNER");
+    const fs::path bob_dir = wu::ensure_data_dir("bob", base);
     REQUIRE(bob_dir == base / "users" / "bob");
     REQUIRE(fs::is_directory(bob_dir));
     REQUIRE(mode_of(base / "users") == 0700);
     REQUIRE(mode_of(bob_dir) == 0700);
 
-    const fs::path alice_dir = wu::ensure_data_dir("alice", base, "env:REVET_TEST_DIR_OWNER");
-    REQUIRE(alice_dir == base);
-    REQUIRE(fs::is_directory(alice_dir));
-
     // Context-based helpers.
-    REQUIRE_THROWS_AS(wu::current_data_dir(base, "alice"), std::runtime_error);
-    REQUIRE_THROWS_AS(wu::ensure_current_data_dir(base, "alice"), std::runtime_error);
+    REQUIRE_THROWS_AS(wu::current_data_dir(base), std::runtime_error);
+    REQUIRE_THROWS_AS(wu::ensure_current_data_dir(base), std::runtime_error);
 
     {
         const wu::ScopedUser scope("carol");
-        REQUIRE(wu::current_data_dir(base, "alice") == base / "users" / "carol");
-        const fs::path carol_dir = wu::ensure_current_data_dir(base, "alice");
+        REQUIRE(wu::current_data_dir(base) == base / "users" / "carol");
+        const fs::path carol_dir = wu::ensure_current_data_dir(base);
         REQUIRE(carol_dir == base / "users" / "carol");
         REQUIRE(fs::is_directory(carol_dir));
         REQUIRE(mode_of(carol_dir) == 0700);
@@ -598,14 +517,12 @@ TEST_CASE("dev_switcher: switches user on POST, validates ids/redirect, enforces
     REQUIRE(cleared.cookies.has("revet_dev_user"));
     REQUIRE(cleared.cookies.get_view("revet_dev_user").empty());
 
-    // Cookie overrides active user BEFORE require() and require_owner().
+    // Cookie overrides active user BEFORE require().
     web::Request get = make_req("/home", "127.0.0.1", "alice");
     get.cookies.data["revet_dev_user"] = "bob";
     std::string seen;
     REQUIRE(run(wu::require(), get, &seen).status == 200);
     REQUIRE(seen == "bob");
-    REQUIRE(run(wu::require_owner("alice"), get, &seen).status == 403);
-    REQUIRE(run(wu::require_owner("bob"), get, &seen).status == 200);
 }
 
 TEST_CASE("account_menu: renders active user and dev switcher only when enabled", "[multi_user]") {

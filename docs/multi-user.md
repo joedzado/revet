@@ -6,7 +6,7 @@ Isolated per-user request identity, data directories, and SQLite databases for s
 
 Three pieces work together:
 
-1. **`<revet/multi_user.hpp>` (`web::user`)** — strict user id validation, middleware guards (`identify`, `require`, `require_owner`), request-scoped identity (`ScopedUser`, `current`), and per-user data directories.
+1. **`<revet/multi_user.hpp>` (`web::user`)** — strict user id validation, middleware guards (`identify`, `require`), request-scoped identity (`ScopedUser`, `current`), and per-user data directories.
 2. **`<revet/db/sqlite_user_pools.hpp>` (`db::sqlite::UserPools`)** — bounded LRU cache of per-user SQLite connection pools with optional schema-init hooks and `0700` directory creation.
 3. **`revet.toml` `per_user = true`** — codegen support for declaring per-user SQLite resources and generating `resources::<name>_pools()`.
 
@@ -22,17 +22,6 @@ Three pieces work together:
 - Rejects `..` anywhere in the id
 - Rejects uppercase letters, `/`, `\`, spaces, control chars, null bytes, and non-ASCII bytes
 
-### Owner resolution
-
-`web::user::resolve_owner(spec)` resolves an optional owner spec:
-
-| Input | Result |
-|---|---|
-| `""` | `""` (no owner) |
-| `"env:VAR"` | Value of `VAR`, or `""` if unset/empty |
-| `"alice"` | `"alice"` |
-| Invalid non-empty id | Throws `std::invalid_argument` |
-
 ### Middleware guards
 
 ```cpp
@@ -41,11 +30,10 @@ auto route_guards() -> std::vector<web::Middleware> {
 }
 ```
 
-| Factory | Missing user | Mismatched owner |
-|---|---|---|
-| `web::user::identify(opts)` | Calls `next()` with no user set | — |
-| `web::user::require(opts)` | `opts.on_unauthenticated` or `401` | — |
-| `web::user::require_owner(owner_spec, opts)` | `opts.on_unauthenticated` or `401` | `403` (also `403` if resolved owner is empty) |
+| Factory | Missing user |
+|---|---|
+| `web::user::identify(opts)` | Calls `next()` with no user set |
+| `web::user::require(opts)` | `opts.on_unauthenticated` or `401` |
 
 For `/api/*` paths, default error responses (`400`, `401`, `403`) are JSON (`web::api::error`); other paths return `text/plain; charset=utf-8`.
 
@@ -80,17 +68,17 @@ In async (`web::Task<web::Response>`) handlers, capture `const std::string user(
 ### Per-user data directories
 
 ```cpp
-const auto dir = web::user::ensure_current_data_dir(web::data_dir(), "env:APP_OWNER");
+const auto dir = web::user::ensure_current_data_dir(web::data_dir());
 ```
 
 | Helper | Path returned |
 |---|---|
-| `data_dir(user, base, owner)` | `base` if `owner` is non-empty and `user == owner`; else `base / "users" / user` |
-| `ensure_data_dir(user, base, owner)` | Creates missing directories; sets `0700` on non-owner user dir (and `users/` if created) |
-| `current_data_dir(base, owner)` | Same as `data_dir(current(), base, owner)` |
-| `ensure_current_data_dir(base, owner)` | Same as `ensure_data_dir(current(), base, owner)` |
+| `data_dir(user, base)` | `base / "users" / user` |
+| `ensure_data_dir(user, base)` | Creates missing directories with `0700` permissions |
+| `current_data_dir(base)` | Same as `data_dir(current(), base)` |
+| `ensure_current_data_dir(base)` | Same as `ensure_data_dir(current(), base)` |
 
-All directory helpers validate `user` and `owner` and throw `std::invalid_argument` on invalid ids.
+All directory helpers validate `user` and throw `std::invalid_argument` on invalid ids.
 
 ## Per-user SQLite pools (`db::sqlite::UserPools`)
 
@@ -101,7 +89,6 @@ db::sqlite::UserPools pools{{
     .base_path = "data/app.db",
     .pool_size = 2,
     .max_open_pools = 32,
-    .owner = "env:APP_OWNER",
 }};
 pools.set_init([](db::sqlite::Handle<db::Write>& h) {
     h.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, body TEXT)");
@@ -110,8 +97,7 @@ pools.set_init([](db::sqlite::Handle<db::Write>& h) {
 auto db = pools.current<db::Write>(); // uses web::user::current()
 ```
 
-- When `owner` is configured and matches the user, the pool opens `base_path` directly (preserving single-user layouts).
-- Every other user gets `<base_dir>/users/<user>/<filename>` inside `0700` directories.
+- Every user gets `<base_dir>/users/<user>/<filename>` inside `0700` directories.
 - Concurrent first opens for the same user coalesce so the pool and `set_init` hook run once.
 - When `open_pool_count()` exceeds `max_open_pools`, the least recently used pool is evicted from the cache.
 
@@ -136,10 +122,9 @@ path = "data/app.db"
 per_user = true
 pool_size = 2        # optional; default is 2 for per_user resources
 max_open_pools = 32  # optional; default is 32
-owner = "env:APP_OWNER" # optional; literal user id or "env:VAR"
 ```
 
-- `per_user`, `max_open_pools`, and `owner` apply to `sqlite` resources only.
+- `per_user` and `max_open_pools` apply to `sqlite` resources only.
 - `pool_size` and `max_open_pools` must be positive.
 - Codegen emits `resources::<name>_pools()` returning `db::sqlite::UserPools&` (and `resources::db_pools()` when it is the default resource).
 

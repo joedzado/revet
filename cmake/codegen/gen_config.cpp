@@ -78,7 +78,6 @@ auto gen_resources(const Ctx& ctx) -> int {
         std::string engine; // sqlite resources only
         bool per_user = false;
         long long max_open_pools = 32;
-        std::string owner;
     };
     auto resource_of = [&](const Pair& item) -> Resource {
         const auto& [name, rnode] = item;
@@ -115,24 +114,6 @@ auto gen_resources(const Ctx& ctx) -> int {
             r.max_open_pools = py_int(*mop);
             if (r.max_open_pools <= 0) {
                 throw GenError("gen_resources: resource '" + name + "': max_open_pools must be positive");
-            }
-        }
-        if (const Node* ow = rnode->find("owner")) {
-            if (!r.per_user) {
-                throw GenError("gen_resources: resource '" + name + "': owner applies to per_user resources only");
-            }
-            r.owner = py_str(*ow);
-            if (!r.owner.empty() && !r.owner.starts_with("env:")) {
-                const auto is_lower_alnum = [](char c) -> bool {
-                    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-                };
-                const auto is_id_char = [&](char c) -> bool {
-                    return is_lower_alnum(c) || c == '.' || c == '_' || c == '-';
-                };
-                if (r.owner.size() > 64 || !is_lower_alnum(r.owner.front()) || !is_lower_alnum(r.owner.back()) ||
-                    r.owner.contains("..") || !std::ranges::all_of(r.owner, is_id_char)) {
-                    throw GenError("gen_resources: resource '" + name + "': invalid owner id '" + r.owner + "'");
-                }
             }
         }
         const Node* def = rnode->find("default");
@@ -207,8 +188,7 @@ auto gen_resources(const Ctx& ctx) -> int {
             return subst(user_pools_fn_t, {{"name", r.name},
                                            {"path", escape_quotes(r.path)},
                                            {"pool", std::to_string(r.pool)},
-                                           {"max_open_pools", std::to_string(r.max_open_pools)},
-                                           {"owner", escape_quotes(r.owner)}}) +
+                                           {"max_open_pools", std::to_string(r.max_open_pools)}}) +
                    "\n";
         }
         return subst(pool_fn_t,

@@ -1,2 +1,0 @@
-gen_resources
-invalid owner id 'BadOwner'
