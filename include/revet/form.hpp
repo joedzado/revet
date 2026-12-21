@@ -3,6 +3,8 @@
 
 #include "css.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,6 +22,7 @@ struct Email {
     static constexpr const char* label = "Email";
     static constexpr ctll::fixed_string regex_pattern =
         "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~\\-]+@[a-zA-Z0-9\\-]+(?:\\.[a-zA-Z0-9\\-]+)*\\.[a-zA-Z]{2,}";
+    static constexpr std::size_t max_length = 254; // RFC 5321
     static constexpr bool has_regex = true;
     static constexpr bool is_textarea = false;
 };
@@ -189,7 +192,12 @@ struct Field {
         }
 
         if constexpr (FieldType::has_regex) {
-            if (!static_cast<bool>(ctre::match<FieldType::regex_pattern>(value))) {
+            // Bounded first: matching recurses with the length of the value (validate::k_max_regex_input).
+            std::size_t limit = validate::k_max_regex_input;
+            if constexpr (requires { FieldType::max_length; }) {
+                limit = std::min(limit, FieldType::max_length);
+            }
+            if (value.size() > limit || !static_cast<bool>(ctre::match<FieldType::regex_pattern>(value))) {
                 error = "invalid format";
                 return;
             }

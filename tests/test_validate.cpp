@@ -1,5 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <revet/form.hpp>
 #include <revet/validate.hpp>
+#include <string>
+#include <thread>
 
 namespace {
 auto make_map(std::initializer_list<std::pair<std::string, std::string>> pairs) -> web::ParamMap {
@@ -98,4 +101,36 @@ TEST_CASE("multiple fields — errors from both reported", "[validate]") {
     CHECK(r.error().size() == 2);
     CHECK(r.error().at(0).field == "name");
     CHECK(r.error().at(1).field == "email");
+}
+
+// The matcher recurses per repetition, so an unbounded value overflows the thread's stack.
+TEST_CASE("a huge value fails a regex rule instead of overflowing the stack", "[validate]") {
+    std::string labels = "a@b";
+    while (labels.size() < 32UZ * 1024 * 1024) {
+        labels += ".cc";
+    }
+    std::string email_error;
+    bool rule_ok = true;
+    std::jthread([&] -> void {
+        revet::Field<revet::Email> email;
+        email.value = labels;
+        email.validate(true);
+        email_error = email.error;
+        rule_ok = validate::regex<"[^@]+@[^@]+\\.[a-z]+">.check(labels);
+    }).join();
+    CHECK(email_error == "invalid format");
+    CHECK_FALSE(rule_ok);
+}
+
+TEST_CASE("emails up to the length limit are still judged by the pattern", "[validate]") {
+    const auto error_for = [](std::string value) -> std::string {
+        revet::Field<revet::Email> email;
+        email.value = std::move(value);
+        email.validate(true);
+        return email.error;
+    };
+    CHECK(error_for("ann@mail.example.com").empty());
+    CHECK(error_for("ann@example") == "invalid format");
+    CHECK(error_for(std::string(242, 'a') + "@example.com").empty()); // 254 characters
+    CHECK(error_for(std::string(243, 'a') + "@example.com") == "invalid format");
 }
