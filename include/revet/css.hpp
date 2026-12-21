@@ -296,7 +296,7 @@ struct css_class {
     [[nodiscard]] auto extra(std::string_view raw) const -> css_class {
         css_class c = *this;
         c.rules += raw;
-        c.name = detail::make_class_name(c.rules);
+        c.name = c._name();
         return c;
     }
 
@@ -313,7 +313,24 @@ private:
     [[nodiscard]] auto _pseudo(std::string sel, std::string r) const -> css_class {
         css_class c = *this;
         c.pseudo.emplace_back(std::move(sel), std::move(r));
+        c.name = c._name();
         return c;
+    }
+
+    // The name must also cover the pseudo rules, else classes differing only in a hover rule share
+    // one name and one hover rule.
+    [[nodiscard]] auto _name() const -> std::string {
+        if (pseudo.empty()) {
+            return detail::make_class_name(rules);
+        }
+        std::string seed = rules;
+        for (const auto& [sel, r] : pseudo) {
+            seed += '\x1f';
+            seed += sel;
+            seed += '\x1f';
+            seed += r;
+        }
+        return detail::make_class_name(seed);
     }
 };
 

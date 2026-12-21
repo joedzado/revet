@@ -64,8 +64,17 @@ TEST_CASE("css_class — uniqueness", "[css]") {
 TEST_CASE("css_class — builder pattern", "[css]") {
     const html::css_class c{"color:red;"};
     const auto ch = c.hover(html::css_props{.color = "blue"});
-    CHECK(ch.name == c.name);
+    CHECK(ch.name != c.name);
     CHECK(ch.pseudo.size() == 1);
+}
+
+TEST_CASE("css_class — the pseudo rules are part of the name", "[css]") {
+    const html::css_class base{"color:red;"};
+    CHECK(base.hover(html::css_props{.color = "blue"}).name == base.hover(html::css_props{.color = "blue"}).name);
+    CHECK(base.hover(html::css_props{.color = "blue"}).name != base.hover(html::css_props{.color = "green"}).name);
+    // extra() after hover() must keep the hover rule in the name.
+    CHECK(base.hover(html::css_props{.color = "blue"}).extra("a:b;").name !=
+          base.hover(html::css_props{.color = "green"}).extra("a:b;").name);
 }
 
 // ── html_doc styling ──────────────────────────────────────────────────────────

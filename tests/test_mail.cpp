@@ -168,6 +168,46 @@ TEST_CASE("mail: non-ASCII subjects are encoded", "[mail]") {
     REQUIRE(raw->find("Subject: =?UTF-8?B?Q2Fmw6k=?=\r\n") != std::string::npos);
 }
 
+TEST_CASE("mail: a long non-ASCII subject is folded into short encoded words", "[mail]") {
+    std::string subject;
+    for (int i = 0; i < 100; ++i) {
+        subject += "\xc3\xa9"; // 200 bytes of "é"
+    }
+    REQUIRE(subject.size() == 200);
+    const auto raw =
+        mail::build_mime(cfg_for("smtp://127.0.0.1:1"), {.to = "ann@example.com", .subject = subject, .text = "x"});
+    REQUIRE(raw.has_value());
+
+    // Walk the Subject header line by line; folded lines continue after CRLF plus one space.
+    std::string decoded_all;
+    std::size_t words = 0;
+    const auto first = raw->find("Subject: ");
+    for (std::size_t p = first;;) {
+        const auto nl = raw->find("\r\n", p);
+        REQUIRE(nl != std::string::npos);
+        auto line = raw->substr(p, nl - p);
+        CHECK(line.size() <= 76); // no header line may exceed 76 characters
+        if (p == first) {
+            REQUIRE(line.starts_with("Subject: =?UTF-8?B?"));
+            line = line.substr(9); // drop "Subject: " to get the first encoded word
+        } else {
+            if (!line.starts_with(" =?UTF-8?B?")) {
+                break; // the next header line ends the Subject
+            }
+            line = line.substr(1); // folded lines continue after CRLF plus one space
+        }
+        REQUIRE(line.ends_with("?="));
+        CHECK(line.size() <= 75); // RFC 2047 caps one encoded word at 75 characters
+        const auto piece = decode_b64(line.substr(10, line.size() - 12));
+        CHECK(piece.size() % 2 == 0); // UTF-8 characters are never split between words
+        decoded_all += piece;
+        ++words;
+        p = nl + 2;
+    }
+    CHECK(words > 1);
+    CHECK(decoded_all == subject);
+}
+
 TEST_CASE("mail: nothing that could inject a header is built", "[mail]") {
     const auto cfg = cfg_for("smtp://127.0.0.1:1");
     REQUIRE_FALSE(

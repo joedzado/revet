@@ -192,6 +192,25 @@ inline auto base64(std::string_view bytes) -> std::string {
     return out;
 }
 
+// RFC 2047 keeps an encoded word to 75 characters and "Subject: " counts toward the first line, so a
+// long subject becomes several words joined by CRLF plus one space, cut only at UTF-8 boundaries.
+inline auto encoded_subject(std::string_view subject) -> std::string {
+    std::string out;
+    std::size_t i = 0;
+    while (i < subject.size()) {
+        std::size_t cut = std::min(i + (out.empty() ? 39U : 45U), subject.size());
+        // Never split a UTF-8 character between words; keep at least one byte so invalid UTF-8 still ends.
+        while (cut > i + 1 && cut < subject.size() &&
+               (static_cast<unsigned char>(subject[cut]) & 0xC0U) == 0x80U) {
+            --cut;
+        }
+        out += out.empty() ? "" : "\r\n ";
+        out += "=?UTF-8?B?" + base64(subject.substr(i, cut - i)) + "?=";
+        i = cut;
+    }
+    return out;
+}
+
 inline auto wrapped_base64(std::string_view bytes) -> std::string {
     const auto b = base64(bytes);
     std::string out;
@@ -245,7 +264,7 @@ inline auto http_date(std::chrono::system_clock::time_point tp) -> std::string {
     const bool ascii = std::ranges::all_of(m.subject, [](char c) -> bool {
         return static_cast<unsigned char>(c) < 0x80 && static_cast<unsigned char>(c) >= 0x20;
     });
-    const auto subject = ascii ? m.subject : "=?UTF-8?B?" + detail::base64(m.subject) + "?=";
+    const auto subject = ascii ? m.subject : detail::encoded_subject(m.subject);
     const auto domain = sender->substr(sender->rfind('@') + 1);
     const auto boundary = "revet-" + web::crypto::random_hex(12);
 

@@ -1,4 +1,4 @@
-// Known WebSocket, mail, CSS and log bugs, one failing test each. See test_repro_server.cpp for [!shouldfail].
+// WebSocket, mail, CSS and log bugs, one test each, written before the fix (see test_repro_server.cpp).
 #include <algorithm>
 #include <array>
 #include <catch2/catch_test_macros.hpp>
@@ -52,7 +52,7 @@ auto frame(unsigned char first, std::string_view payload) -> std::string {
 }
 } // namespace
 
-TEST_CASE("ws: silent peers that only announce large messages do not lock out others", "[repro][!shouldfail]") {
+TEST_CASE("ws: silent peers that only announce large messages do not lock out others", "[repro]") {
     constexpr std::size_t k_peers = web::ws::k_max_buffered / web::ws::k_max_message;
     std::vector<std::array<int, 2>> fds;
     std::vector<std::jthread> readers;
@@ -88,7 +88,7 @@ TEST_CASE("ws: silent peers that only announce large messages do not lock out ot
     CHECK(got == "hi");
 }
 
-TEST_CASE("ws: a slow reader cannot stretch one send past the send timeout", "[repro][!shouldfail]") {
+TEST_CASE("ws: a slow reader cannot stretch one send past the send timeout", "[repro]") {
     const auto fds = sockets();
     const auto conn = web::ws::Conn::make(fds[0]);
     // Conn::make allows 5 s; 200 ms keeps the test short.
@@ -110,7 +110,7 @@ TEST_CASE("ws: a slow reader cannot stretch one send past the send timeout", "[r
     CHECK(took < milliseconds(1000)); // five times the timeout, with the write lock held throughout
 }
 
-TEST_CASE("ws: a compressed message may end with a final block", "[repro][!shouldfail]") {
+TEST_CASE("ws: a compressed message may end with a final block", "[repro]") {
     const auto fds = sockets();
     const auto conn = web::ws::Conn::make(fds[0]);
     conn->set_deflate(web::ws::negotiate_deflate("permessage-deflate"));
@@ -126,7 +126,7 @@ TEST_CASE("ws: a compressed message may end with a final block", "[repro][!shoul
     CHECK(got == "Hello");
 }
 
-TEST_CASE("mail: every encoded word in a subject fits in 75 characters", "[repro][!shouldfail]") {
+TEST_CASE("mail: every encoded word in a subject fits in 75 characters", "[repro]") {
     const auto mime = web::mail::build_mime(
         {.from = "app@example.com"},
         {.to = "ann@example.com", .subject = "Confirm your email address for Café Überblick", .text = "hello"});
@@ -138,7 +138,7 @@ TEST_CASE("mail: every encoded word in a subject fits in 75 characters", "[repro
     CHECK(word.size() <= 75); // RFC 2047 §2
 }
 
-TEST_CASE("css: classes that differ only in their hover rule stay apart", "[repro][!shouldfail]") {
+TEST_CASE("css: classes that differ only in their hover rule stay apart", "[repro]") {
     html::detail::style_registry().clear();
     const auto base = html::css_class{"color:red;"};
     const auto blue = base.pseudo_sel(":hover", "color:blue;");
@@ -150,7 +150,7 @@ TEST_CASE("css: classes that differ only in their hover rule stay apart", "[repr
     html::detail::style_registry().clear();
 }
 
-TEST_CASE("log: a file's tag marks its log lines on every thread", "[repro][!shouldfail]") {
+TEST_CASE("log: a file's tag marks its log lines on every thread", "[repro]") {
     const auto path = std::filesystem::temp_directory_path() / std::format("revet_repro_log_{}", ::getpid());
     (void)std::fflush(stderr);
     const int saved = ::dup(STDERR_FILENO);

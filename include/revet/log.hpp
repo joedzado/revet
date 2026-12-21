@@ -1,13 +1,19 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#include <cstring>
 #include <mutex>
+#include <source_location>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 #include "detail/stderr.hpp"
@@ -38,10 +44,6 @@ namespace detail {
 inline auto log_mutex() -> std::mutex& {
     static std::mutex mu;
     return mu;
-}
-inline auto current_tag() -> std::string_view& {
-    thread_local std::string_view tag = tags::FRAMEWORK;
-    return tag;
 }
 inline auto current_level() -> std::atomic<Level>& {
     static std::atomic<Level> level{Level::INFO};
@@ -113,6 +115,50 @@ inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
     const std::scoped_lock lock(log_mutex());
     revet::detail::report(output);
 }
+
+// Where each TuTag stands. Generated code joins many route files into one, so a log call belongs to the nearest
+// tag above it in its file. Entries are only added, and are complete before `count` covers them.
+struct TagSite {
+    const char* file = nullptr;
+    std::uint_least32_t line = 0;
+    std::string_view tag;
+};
+struct TagSites {
+    std::mutex adding;
+    std::atomic<std::size_t> count{0};
+    std::array<TagSite, 1024> sites{};
+};
+inline auto tag_sites() -> TagSites& {
+    static TagSites all;
+    return all;
+}
+inline auto tag_at(const std::source_location& where) -> std::string_view {
+    const TagSites& all = tag_sites();
+    const TagSite* best = nullptr;
+    for (std::size_t i = 0; i < all.count.load(std::memory_order_acquire); ++i) {
+        const TagSite& s = all.sites.at(i);
+        if (s.line <= where.line() && (best == nullptr || s.line >= best->line) &&
+            (s.file == where.file_name() || std::strcmp(s.file, where.file_name()) == 0)) {
+            best = &s;
+        }
+    }
+    return best != nullptr ? best->tag : tags::FRAMEWORK;
+}
+
+// A checked format string that also remembers where the call was written.
+template<typename... Args>
+struct Format {
+    std::format_string<Args...> text;
+    std::source_location where;
+
+    // NOLINTBEGIN(*-explicit-constructor): implicit on purpose, so log::info("...", x) works
+    template<typename S>
+        requires std::convertible_to<const S&, std::string_view>
+    consteval Format(const S& s, std::source_location at = std::source_location::current()) : text(s), where(at) {}
+    Format(std::format_string<Args...> s, std::source_location at = std::source_location::current())
+        : text(s), where(at) {}
+    // NOLINTEND(*-explicit-constructor)
+};
 } // namespace detail
 
 // ── Public Control API ─────────────────────────────────────────────────────────
@@ -158,52 +204,60 @@ inline void init_from_env() {
 // ── Logging API: Default (uses TU tag) ──────────────────────────────────────────
 
 template<typename... Args>
-inline void debug(std::format_string<Args...> fmt, Args&&... args) {
+inline void debug(detail::Format<std::type_identity_t<Args>...> fmt, Args&&... args) {
     if (!detail::enabled(Level::DEBUG)) {
         return;
     }
-    detail::write_impl(Level::DEBUG, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
+    detail::write_impl(Level::DEBUG, detail::tag_at(fmt.where), std::format(fmt.text, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
-inline void info(std::format_string<Args...> fmt, Args&&... args) {
+inline void info(detail::Format<std::type_identity_t<Args>...> fmt, Args&&... args) {
     if (!detail::enabled(Level::INFO)) {
         return;
     }
-    detail::write_impl(Level::INFO, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
+    detail::write_impl(Level::INFO, detail::tag_at(fmt.where), std::format(fmt.text, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
-inline void warn(std::format_string<Args...> fmt, Args&&... args) {
+inline void warn(detail::Format<std::type_identity_t<Args>...> fmt, Args&&... args) {
     if (!detail::enabled(Level::WARN)) {
         return;
     }
-    detail::write_impl(Level::WARN, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
+    detail::write_impl(Level::WARN, detail::tag_at(fmt.where), std::format(fmt.text, std::forward<Args>(args)...));
 }
 
 template<typename... Args>
-inline void error(std::format_string<Args...> fmt, Args&&... args) {
+inline void error(detail::Format<std::type_identity_t<Args>...> fmt, Args&&... args) {
     if (!detail::enabled(Level::ERROR)) {
         return;
     }
-    detail::write_impl(Level::ERROR, detail::current_tag(), std::format(fmt, std::forward<Args>(args)...));
+    detail::write_impl(Level::ERROR, detail::tag_at(fmt.where), std::format(fmt.text, std::forward<Args>(args)...));
 }
 
 // Simple message versions
-inline void debug(std::string_view msg) {
-    detail::write_impl(Level::DEBUG, detail::current_tag(), msg);
+inline void debug(std::string_view msg, std::source_location where = std::source_location::current()) {
+    if (detail::enabled(Level::DEBUG)) {
+        detail::write_impl(Level::DEBUG, detail::tag_at(where), msg);
+    }
 }
 
-inline void info(std::string_view msg) {
-    detail::write_impl(Level::INFO, detail::current_tag(), msg);
+inline void info(std::string_view msg, std::source_location where = std::source_location::current()) {
+    if (detail::enabled(Level::INFO)) {
+        detail::write_impl(Level::INFO, detail::tag_at(where), msg);
+    }
 }
 
-inline void warn(std::string_view msg) {
-    detail::write_impl(Level::WARN, detail::current_tag(), msg);
+inline void warn(std::string_view msg, std::source_location where = std::source_location::current()) {
+    if (detail::enabled(Level::WARN)) {
+        detail::write_impl(Level::WARN, detail::tag_at(where), msg);
+    }
 }
 
-inline void error(std::string_view msg) {
-    detail::write_impl(Level::ERROR, detail::current_tag(), msg);
+inline void error(std::string_view msg, std::source_location where = std::source_location::current()) {
+    if (detail::enabled(Level::ERROR)) {
+        detail::write_impl(Level::ERROR, detail::tag_at(where), msg);
+    }
 }
 
 // ── Logging API: Explicit Tag with simple message ────────────────────────────────
@@ -270,12 +324,18 @@ inline void error(std::format_string<Args...> fmt, Args&&... args) {
     detail::write_impl(Level::ERROR, Tag, std::format(fmt, std::forward<Args>(args)...));
 }
 
-// ── Per-translation-unit tag ──────────────────────────────────────────────────
-// Use at file scope to tag all log calls in that TU:
+// ── Per-file tag ──────────────────────────────────────────────────────────────
+// Use at file scope to tag the log calls below it in that file, on every thread:
 //   static const log::TuTag LOG(log::tags::ROUTES);
 struct TuTag {
-    explicit TuTag(std::string_view tag) noexcept {
-        detail::current_tag() = tag;
+    explicit TuTag(std::string_view tag, std::source_location at = std::source_location::current()) {
+        auto& all = detail::tag_sites();
+        const std::scoped_lock lock(all.adding);
+        const std::size_t n = all.count.load(std::memory_order_relaxed);
+        if (n < all.sites.size()) { // past that, lines keep the tag of an earlier site or the default
+            all.sites.at(n) = {.file = at.file_name(), .line = at.line(), .tag = tag};
+            all.count.store(n + 1, std::memory_order_release);
+        }
     }
 };
 
