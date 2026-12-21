@@ -765,19 +765,10 @@ public:
     Handle(Handle&&) = delete;
     auto operator=(Handle&&) -> Handle& = delete;
     explicit Handle(Pool& pool) : pool_(pool) {
-        // Acquire connection BEFORE write_lock_ so a Handle<Write> never holds write_lock_ while
-        // waiting for a pool slot held by a Handle<Read> upgrading to Write (prevents AB-BA deadlock).
-        lease_ = pool_.acquire_conn();
-        conn_ = lease_->db;
-        if constexpr (std::is_same_v<Intent, Write>) {
-            try {
-                write_lock_.emplace(pool_);
-            } catch (...) {
-                pool_.release(conn_);
-                conn_ = nullptr;
-                throw;
-            }
-        }
+        acquire_resources();
+    }
+    explicit Handle(std::shared_ptr<Pool> pool) : owned_pool_(std::move(pool)), pool_(require_pool(owned_pool_)) {
+        acquire_resources();
     }
     // NOLINTNEXTLINE(bugprone-exception-escape): release() only push_backs into capacity reserved for every connection
     ~Handle() {
@@ -1232,6 +1223,32 @@ private:
         return result;
     }
 
+    void acquire_resources() {
+        // Acquire connection BEFORE write_lock_ so a Handle<Write> never holds write_lock_ while
+        // waiting for a pool slot held by a Handle<Read> upgrading to Write (prevents AB-BA deadlock).
+        lease_ = pool_.acquire_conn();
+        conn_ = lease_->db;
+        if constexpr (std::is_same_v<Intent, Write>) {
+            try {
+                write_lock_.emplace(pool_);
+            } catch (...) {
+                pool_.release(conn_);
+                conn_ = nullptr;
+                throw;
+            }
+        }
+    }
+
+    static auto require_pool(const std::shared_ptr<Pool>& pool) -> Pool& {
+        if (!pool) {
+            throw std::invalid_argument("db::sqlite: null pool");
+        }
+        return *pool;
+    }
+
+    // Declared before pool_/write_lock_/lease_/conn_ so ~Handle and write_lock_ release
+    // while the Pool is still kept alive by owned_pool_.
+    std::shared_ptr<Pool> owned_pool_;
     Pool& pool_;
     std::optional<WriteGuard> write_lock_;
     detail::Conn* lease_ = nullptr;

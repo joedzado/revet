@@ -1,0 +1,7 @@
+name = "bad"
+
+[resources.notes]
+type = "sqlite"
+path = "app/data/notes.db"
+per_user = true
+owner = "BadOwner"

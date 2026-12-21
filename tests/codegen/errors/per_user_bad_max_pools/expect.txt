@@ -1,0 +1,2 @@
+gen_resources
+max_open_pools must be positive

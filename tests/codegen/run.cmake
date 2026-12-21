@@ -51,6 +51,28 @@ foreach(name ${wanted})
     endif()
 endforeach()
 
+# ── per_user resources golden check ──
+set(PER_USER_PROJ ${WORK}/per_user_fixture)
+file(COPY ${HERE}/per_user_fixture DESTINATION ${WORK})
+execute_process(COMMAND ${TOOL} gen_resources ${PER_USER_PROJ} ${FRAMEWORK}
+    RESULT_VARIABLE rc OUTPUT_VARIABLE out ERROR_VARIABLE err)
+if(NOT rc EQUAL 0)
+    string(APPEND failures "per_user_fixture gen_resources exited ${rc}: ${err}\n")
+else()
+    file(READ ${PER_USER_PROJ}/build/generated/resources.hpp actual)
+    if(UPDATE)
+        file(WRITE ${HERE}/per_user_expected/resources.hpp "${actual}")
+    elseif(NOT EXISTS ${HERE}/per_user_expected/resources.hpp)
+        string(APPEND failures "per_user_expected/resources.hpp: generated but not in per_user_expected/\n")
+    else()
+        file(READ ${HERE}/per_user_expected/resources.hpp expected)
+        if(NOT actual STREQUAL expected)
+            file(WRITE ${WORK}/actual/per_user_resources.hpp "${actual}")
+            string(APPEND failures "per_user_expected/resources.hpp: differs from expected (diff ${HERE}/per_user_expected/resources.hpp ${WORK}/actual/per_user_resources.hpp)\n")
+        endif()
+    endif()
+endif()
+
 # ── error cases: errors/<case>/expect.txt holds "<generator>\n<stderr substring>" ──
 file(GLOB cases ${HERE}/errors/*)
 foreach(case ${cases})

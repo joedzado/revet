@@ -1,0 +1,9 @@
+inline db::sqlite::UserPools& _user_pools_$name() {
+    static db::sqlite::UserPools p{db::sqlite::UserPoolOptions{
+        .base_path = "$path",
+        .pool_size = $pool,
+        .max_open_pools = $max_open_pools,
+        .owner = "$owner",
+    }};
+    return p;
+}

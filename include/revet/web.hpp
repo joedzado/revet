@@ -613,6 +613,7 @@ struct Response {
 struct Context {
     std::flat_map<std::type_index, std::any> states;
     std::vector<UploadedFile> files;
+    std::string user;
     static auto current() -> Context& {
         thread_local Context ctx;
         return ctx;
@@ -623,6 +624,7 @@ struct Context {
     void reset() {
         states.clear();
         files.clear();
+        user.clear();
         html::detail::style_registry().clear();
         html::detail::ui_css_registry().clear();
         html::detail::ui_js_registry().clear();
@@ -2814,20 +2816,48 @@ inline void clear_middlewares() {
 inline auto dispatch(const Request& req, const Handler& handler, const std::vector<Middleware>& guards = {})
     -> Response {
     const auto& global = middlewares();
-    if (guards.empty() && global.empty()) {
+    const std::size_t total = guards.size() + global.size();
+    if (total == 0) {
         return handler(req);
     }
-    std::vector<const Middleware*> pipeline;
-    pipeline.reserve(guards.size() + global.size());
-    std::ranges::transform(guards, std::back_inserter(pipeline), [](const auto& g) -> auto { return &g; });
-    std::ranges::transform(global, std::back_inserter(pipeline), [](const auto& mw) -> auto { return &mw; });
-
-    size_t idx = 0;
-    Next next = [&idx, &pipeline, &handler, &req, &next] -> Response {
-        if (idx < pipeline.size()) {
-            return (*pipeline.at(idx++))(req, next);
+    if (guards.size() == 1 && global.empty()) {
+        const Next next = [&handler, &req] -> Response { return handler(req); };
+        return guards.front()(req, next);
+    }
+    if (guards.empty() && global.size() == 1) {
+        const Next next = [&handler, &req] -> Response { return handler(req); };
+        return global.front()(req, next);
+    }
+    std::array<const Middleware*, 16> stack_buf{};
+    std::vector<const Middleware*> heap_buf;
+    const Middleware** ptr = stack_buf.data();
+    if (total > stack_buf.size()) {
+        heap_buf.resize(total);
+        ptr = heap_buf.data();
+    }
+    std::size_t pos = 0;
+    for (const auto& g : guards) {
+        ptr[pos++] = &g;
+    }
+    for (const auto& mw : global) {
+        ptr[pos++] = &mw;
+    }
+    struct DispatchState {
+        const Middleware* const* items;
+        std::size_t count;
+        std::size_t idx;
+        const Handler* handler;
+        const Request* req;
+        Next* next;
+    };
+    Next next;
+    DispatchState state{.items = ptr, .count = total, .idx = 0, .handler = &handler, .req = &req, .next = &next};
+    // Captures a single pointer (8 bytes), staying inside std::function's small-buffer optimization.
+    next = [&state] -> Response {
+        if (state.idx < state.count) {
+            return (*state.items[state.idx++])(*state.req, *state.next);
         }
-        return handler(req);
+        return (*state.handler)(*state.req);
     };
     return next();
 }
@@ -2911,6 +2941,19 @@ struct Route {
     std::vector<Middleware> guards;
     WSHandler ws;
 };
+
+namespace detail {
+inline auto extra_routes() -> std::vector<Route>& {
+    static std::vector<Route> r;
+    return r;
+}
+} // namespace detail
+
+// Register an extra route during startup (site_init(), before listen()).
+// Not thread-safe to call after listen() has started serving requests.
+inline void add_route(Route r) {
+    detail::extra_routes().push_back(std::move(r));
+}
 
 namespace detail {
 
@@ -3699,9 +3742,12 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     // While the path is still the one received, its parameters point into the request's own buffer,
     // which every copy of the Request shares; a path a middleware rewrote has its parameters copied.
     const bool as_received = !req.raw_path_.empty() && req.raw_path_ == std::string_view(req.path.path);
-    const Route* const it = as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params,
-                                                                  detail::RouteIndex::Params::borrowed)
-                                        : find_route(all_routes, req.path.path, req.params);
+    const Route* it = as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params,
+                                                            detail::RouteIndex::Params::borrowed)
+                                  : find_route(all_routes, req.path.path, req.params);
+    if (it == nullptr && !detail::extra_routes().empty()) {
+        it = find_route(detail::extra_routes(), req.path.path, req.params);
+    }
 
     if (it == nullptr) {
         Response resp;
@@ -4130,6 +4176,9 @@ inline void listen(const std::vector<Route>& all_routes) {
     }
 
     detail::check_routes(all_routes);
+    if (!detail::extra_routes().empty()) {
+        detail::check_routes(detail::extra_routes());
+    }
 
     // Index the routes once before accepting traffic, and pin them for as long as this call serves.
     // The table must not change from here on: lookups no longer check it against its index.

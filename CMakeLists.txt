@@ -286,6 +286,11 @@ if(BUILD_BENCHMARKS)
     target_compile_options(sqlite_torture PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
     target_compile_definitions(sqlite_torture PRIVATE REVET_DB_SQLITE)
 
+    add_executable(multi_user_bench ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/multi_user_bench.cpp)
+    target_link_libraries(multi_user_bench PRIVATE revet_core revet_sqlite)
+    target_compile_options(multi_user_bench PRIVATE -O3 -DNDEBUG -Wall -Wextra -Wpedantic)
+    target_compile_definitions(multi_user_bench PRIVATE REVET_DB_SQLITE)
+
     if(Catch2_FOUND)
         file(GLOB bench_sources "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/bench_*.cpp")
         foreach(bench_src ${bench_sources})

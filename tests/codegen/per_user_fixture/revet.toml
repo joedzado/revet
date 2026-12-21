@@ -1,0 +1,20 @@
+name = "multiuser_fixture"
+thread_count = 8
+
+[resources.notes]
+type = "sqlite"
+path = "app/data/notes.db"
+per_user = true
+max_open_pools = 16
+owner = "env:APP_OWNER"
+default = true
+
+[resources.scratch]
+type = "sqlite"
+path = "app/data/scratch.db"
+per_user = true
+pool_size = 3
+
+[resources.shared]
+type = "sqlite"
+path = "app/data/shared.db"

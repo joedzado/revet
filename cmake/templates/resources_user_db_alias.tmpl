@@ -1,0 +1,7 @@
+inline db::sqlite::UserPools& db_pools() { return ${default}_pools(); }
+template<typename Fn>
+inline void db_init(Fn&& fn) { ${default}_init(std::forward<Fn>(fn)); }
+template<typename Intent = db::Read>
+inline db::sqlite::Handle<Intent> db_for(std::string_view user) { return ${default}_for<Intent>(user); }
+template<typename Intent = db::Read>
+inline db::sqlite::Handle<Intent> db() { return $default<Intent>(); }

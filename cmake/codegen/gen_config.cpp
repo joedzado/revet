@@ -76,6 +76,9 @@ auto gen_resources(const Ctx& ctx) -> int {
         long long pool = 0;
         bool is_default = false;
         std::string engine; // sqlite resources only
+        bool per_user = false;
+        long long max_open_pools = 32;
+        std::string owner;
     };
     auto resource_of = [&](const Pair& item) -> Resource {
         const auto& [name, rnode] = item;
@@ -90,8 +93,48 @@ auto gen_resources(const Ctx& ctx) -> int {
         } else {
             r.path = "app/data/" + name + ".db";
         }
-        const Node* pool = rnode->find("pool_size");
-        r.pool = (pool != nullptr) ? py_int(*pool) : thread_count;
+        const Node* pu = rnode->find("per_user");
+        r.per_user = (pu != nullptr) ? py_bool(*pu) : false;
+        if (r.per_user && r.type != "sqlite") {
+            throw GenError("gen_resources: resource '" + name + "': per_user applies to sqlite resources only");
+        }
+        if (const Node* pool = rnode->find("pool_size")) {
+            r.pool = py_int(*pool);
+            if (r.per_user && r.pool <= 0) {
+                throw GenError("gen_resources: resource '" + name + "': pool_size must be positive");
+            }
+        } else {
+            // Keep FD count bounded across users: 2 connections per user pool by default.
+            r.pool = r.per_user ? 2 : thread_count;
+        }
+        if (const Node* mop = rnode->find("max_open_pools")) {
+            if (!r.per_user) {
+                throw GenError("gen_resources: resource '" + name +
+                               "': max_open_pools applies to per_user resources only");
+            }
+            r.max_open_pools = py_int(*mop);
+            if (r.max_open_pools <= 0) {
+                throw GenError("gen_resources: resource '" + name + "': max_open_pools must be positive");
+            }
+        }
+        if (const Node* ow = rnode->find("owner")) {
+            if (!r.per_user) {
+                throw GenError("gen_resources: resource '" + name + "': owner applies to per_user resources only");
+            }
+            r.owner = py_str(*ow);
+            if (!r.owner.empty() && !r.owner.starts_with("env:")) {
+                const auto is_lower_alnum = [](char c) -> bool {
+                    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+                };
+                const auto is_id_char = [&](char c) -> bool {
+                    return is_lower_alnum(c) || c == '.' || c == '_' || c == '-';
+                };
+                if (r.owner.size() > 64 || !is_lower_alnum(r.owner.front()) || !is_lower_alnum(r.owner.back()) ||
+                    r.owner.contains("..") || !std::ranges::all_of(r.owner, is_id_char)) {
+                    throw GenError("gen_resources: resource '" + name + "': invalid owner id '" + r.owner + "'");
+                }
+            }
+        }
         const Node* def = rnode->find("default");
         r.is_default = (def != nullptr) ? py_bool(*def) : false;
         if (const Node* e = rnode->find("engine")) {
@@ -145,6 +188,9 @@ auto gen_resources(const Ctx& ctx) -> int {
     const std::string pool_fn_t = tmpl(ctx, "resources_pool_fn.tmpl");
     const std::string handle_fn_t = tmpl(ctx, "resources_handle_fn.tmpl");
     const std::string db_alias_t = tmpl(ctx, "resources_db_alias.tmpl");
+    const std::string user_pools_fn_t = tmpl(ctx, "resources_user_pools_fn.tmpl");
+    const std::string user_handle_fn_t = tmpl(ctx, "resources_user_handle_fn.tmpl");
+    const std::string user_db_alias_t = tmpl(ctx, "resources_user_db_alias.tmpl");
 
     Lines lines = {"// Auto-generated — do not edit",
                    "#pragma once",
@@ -157,6 +203,14 @@ auto gen_resources(const Ctx& ctx) -> int {
                    ""};
     // Each pool function is followed by a blank line.
     std::ranges::transform(resources, std::back_inserter(lines), [&](const Resource& r) -> std::string {
+        if (r.per_user) {
+            return subst(user_pools_fn_t, {{"name", r.name},
+                                           {"path", escape_quotes(r.path)},
+                                           {"pool", std::to_string(r.pool)},
+                                           {"max_open_pools", std::to_string(r.max_open_pools)},
+                                           {"owner", escape_quotes(r.owner)}}) +
+                   "\n";
+        }
         return subst(pool_fn_t,
                      {{"ns", ns_for(r.type)}, {"name", r.name}, {"path", r.path}, {"pool", std::to_string(r.pool)}}) +
                "\n";
@@ -164,13 +218,20 @@ auto gen_resources(const Ctx& ctx) -> int {
     lines.emplace_back("} // namespace _pools");
     lines.emplace_back("");
     std::ranges::transform(resources, std::back_inserter(lines), [&](const Resource& r) -> std::string {
+        if (r.per_user) {
+            return subst(user_handle_fn_t, {{"name", r.name}});
+        }
         return subst(handle_fn_t, {{"ns", ns_for(r.type)}, {"name", r.name}});
     });
     auto backends = resources | std::views::transform(&Resource::type) | std::ranges::to<std::set<std::string>>();
 
     if (dflt != "db") {
         lines.emplace_back("");
-        lines.push_back(subst(db_alias_t, {{"ns", dflt_ns}, {"default", dflt}}));
+        if (dflt_res.per_user) {
+            lines.push_back(subst(user_db_alias_t, {{"default", dflt}}));
+        } else {
+            lines.push_back(subst(db_alias_t, {{"ns", dflt_ns}, {"default", dflt}}));
+        }
     }
     lines.emplace_back("");
     lines.emplace_back("} // namespace resources");
