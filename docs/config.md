@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
 | `--request-threads N` | `ServerConfig.request_threads` | `hardware_concurrency()` (number of logical CPU cores — e.g. 10 on an M1 Pro) | CPU-bound work — route handlers, codegen wrappers. Don't oversubscribe past cores. |
 | `--io-threads N` | `ServerConfig.io_threads` | `4 × hardware_concurrency()` | I/O-bound work — `co_await http::get`, `async_query/async_exec`, etc. Bumped for high-fan-out outbound HTTP. |
 | `--data-dir DIR` | `web::config::data_dir(path)` | `data` (or `revet.toml` / env) | Where the app keeps its files: `web::data_dir()`. |
-| `--max-body SIZE` | `web::config::max_body_bytes(size_t)` | 64 MiB (or `revet.toml` / env) | Request bodies are buffered in memory, so this bounds memory per request. Over the limit → 413. |
+| `--max-body SIZE` | `web::config::max_body_bytes(size_t)` | 64 MiB (or `revet.toml` / env) | Request bodies are buffered in memory, so this bounds memory per request. Over the limit → 413, as is a form with over 10,000 fields or 32 files. |
 | — | `web::config::secure_cookies(bool)` | `false` (or env) | See above. |
 | — | `web::config::file_cache_bytes(size_t)` | 64 MiB | Memory `serve_file` may use to keep compressible files (1 KiB to 1 MiB each) with their gzip form, so a repeat request skips the read and the compression. A file is read again when its size or modification time changes. `0` turns it off. |
 

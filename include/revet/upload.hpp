@@ -1,8 +1,12 @@
 #pragma once
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <optional>
+#include <revet/crypto.hpp>
 #include <revet/web.hpp>
 #include <unistd.h>
 
@@ -48,6 +52,29 @@ inline auto atomic_move(const std::filesystem::path& from, const std::filesystem
         web::log::warn("upload: failed to remove staging file {}: {}", from.string(), rm_ec.message());
     }
     return true;
+}
+
+// Creates an empty file at `wanted`, or at name_1.ext and so on when it is taken, and returns its path. Creating it
+// is what claims the name: with a check followed by a move, two uploads could both see it free and one would be lost.
+inline auto claim_name(const std::filesystem::path& wanted) -> std::optional<std::filesystem::path> {
+    const auto stem = wanted.stem().string();
+    const auto ext = wanted.extension().string();
+    constexpr int k_numbered = 100; // then random, so a popular name does not cost a check per earlier upload
+    auto path = wanted;
+    for (int i = 1; i <= k_numbered + 10; ++i) {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX open
+        const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            ::close(fd);
+            return path;
+        }
+        if (errno != EEXIST) {
+            return std::nullopt;
+        }
+        const auto suffix = i < k_numbered ? std::to_string(i) : web::crypto::random_hex(8);
+        path = wanted.parent_path() / std::format("{}_{}{}", stem, suffix, ext);
+    }
+    return std::nullopt;
 }
 
 // Returns false if dir is invalid: doesn't exist, not a directory,
@@ -156,44 +183,18 @@ inline auto allow(AllowConfig cfg) -> web::Middleware {
             }
 
             auto dest = file.validated_dir / file.path.filename();
-            std::error_code ex_ec;
-            const bool dest_exists = std::filesystem::exists(dest, ex_ec);
-            if (ex_ec) {
+            const auto claimed = detail::claim_name(dest);
+            if (!claimed || !detail::atomic_move(file.path, *claimed)) {
+                if (claimed) {
+                    std::error_code ec;
+                    std::filesystem::remove(*claimed, ec);
+                }
                 detail::remove_all_files(files);
                 files.clear();
                 req.files.clear();
                 return {.status = web::status::internal_error};
             }
-            if (dest_exists) {
-                const auto stem = dest.stem().string();
-                const auto ext = dest.extension().string();
-                bool found_slot = false;
-                for (int i = 1; i <= 10000; ++i) {
-                    auto candidate = file.validated_dir / std::format("{}_{}{}", stem, i, ext);
-                    ex_ec.clear();
-                    const bool cand_exists = std::filesystem::exists(candidate, ex_ec);
-                    if (ex_ec) {
-                        break;
-                    }
-                    if (!cand_exists) {
-                        dest = std::move(candidate);
-                        found_slot = true;
-                        break;
-                    }
-                }
-                if (!found_slot) {
-                    detail::remove_all_files(files);
-                    files.clear();
-                    req.files.clear();
-                    return {.status = web::status::internal_error};
-                }
-            }
-            if (!detail::atomic_move(file.path, dest)) {
-                detail::remove_all_files(files);
-                files.clear();
-                req.files.clear();
-                return {.status = web::status::internal_error};
-            }
+            dest = *claimed;
             file.filename = dest.filename().string();
             file.path = std::move(dest);
         }

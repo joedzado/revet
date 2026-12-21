@@ -76,6 +76,69 @@ TEST_CASE("SSEWriter::send splits multi-line data") {
     ::close(reader_fd);
 }
 
+TEST_CASE("SSEWriter::send treats CRLF as one line ending") {
+    auto [writer_fd, reader_fd] = make_socketpair();
+    const web::SSEWriter sse{.fd = writer_fd};
+
+    sse.send("a\r\nb");
+    ::shutdown(writer_fd, SHUT_WR);
+
+    REQUIRE(read_all(reader_fd) == "data: a\ndata: b\n\n");
+
+    ::close(writer_fd);
+    ::close(reader_fd);
+}
+
+TEST_CASE("SSEWriter::send treats a lone CR as a line ending") {
+    auto [writer_fd, reader_fd] = make_socketpair();
+    const web::SSEWriter sse{.fd = writer_fd};
+
+    sse.send("a\rb");
+    ::shutdown(writer_fd, SHUT_WR);
+
+    REQUIRE(read_all(reader_fd) == "data: a\ndata: b\n\n");
+
+    ::close(writer_fd);
+    ::close(reader_fd);
+}
+
+TEST_CASE("SSEWriter::send keeps an empty line in the middle of data") {
+    auto [writer_fd, reader_fd] = make_socketpair();
+    const web::SSEWriter sse{.fd = writer_fd};
+
+    sse.send("a\n\nb");
+    ::shutdown(writer_fd, SHUT_WR);
+
+    REQUIRE(read_all(reader_fd) == "data: a\ndata: \ndata: b\n\n");
+
+    ::close(writer_fd);
+    ::close(reader_fd);
+}
+
+TEST_CASE("SSEWriter::send adds no empty data line after a trailing line ending") {
+    auto [writer_fd, reader_fd] = make_socketpair();
+    const web::SSEWriter sse{.fd = writer_fd};
+
+    sse.send("a\r\n");
+    ::shutdown(writer_fd, SHUT_WR);
+
+    REQUIRE(read_all(reader_fd) == "data: a\n\n");
+
+    ::close(writer_fd);
+    ::close(reader_fd);
+
+    std::tie(writer_fd, reader_fd) = make_socketpair();
+    const web::SSEWriter sse2{.fd = writer_fd};
+
+    sse2.send("a\r");
+    ::shutdown(writer_fd, SHUT_WR);
+
+    REQUIRE(read_all(reader_fd) == "data: a\n\n");
+
+    ::close(writer_fd);
+    ::close(reader_fd);
+}
+
 TEST_CASE("SSEWriter::comment emits SSE comment") {
     auto [writer_fd, reader_fd] = make_socketpair();
     const web::SSEWriter sse{.fd = writer_fd};
@@ -93,6 +156,16 @@ TEST_CASE("SSEWriter::comment emits SSE comment") {
 TEST_CASE("SSEWriter::alive returns true on open socket") {
     auto [writer_fd, reader_fd] = make_socketpair();
     const web::SSEWriter sse{.fd = writer_fd};
+    REQUIRE(sse.alive());
+    ::close(writer_fd);
+    ::close(reader_fd);
+}
+
+TEST_CASE("SSEWriter::alive stays true for a connected client that sent bytes") {
+    auto [writer_fd, reader_fd] = make_socketpair();
+    const web::SSEWriter sse{.fd = writer_fd};
+    ::send(reader_fd, "stray", 5, 0);
+    REQUIRE(sse.alive()); // the stray byte must be consumed, not peeked forever
     REQUIRE(sse.alive());
     ::close(writer_fd);
     ::close(reader_fd);

@@ -130,7 +130,7 @@ TEST_CASE("parse_multipart — text field goes to form, not files", "[uploads]")
     CHECK(form.get("description") == "hello world");
 }
 
-TEST_CASE("parse_multipart — part count capped at 32", "[uploads]") {
+TEST_CASE("parse_multipart — more than 32 files are refused, not dropped", "[uploads]") {
     const TempDir incoming;
     web::ParamMap form;
 
@@ -148,8 +148,7 @@ TEST_CASE("parse_multipart — part count capped at 32", "[uploads]") {
     }
     body += "--bound--\r\n";
 
-    const auto files = web::detail::parse_multipart(body, "bound", incoming.path, form);
-    CHECK(files.size() <= 32);
+    CHECK_THROWS_AS(web::detail::parse_multipart(body, "bound", incoming.path, form), web::detail::TooManyFields);
 }
 
 // ── sanitize_filename ─────────────────────────────────────────────────────────

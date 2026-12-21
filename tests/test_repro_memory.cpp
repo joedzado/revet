@@ -39,7 +39,7 @@ void operator delete(void* p, std::size_t) noexcept {
 }
 // NOLINTEND
 
-TEST_CASE("server: parsing a form takes memory in proportion to its size", "[repro][!shouldfail]") {
+TEST_CASE("server: parsing a form takes memory in proportion to its size", "[repro]") {
     std::string body;
     body.reserve(3U << 20U);
     while (body.size() < (3U << 20U)) {

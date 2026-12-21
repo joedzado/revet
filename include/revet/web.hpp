@@ -107,6 +107,11 @@ inline void max_body_bytes(size_t bytes) {
     max_body_bytes_ref() = bytes;
 }
 
+// Fields and files taken from one form. Each costs memory (and a file each a temporary file) whatever its size,
+// so the body limit alone does not bound them. A form with more is answered 413.
+inline constexpr size_t k_max_form_fields = 10'000;
+inline constexpr size_t k_max_form_files = 32;
+
 // Memory the file cache may hold, in bytes. serve_file keeps compressible files it has read,
 // with their gzip form, so a repeat request skips the read and the compression. Default
 // 64 MiB; 0 turns the cache off.
@@ -1461,8 +1466,24 @@ inline auto sanitize_filename(std::string_view name) -> std::string {
         return "upload";
     }
     out.erase(0, start);
+    // File systems stop at 255 bytes, and a taken name gets a suffix. The extension is kept when it looks like one.
+    constexpr std::size_t k_max_name = 200;
+    if (out.size() > k_max_name) {
+        const auto dot = out.rfind('.');
+        const std::string ext = dot != std::string::npos && out.size() - dot <= 20 ? out.substr(dot) : "";
+        std::size_t keep = k_max_name - ext.size();
+        while (keep > 1 && (static_cast<unsigned char>(out[keep]) & 0xC0U) == 0x80U) {
+            --keep; // not in the middle of a UTF-8 character
+        }
+        out = out.substr(0, keep) + ext;
+    }
     return out.empty() ? "upload" : out;
 }
+
+// A form has more fields or files than the server takes. The request is answered 413.
+struct TooManyFields : std::runtime_error {
+    TooManyFields() : std::runtime_error("too many form fields or files") {}
+};
 
 inline auto make_upload_tmp() -> std::filesystem::path {
     auto tmpl = (std::filesystem::temp_directory_path() / "revet_XXXXXX").string();
@@ -1477,8 +1498,6 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
     std::vector<UploadedFile> files;
     const std::string delim = "--" + std::string(boundary);
     const std::string part_sep = "\r\n" + delim;
-    constexpr int MAX_PARTS = 32;
-    int part_count = 0;
 
     size_t pos = body.find(delim);
     if (pos == std::string_view::npos) {
@@ -1486,7 +1505,8 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
     }
     pos += delim.size();
 
-    while (part_count < MAX_PARTS) {
+    std::size_t fields = 0;
+    while (true) {
         if (pos + 2 > body.size()) {
             break;
         }
@@ -1618,7 +1638,9 @@ inline auto parse_multipart(std::string_view body, std::string_view boundary, co
 
         const std::string_view data = body.substr(pos, data_end - pos);
         pos = data_end + part_sep.size();
-        ++part_count;
+        if (++fields > config::k_max_form_fields || files.size() >= config::k_max_form_files) {
+            throw TooManyFields{};
+        }
 
         if (!filename.empty()) {
             auto dest = incoming_dir / filename;
@@ -2002,7 +2024,8 @@ inline void parse_params_views_into(std::string_view s, ParamMap& out, char pair
     }
 }
 
-inline void parse_params_into(std::string_view s, ParamMap& out, char pair_sep = '&', bool url_decode = true) {
+// Reads at most config::k_max_form_fields pairs; false when there were more.
+inline auto parse_params_into(std::string_view s, ParamMap& out, char pair_sep = '&', bool url_decode = true) -> bool {
     const auto decode_maybe = [url_decode](std::string_view sv) -> std::string {
         if (url_decode && sv.find_first_of("%+") != std::string_view::npos) {
             return sanitize::url_decode(sv);
@@ -2010,6 +2033,8 @@ inline void parse_params_into(std::string_view s, ParamMap& out, char pair_sep =
         return std::string(sv);
     };
     const bool bulk = out.data.empty();
+    bool complete = true;
+    std::size_t taken = 0;
     std::vector<std::pair<std::string, std::string>> pairs;
     if (bulk) {
         pairs.reserve(8);
@@ -2022,6 +2047,10 @@ inline void parse_params_into(std::string_view s, ParamMap& out, char pair_sep =
             const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
             const auto val = ws::detail::trim(pair.substr(sep + 1), " \t\r\n");
             if (!key.empty()) {
+                if (++taken > config::k_max_form_fields) {
+                    complete = false;
+                    break;
+                }
                 if (bulk) {
                     pairs.emplace_back(decode_maybe(key), decode_maybe(val));
                 } else {
@@ -2050,11 +2079,13 @@ inline void parse_params_into(std::string_view s, ParamMap& out, char pair_sep =
         }
         out.data.replace(std::move(keys), std::move(vals));
     }
+    return complete;
 }
 
+// Pairs past config::k_max_form_fields are left out; use parse_params_into to find out.
 inline auto parse_params(std::string_view s, char pair_sep = '&', bool url_decode = true) -> ParamMap {
     ParamMap out;
-    parse_params_into(s, out, pair_sep, url_decode);
+    (void)parse_params_into(s, out, pair_sep, url_decode);
     return out;
 }
 
@@ -2216,7 +2247,7 @@ inline auto is_header_tchar_all(std::string_view s) noexcept -> bool {
 // `leftover`, when given, receives any bytes read past the current HTTP message (used by WebSocket upgrades
 // and HTTP/1.1 keep-alive pipelining). `prefetched`, when non-null, seeds initial bytes already read on a
 // keep-alive socket.
-inline void send_all(int fd, std::string_view data);
+inline auto send_all(int fd, std::string_view data) -> bool;
 
 namespace detail {
 // Whether a equals b, ignoring ASCII case.
@@ -2232,6 +2263,36 @@ constexpr auto ascii_iequals(std::string_view a, std::string_view b) noexcept ->
     }
     return true;
 }
+} // namespace detail
+
+namespace detail {
+// The time limit on receiving one part of a request. SO_RCVTIMEO alone starts again with every byte, so a client
+// that drips bytes could hold a request thread for hours.
+class ReadDeadline {
+public:
+    explicit ReadDeadline(int fd) : fd_(fd) {}
+
+    // True once more than the socket's receive timeout has passed since the first call, plus a second for each
+    // 16 KiB received, so a large upload over a slow link still gets through.
+    [[nodiscard]] auto passed(std::size_t received) -> bool {
+        const auto now = std::chrono::steady_clock::now();
+        if (!start_) {
+            start_ = now;
+            timeval tv{};
+            socklen_t len = sizeof(tv);
+            (void)::getsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, &len);
+            limit_ = std::chrono::seconds(tv.tv_sec) + std::chrono::microseconds(tv.tv_usec);
+        }
+        constexpr std::size_t k_bytes_per_ms = 16;
+        return limit_ > std::chrono::microseconds::zero() &&
+               now - *start_ > limit_ + std::chrono::milliseconds(received / k_bytes_per_ms);
+    }
+
+private:
+    int fd_;
+    std::optional<std::chrono::steady_clock::time_point> start_;
+    std::chrono::microseconds limit_{};
+};
 } // namespace detail
 
 inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* prefetched = nullptr) -> Request {
@@ -2259,6 +2320,7 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
 
     constexpr std::size_t kMaxHeaderBytes = 64UL * 1024UL;
     std::size_t header_end = raw.find("\r\n\r\n");
+    detail::ReadDeadline head_deadline(fd);
     while (header_end == std::string::npos) {
         if (raw.size() >= kMaxHeaderBytes) {
             break;
@@ -2273,6 +2335,9 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
             break;
         }
         header_end = raw.find("\r\n\r\n", scan_from);
+        if (header_end == std::string::npos && head_deadline.passed(0)) {
+            break;
+        }
     }
     if (raw.empty() || header_end == std::string::npos) {
         return {};
@@ -2469,6 +2534,7 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         constexpr std::size_t kRecvChunk = 65536;
         body.reserve(std::min<std::size_t>(std::max(content_length, initial_body.size()), kRecvChunk));
         body.append(initial_body);
+        detail::ReadDeadline body_deadline(fd);
         while (body.size() < content_length) {
             const std::size_t rem = content_length - body.size();
             const std::size_t want = rem >= kRecvChunk ? kRecvChunk : std::min<std::size_t>(rem + 4096, kRecvChunk);
@@ -2476,7 +2542,7 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
             if (n < 0 && errno == EINTR) {
                 continue;
             }
-            if (n <= 0) {
+            if (n <= 0 || (body.size() < content_length && body_deadline.passed(body.size()))) {
                 break;
             }
         }
@@ -2508,7 +2574,12 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
                 if (!boundary.empty()) {
                     auto guard = std::make_shared<detail::TempDirGuard>(detail::make_upload_tmp());
                     auto& ctx = Context::current();
-                    ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
+                    try {
+                        ctx.files = detail::parse_multipart(body, boundary, guard->path, req.form);
+                    } catch (const detail::TooManyFields&) {
+                        req.body_too_large = true;
+                        return req;
+                    }
                     req.files = ctx.files;
                     req.upload_tmp_guard = std::move(guard);
                 }
@@ -2516,24 +2587,26 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         } else if (ctv.starts_with("application/json")) {
             req.raw_body = std::move(body);
         } else {
-            req.form = parse_params(body);
+            req.body_too_large = !parse_params_into(body, req.form);
         }
     }
 
     return req;
 }
 
-inline void send_all(int fd, std::string_view data) {
+// False when not everything was sent; the connection is then of no further use.
+inline auto send_all(int fd, std::string_view data) -> bool {
     while (!data.empty()) {
         const ssize_t sent = ::send(fd, data.data(), data.size(), 0);
         if (sent < 0 && errno == EINTR) {
             continue;
         }
         if (sent <= 0) {
-            break;
+            return false;
         }
         data.remove_prefix(static_cast<size_t>(sent));
     }
+    return true;
 }
 
 // Keep-alive limits: the reactor enforces them and every keep-alive response advertises them
@@ -2543,7 +2616,9 @@ inline constexpr int kKeepAliveIdleSec = 15;
 inline constexpr std::string_view kKeepAliveHeaders =
     "\r\nConnection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n";
 
-inline void send_response(int fd, const Response& resp, bool head_only = false, bool keep_alive = false) {
+// False when not everything was sent. The connection must then be closed: the client would take the next response
+// for the rest of this body.
+inline auto send_response(int fd, const Response& resp, bool head_only = false, bool keep_alive = false) -> bool {
     std::string head;
     head.reserve(240 + (resp.headers.data.size() * 64) + (resp.cookies.data.size() * 100));
     head.append("HTTP/1.1 ");
@@ -2648,8 +2723,7 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
     head.append("\r\n");
     const bool no_wire_body = head_only || !has_body_length || resp.status.code == 304 || resp.payload().empty();
     if (no_wire_body) {
-        send_all(fd, head);
-        return;
+        return send_all(fd, head);
     }
     // Single-syscall scatter-gather write for headers + body (avoids Nagle/delayed-ACK stalls).
     std::string_view h(head);
@@ -2668,10 +2742,10 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
             if (errno == EINTR) {
                 continue;
             }
-            return;
+            return false;
         }
         if (sent == 0) {
-            return;
+            return false;
         }
         auto n = static_cast<size_t>(sent);
         if (!h.empty()) {
@@ -2683,6 +2757,7 @@ inline void send_response(int fd, const Response& resp, bool head_only = false, 
             b.remove_prefix(std::min(n, b.size()));
         }
     }
+    return true;
 }
 
 struct SSEWriter {
@@ -2696,16 +2771,14 @@ struct SSEWriter {
         if (!event.empty()) {
             msg += std::format("event: {}\n", detail::strip_crlf(event));
         }
-        // One "data:" line per line of `data`.
-        if (!data.empty()) {
-            for (auto line : data | std::views::split('\n')) {
-                msg += "data: ";
-                msg += std::string_view(line);
-                msg += '\n';
-            }
-            if (data.back() == '\n') {
-                msg.erase(msg.size() - std::string_view("data: \n").size()); // no empty line after a trailing newline
-            }
+        // One "data:" line per line of `data`; a line ends at \r\n, \n or a lone \r, so a lone \r can't start a field.
+        while (!data.empty()) {
+            const std::size_t end = std::min(data.find_first_of("\r\n"), data.size());
+            msg += "data: ";
+            msg += data.substr(0, end);
+            msg += '\n';
+            data.remove_prefix(end); // a line ending at the very end adds no empty line
+            data.remove_prefix(data.starts_with("\r\n") ? 2 : std::min<std::size_t>(1, data.size()));
         }
         msg += '\n';
         send_all(fd, msg);
@@ -2719,14 +2792,25 @@ struct SSEWriter {
     }
 
     [[nodiscard]] auto alive() const -> bool {
-        char buf = 0;
-        for (;;) {
-            const ssize_t r = ::recv(fd, &buf, 1, MSG_PEEK | MSG_DONTWAIT);
-            if (r < 0 && errno == EINTR) {
+        // Read and discard pending bytes: MSG_PEEK would never let a stray byte before the close be consumed.
+        std::array<char, 256> buf{};
+        for (int i = 0; i < 16; ++i) { // a flooding client must not keep the caller here
+            const ssize_t r = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
+            if (r > 0) {
                 continue;
             }
-            return r > 0 || (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+            if (r == 0) {
+                return false; // client has gone
+            }
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return true; // nothing more to read
+            }
+            return false;
         }
+        return true;
     }
 };
 
@@ -2865,13 +2949,25 @@ inline auto dispatch(const Request& req, const Handler& handler, const std::vect
 
 namespace detail {
 
-inline auto internal_error_response(const Request& req) -> Response {
-    if (const auto handler = detail::error_handler_for(status::internal_error)) {
-        return handler(req);
+// The app's page for `s`, or plain text when it has none or its page throws: an error page often shares a layout
+// with the page that just failed, and the client still needs an answer.
+inline auto error_response(const Request& req, Status s) -> Response {
+    try {
+        if (const auto handler = error_handler_for(s)) {
+            return handler(req);
+        }
+    } catch (const std::exception& e) {
+        revet::detail::report("Error in the error page", e.what());
+    } catch (...) {
+        revet::detail::report("Error in the error page: unknown exception");
     }
-    auto resp = to_response(std::string("500 Internal Server Error"));
-    resp.status = status::internal_error;
+    auto resp = to_response(std::format("{} {}", s.code, s.text));
+    resp.status = s;
     return resp;
+}
+
+inline auto internal_error_response(const Request& req) -> Response {
+    return error_response(req, status::internal_error);
 }
 
 // Parameters are held in the coroutine frame, so req outlives every suspension.
@@ -3721,26 +3817,14 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
     req.peer_ip = (pre_peer_ip != nullptr) ? *pre_peer_ip : detail::peer_ip(client_fd);
 
     if (req.body_too_large) {
-        Response resp;
-        if (const auto handler = detail::error_handler_for(status::payload_too_large)) {
-            resp = handler(req);
-        } else {
-            resp = to_response(std::string("413 Payload Too Large"));
-            resp.status = status::payload_too_large;
-        }
+        const Response resp = detail::error_response(req, status::payload_too_large);
         send_response(client_fd, resp);
         close(client_fd);
         return false;
     }
 
     if (req.method == Method::UNKNOWN) {
-        Response resp;
-        if (const auto handler = detail::error_handler_for(status::not_implemented)) {
-            resp = handler(req);
-        } else {
-            resp = to_response(std::string("501 Not Implemented"));
-            resp.status = status::not_implemented;
-        }
+        const Response resp = detail::error_response(req, status::not_implemented);
         send_response(client_fd, resp);
         close(client_fd);
         return false;
@@ -3755,18 +3839,11 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
                                   : find_route(all_routes, req.path.path, req.params);
 
     if (it == nullptr) {
-        Response resp;
-        if (const auto handler = detail::error_handler_for(status::not_found)) {
-            resp = handler(req);
-        } else {
-            resp = to_response(std::string("404 Not Found"));
-            resp.status = status::not_found;
-        }
+        Response resp = detail::error_response(req, status::not_found);
         const bool is_head = (req.method == Method::HEAD);
         const bool keep = want_ka && !response_forces_close(resp);
         detail::maybe_compress(req, resp, is_head);
-        send_response(client_fd, resp, is_head, keep);
-        if (!keep) {
+        if (!send_response(client_fd, resp, is_head, keep) || !keep) {
             close(client_fd);
             return false;
         }
@@ -3999,34 +4076,18 @@ inline auto handle_client_request(int client_fd, const std::vector<Route>& all_r
         } else if (req.method == Method::PATCH && it->patch) {
             resp = dispatch(req, it->patch, it->guards);
         } else {
-            if (const auto handler = detail::error_handler_for(status::method_not_allowed)) {
-                resp = handler(req);
-            } else {
-                resp = to_response(std::string("405 Method Not Allowed"));
-                resp.status = status::method_not_allowed;
-            }
+            resp = detail::error_response(req, status::method_not_allowed);
         }
     } catch (const std::exception& e) {
         revet::detail::report("Error handling request", e.what());
-        if (const auto handler = detail::error_handler_for(status::internal_error)) {
-            resp = handler(req);
-        } else {
-            resp = to_response(std::string("500 Internal Server Error"));
-            resp.status = status::internal_error;
-        }
+        resp = detail::error_response(req, status::internal_error);
     } catch (...) {
         revet::detail::report("Error handling request: unknown exception");
-        if (const auto handler = detail::error_handler_for(status::internal_error)) {
-            resp = handler(req);
-        } else {
-            resp = to_response(std::string("500 Internal Server Error"));
-            resp.status = status::internal_error;
-        }
+        resp = detail::error_response(req, status::internal_error);
     }
     const bool keep = want_ka && !response_forces_close(resp);
     detail::maybe_compress(req, resp, is_head);
-    send_response(client_fd, resp, is_head, keep);
-    if (!keep) {
+    if (!send_response(client_fd, resp, is_head, keep) || !keep) {
         close(client_fd);
         return false;
     }
