@@ -1045,3 +1045,38 @@ TEST_CASE("Conn::recv closes 1013 when a message would exceed the process-wide b
 
     ::close(client_fd);
 }
+
+TEST_CASE("an empty compressed message keeps the peer's deflate stream in step") {
+    for (const char* offer : {"permessage-deflate", "permessage-deflate; server_no_context_takeover"}) {
+        CAPTURE(offer);
+        auto [server_fd, client_fd] = make_socketpair();
+        const auto conn = web::ws::Conn::make(server_fd);
+        conn->set_deflate(web::ws::negotiate_deflate(offer));
+
+        // One inflate stream for the whole connection, as a browser keeps.
+        z_stream zs{};
+        REQUIRE(inflateInit2(&zs, -15) == Z_OK);
+        for (const std::string_view text : {"x", "", "y", "", "", "z"}) {
+            CAPTURE(text);
+            REQUIRE(conn->send_text(text));
+            const std::string frame = read_all(client_fd);
+            REQUIRE(frame.size() >= 2);
+            CHECK(static_cast<uint8_t>(frame.at(0)) == 0xC1); // FIN + RSV1 + text
+            std::string packed = frame.substr(2);
+            CHECK_FALSE(packed.empty()); // RFC 7692 §7.2.3.6: an empty message is one 0x00 byte
+            packed += std::string_view("\0\0\xff\xff", 4);
+            std::string plain(64, '\0');
+            zs.next_in = web::c_api::zlib_input(packed);
+            zs.avail_in = static_cast<uInt>(packed.size());
+            zs.next_out = web::c_api::uchars(plain);
+            zs.avail_out = static_cast<uInt>(plain.size());
+            const int rc = inflate(&zs, Z_SYNC_FLUSH);
+            CHECK((rc == Z_OK || rc == Z_BUF_ERROR));
+            CHECK(zs.avail_in == 0);
+            plain.resize(plain.size() - zs.avail_out);
+            CHECK(plain == text);
+        }
+        inflateEnd(&zs);
+        ::close(client_fd);
+    }
+}

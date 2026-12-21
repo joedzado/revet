@@ -986,6 +986,11 @@ private:
         if (out.size() >= kTail.size() && out.ends_with(kTail)) {
             out.resize(out.size() - kTail.size());
         }
+        if (out.empty()) {
+            // zlib writes nothing for a second flush in a row, but the peer needs the header byte of the
+            // empty block that its 00 00 FF FF completes (RFC 7692 §7.2.3.6).
+            out.push_back('\0');
+        }
         return out;
     }
 
