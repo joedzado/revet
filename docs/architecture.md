@@ -93,6 +93,8 @@ Wraps a `Client::execute` call. `await_suspend` posts the call to the IO pool; `
 
 Live as `static` inside generated `resources::_pools::_pool_<name>()`. Created at first use, never destroyed (process-lifetime). `Handle<Intent>` is a RAII acquire from the pool (acquired in the constructor, released in the destructor — when the variable goes out of scope, the connection returns to the pool automatically); `Handle<Write>` additionally takes a serializing mutex so writers don't race. A SQLite connection keeps its prepared statements, keyed by SQL text, so a query is parsed and planned once per connection; typed reads (`query_as`, `scalar`, `query_map`, and generated `@revet:returns`, `@revet:scalar` and `@revet:model` queries) take integers, doubles and text straight from the row. A double is taken that way only when 15 digits carry it exactly, the fewest any engine prints, so a typed read and a text read of one column agree under every engine.
 
+A page that runs several SQLite reads can group them with `h.read_tx([&] { … })` on a `Handle<Read>`: they share one read transaction, so SQLite locks once instead of once per statement, and they all see the same snapshot. Keep it to quick reads. The function cannot be a coroutine and must not wait (no sleeping, streaming or HTTP calls), because an open snapshot stops the write-ahead log from being reused. Opening a `Handle<Write>` inside it ends the transaction early.
+
 ## File layout
 
 ```

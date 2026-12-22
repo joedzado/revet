@@ -293,6 +293,10 @@ public:
             at = next;
         }
     }
+    // Makes the next sync() drop the idle statements, whatever the schema's generation.
+    void expire() noexcept {
+        generation_ = k_expired;
+    }
     // The entry for sql, now the most recently used, or nullptr. The pointer holds until the next put().
     auto find(std::string_view sql) -> Entry* {
         const std::uint32_t at = locate(sql, hash_of(sql));
@@ -367,6 +371,7 @@ public:
 
 private:
     static constexpr std::uint32_t k_nil = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::uint64_t k_expired = std::numeric_limits<std::uint64_t>::max();
     // Slots are reserved up front to this many, so the entry find() hands out does not move while the
     // cache fills; past it the array grows like any vector.
     static constexpr std::size_t k_reserve_max = 4096;
@@ -481,10 +486,48 @@ private:
 struct Conn {
     sqlite3* db = nullptr;
     StmtCache stmts{statement_cache_capacity()};
+    // Write handles open on this connection (nested handles of one request share it).
+    int writers = 0;
+    // Whether the raw connection was handed out since this one was leased: it may write at any time.
+    bool raw_taken = false;
+
+    // Begins the transaction of Handle::read_tx; false if one is open already, or if something
+    // on this connection may write: the transaction would then hold its writes back.
+    [[nodiscard]] auto begin_read() -> bool {
+        if (writers > 0 || raw_taken || sqlite3_get_autocommit(db) == 0) {
+            return false;
+        }
+        read_generation_ = schema_generation().load(std::memory_order_relaxed);
+        if (!step_cached(begin_, "BEGIN")) {
+            throw std::runtime_error(std::string("db::sqlite: cannot begin a read transaction: ") + sqlite3_errmsg(db));
+        }
+        reading_ = true;
+        return true;
+    }
+    // Ends that transaction, if it is still open.
+    void end_read() noexcept {
+        if (!std::exchange(reading_, false)) {
+            return;
+        }
+        if (sqlite3_get_autocommit(db) == 0 && !step_cached(commit_, "COMMIT")) {
+            (void)sqlite3_exec(db, "ROLLBACK", nullptr, nullptr, nullptr);
+        }
+        if (schema_generation().load(std::memory_order_relaxed) != read_generation_) {
+            stmts.expire(); // some may be prepared against the snapshot's older schema
+        }
+    }
+    // The caller gets the raw connection and may begin its own transaction.
+    [[nodiscard]] auto take_raw() noexcept -> sqlite3* {
+        end_read();
+        raw_taken = true;
+        return db;
+    }
 
     Conn() = default;
     ~Conn() {
         stmts.clear();
+        sqlite3_finalize(begin_);
+        sqlite3_finalize(commit_);
         if (db != nullptr) {
             sqlite3_close(db);
         }
@@ -493,7 +536,26 @@ struct Conn {
     auto operator=(const Conn&) -> Conn& = delete;
     Conn(Conn&&) = delete;
     auto operator=(Conn&&) -> Conn& = delete;
+
+private:
+    [[nodiscard]] auto step_cached(sqlite3_stmt*& stmt, const char* sql) const noexcept -> bool {
+        if (stmt == nullptr &&
+            sqlite3_prepare_v3(db, sql, -1, SQLITE_PREPARE_PERSISTENT, &stmt, nullptr) != SQLITE_OK) {
+            return false;
+        }
+        const int rc = sqlite3_step(stmt);
+        (void)sqlite3_reset(stmt);
+        return rc == SQLITE_DONE;
+    }
+
+    bool reading_ = false;
+    std::uint64_t read_generation_ = 0;
+    sqlite3_stmt* begin_ = nullptr;
+    sqlite3_stmt* commit_ = nullptr;
 };
+
+template<typename T>
+concept Awaitable = requires(T& t) { t.await_ready(); };
 
 // A statement for one run: a cached one is reset for its next use, any other is finalized.
 class StmtLease {
@@ -647,7 +709,7 @@ public:
     // Pool (not thread_local) so Handles destroyed on another thread after coroutine resume
     // release cleanly without leaking or dangling.
     auto acquire() -> sqlite3* {
-        return acquire_conn()->db;
+        return acquire_conn()->take_raw();
     }
     // As acquire(), with the connection's statement cache; release with release(conn->db).
     auto acquire_conn() -> detail::Conn* {
@@ -664,6 +726,15 @@ public:
         idle_.pop_back();
         active_.push_back({.conn = c, .owner = owner, .depth = 1});
         return c;
+    }
+    // One more lease on a connection the caller has leased already.
+    void retain(const detail::Conn* conn) {
+        const std::scoped_lock lock(mu_);
+        const auto lease = std::ranges::find(active_, conn, &ActiveLease::conn);
+        if (lease == active_.end()) {
+            throw std::logic_error("db::sqlite: the connection is not leased");
+        }
+        ++lease->depth;
     }
     void release(sqlite3* c) {
         detail::Conn* conn = nullptr;
@@ -691,6 +762,7 @@ public:
         if (sqlite3_get_autocommit(c) == 0) {
             (void)sqlite3_exec(c, "ROLLBACK", nullptr, nullptr, nullptr);
         }
+        conn->raw_taken = false;
         {
             const std::scoped_lock lock(mu_);
             idle_.push_back(conn);
@@ -807,11 +879,51 @@ public:
     ~Handle() {
         write_lock_.reset();
         if (conn_ != nullptr) {
+            if constexpr (std::is_same_v<Intent, Write>) {
+                --lease_->writers;
+            }
             pool_.release(conn_);
         }
     }
     Handle(const Handle&) = delete;
     auto operator=(const Handle&) -> Handle& = delete;
+
+    // Runs fn with its reads in one read transaction, and returns what fn returns:
+    //   const auto page = h.read_tx([&] { return Page{.user = find_user(h, id), .posts = posts_of(h, id)}; });
+    // SQLite then takes and drops its shared lock once rather than once per statement, and the
+    // reads see one snapshot. For a run of quick reads: an open snapshot stops the write-ahead log
+    // from being reused, so fn cannot be a coroutine and must not wait. A write handle or the raw
+    // connection may write, so opening or taking one inside fn ends the transaction, and with one
+    // already open or taken there is none: the reads then run on their own, as they do without this.
+    template<typename Fn>
+    auto read_tx(Fn&& fn) const -> std::invoke_result_t<Fn>
+        requires std::is_same_v<Intent, Read> && (!detail::Awaitable<std::remove_cvref_t<std::invoke_result_t<Fn>>>)
+    {
+        // Its own lease, so the connection stays this request's even if fn drops the last handle.
+        struct Lease {
+            std::shared_ptr<Pool> owned;
+            Pool& pool;
+            detail::Conn* conn;
+            bool began = false;
+            Lease(std::shared_ptr<Pool> o, Pool& p, detail::Conn* c) : owned(std::move(o)), pool(p), conn(c) {
+                pool.retain(conn);
+            }
+            // NOLINTNEXTLINE(bugprone-exception-escape): as ~Handle
+            ~Lease() {
+                if (began) {
+                    conn->end_read();
+                }
+                pool.release(conn->db);
+            }
+            Lease(const Lease&) = delete;
+            auto operator=(const Lease&) -> Lease& = delete;
+            Lease(Lease&&) = delete;
+            auto operator=(Lease&&) -> Lease& = delete;
+        };
+        Lease lease(owned_pool_, pool_, lease_);
+        lease.began = lease.conn->begin_read();
+        return std::invoke(std::forward<Fn>(fn));
+    }
 
     // Read — always available
     auto query(std::string_view sql) -> Result {
@@ -971,7 +1083,7 @@ public:
 
     // For a loadable extension or a custom function on this connection.
     [[nodiscard]] auto native() const -> sqlite3* {
-        return conn_;
+        return lease_->take_raw();
     }
 
 private:
@@ -1289,9 +1401,12 @@ private:
         lease_ = pool_.acquire_conn();
         conn_ = lease_->db;
         if constexpr (std::is_same_v<Intent, Write>) {
+            lease_->end_read(); // before waiting for the lock, and so that no write joins it
+            ++lease_->writers;
             try {
                 write_lock_.emplace(pool_);
             } catch (...) {
+                --lease_->writers;
                 pool_.release(conn_);
                 conn_ = nullptr;
                 throw;

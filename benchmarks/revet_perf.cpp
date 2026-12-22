@@ -922,6 +922,24 @@ auto build_suite(Fixtures& fx) -> std::vector<BenchCase> {
                              }
                          }
                      }});
+    cases.push_back({"db_sqlite_10_queries read_tx", [&] {
+                         // The same page with its reads in one transaction.
+                         static int k = 0;
+                         const db::sqlite::Handle<db::Read> h(*fx.sqlite_pool);
+                         h.read_tx([&] {
+                             for (int q = 0; q < 10; ++q) {
+                                 const int id = (k++ * 7919) % 5000;
+                                 if (q % 2 == 0) {
+                                     do_not_optimize(h.scalar<std::int64_t>(
+                                         "SELECT count(*) FROM events WHERE user_id = ? AND kind = 'buy'", id));
+                                 } else {
+                                     do_not_optimize(h.query("SELECT email, name FROM users WHERE email = ?",
+                                                             std::format("user{}@example.com", id))
+                                                         .size());
+                                 }
+                             }
+                         });
+                     }});
     cases.push_back({"db_sqlite_insert_txn 20", [&] {
                          db::sqlite::Handle<db::Write> h(*fx.sqlite_pool);
                          db::sqlite::Transaction tx(h);
