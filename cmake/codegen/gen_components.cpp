@@ -100,15 +100,14 @@ auto gen_components(const Ctx& ctx) -> int {
                               : arg;
                 }) |
                 std::ranges::to<Lines>();
-            const auto deps =
-                args | std::views::transform(base_of) | std::views::filter([&](const std::string& base) -> bool {
-                    return static_cast<bool>(state_arg(base));
-                }) |
-                std::views::transform([&](const std::string& base) -> std::pair<std::string, std::string> {
-                    const auto sm = state_arg(base);
-                    return {sm.get<1>().to_string(), sm.get<2>().to_string()};
-                }) |
-                std::ranges::to<std::vector<std::pair<std::string, std::string>>>();
+            auto deps = args | std::views::transform(base_of) |
+                        std::views::filter(
+                            [&](const std::string& base) -> bool { return static_cast<bool>(state_arg(base)); }) |
+                        std::views::transform([&](const std::string& base) -> std::pair<std::string, std::string> {
+                            const auto sm = state_arg(base);
+                            return {sm.get<1>().to_string(), sm.get<2>().to_string()};
+                        }) |
+                        std::ranges::to<std::vector<std::pair<std::string, std::string>>>();
 
             const size_t line_no = count_newlines(content, start) + 1;
             out.push_back(subst(export_t, {{"line_no", std::to_string(line_no)},
@@ -119,9 +118,9 @@ auto gen_components(const Ctx& ctx) -> int {
 
             if (!deps.empty()) {
                 if (const auto it = std::ranges::find(comp_deps, name, &Deps::name); it != comp_deps.end()) {
-                    it->items = deps;
+                    it->items = std::move(deps);
                 } else {
-                    comp_deps.push_back({.name = name, .items = deps});
+                    comp_deps.push_back({.name = name, .items = std::move(deps)});
                 }
             }
         }

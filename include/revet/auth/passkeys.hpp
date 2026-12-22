@@ -515,7 +515,7 @@ template<typename H>
              "SELECT credential_id, label, created_at, last_used_at, backup_eligible, backup_state FROM auth_passkeys"
              " WHERE user_id = ? ORDER BY created_at, credential_id",
              std::string(user_id))) {
-        out.push_back({std::move(id), std::move(label), created, used, be != 0, bs != 0});
+        out.emplace_back(std::move(id), std::move(label), created, used, be != 0, bs != 0);
     }
     return out;
 }

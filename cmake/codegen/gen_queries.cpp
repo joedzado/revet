@@ -300,7 +300,7 @@ auto gen_queries(const Ctx& ctx) -> int {
             std::string scalar;
             std::vector<std::pair<std::string, std::string>> params; // ordered: (name, C++ type)
             Lines sql_lines;
-            for (const auto& line : block_lines | std::views::drop(1)) {
+            for (auto& line : block_lines | std::views::drop(1)) {
                 std::string stripped = strip(line);
                 if (const auto m = ctre::starts_with<R"RE(--\s*@revet:model:\s*(\w+))RE">(stripped)) {
                     model = m.get<1>().to_string();
@@ -319,9 +319,9 @@ auto gen_queries(const Ctx& ctx) -> int {
                     if (std::ranges::contains(params, pname, &std::pair<std::string, std::string>::first)) {
                         die(cat(file, ": block '", name, "': duplicate param '", pname, "'"));
                     }
-                    params.emplace_back(pname, ctype);
+                    params.emplace_back(std::move(pname), std::move(ctype));
                 } else {
-                    sql_lines.push_back(line);
+                    sql_lines.push_back(std::move(line));
                 }
             }
 

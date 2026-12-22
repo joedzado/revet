@@ -118,8 +118,8 @@ void bg_search(const std::string& q) {
         const Result r = run({"conan", "list", q + "*", "-r", "conancenter"}, {}, 15, stop);
         std::map<std::string, std::vector<std::string>> by_pkg;
         if (r.rc == 0) {
-            for (const auto& ref : conan_refs(r.out)) {
-                by_pkg[ref.substr(0, ref.find('/'))].push_back(ref);
+            for (auto& ref : conan_refs(r.out)) {
+                by_pkg[ref.substr(0, ref.find('/'))].push_back(std::move(ref));
             }
         }
         const auto found = by_pkg | std::views::take(25) |

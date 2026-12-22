@@ -4,5 +4,5 @@
             return web::serve_static_asset(req, scripts::${symbol}_js, "application/javascript; charset=utf-8",
                                            "public, max-age=31536000, immutable");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }

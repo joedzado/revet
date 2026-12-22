@@ -62,6 +62,17 @@ TEST_CASE("conan list output: refs and newest-first order") {
     CHECK(ref_version("fmt/10.2.1") == "10.2.1");
 }
 
+TEST_CASE("parse_routes reads the registration line the generator writes") {
+    const auto routes = parse_routes("    {\n        web::Route r; r.path = \"/a\";\n        r.get = f;\n"
+                                     "        out.push_back(std::move(r));\n    }\n"
+                                     "    {\n        web::Route r; r.path = \"/b\";\n        r.post = f;\n"
+                                     "        out.push_back(std::move(r));\n    }\n");
+    REQUIRE(routes.size() == 2);
+    CHECK(routes.at(0).path == "/a");
+    CHECK(routes.at(1).path == "/b");
+    CHECK(routes.at(1).methods == std::vector<std::string>{"POST"});
+}
+
 TEST_CASE("parse_routes lists methods, async ones included") {
     const std::string src =
         "    {\n        web::Route r; r.path = \"/a\";\n        r.get = [](const web::Request& req) {};\n"

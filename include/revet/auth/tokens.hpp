@@ -32,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../crypto.hpp"
@@ -405,7 +406,7 @@ template<typename H>
              "SELECT id, label, created_at, last_used_at FROM auth_sessions"
              " WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_used_at DESC, id",
              std::string(user_id), now)) {
-        out.push_back({std::move(id), std::move(label), created, used});
+        out.emplace_back(std::move(id), std::move(label), created, used);
     }
     return out;
 }

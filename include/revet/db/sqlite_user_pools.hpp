@@ -226,13 +226,13 @@ public:
                 ec.clear();
                 continue;
             }
-            const std::string name = it->path().filename().string();
+            std::string name = it->path().filename().string();
             if (!web::user::is_valid_id(name)) {
                 continue;
             }
             const auto db_st = fs::symlink_status(it->path() / filename_, ec);
             if (!ec && db_st.type() == fs::file_type::regular) {
-                users.push_back(name);
+                users.push_back(std::move(name));
             }
         }
         std::ranges::sort(users);

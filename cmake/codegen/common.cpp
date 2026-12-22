@@ -6,6 +6,7 @@
 #include <fstream>
 #include <ranges>
 #include <sstream>
+#include <utility>
 
 namespace revet::codegen {
 
@@ -192,9 +193,9 @@ auto split_args(std::string_view s) -> Lines {
     int depth = 0;
     std::string buf;
     const auto flush = [&] -> void {
-        const std::string item = strip(buf);
+        std::string item = strip(buf);
         if (!item.empty()) {
-            out.push_back(item);
+            out.push_back(std::move(item));
         }
         buf.clear();
     };

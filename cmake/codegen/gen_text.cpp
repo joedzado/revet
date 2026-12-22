@@ -8,6 +8,7 @@
 #include <map>
 #include <ranges>
 #include <set>
+#include <utility>
 
 #include "common.hpp"
 
@@ -48,12 +49,12 @@ auto parse_csv(const std::string& text) -> std::vector<std::vector<std::string>>
     bool in_quotes = false;
     bool row_has_data = false;
     const auto end_field = [&] -> void {
-        row.push_back(field);
+        row.push_back(std::move(field));
         field.clear();
     };
     const auto end_row = [&] -> void {
         if (row_has_data) {
-            rows.push_back(row);
+            rows.push_back(std::move(row));
         }
         row.clear();
         row_has_data = false;
@@ -217,9 +218,8 @@ auto gen_styles(const Ctx& ctx) -> int {
     std::map<std::string, std::string> defined_ids; // cpp name → css name
 
     for (const auto& css_file : glob(styles_dir, ".css")) {
-        const std::string content = read_text(css_file);
-        all_css.push_back(content);
-        const std::string scan_content = strip_css_comments(content);
+        all_css.push_back(read_text(css_file));
+        const std::string scan_content = strip_css_comments(all_css.back());
 
         // Selectors on lines that end with a comma carry over to the block's '{' line.
         std::vector<std::pair<size_t, std::string>> pending;

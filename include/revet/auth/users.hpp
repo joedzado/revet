@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "../crypto.hpp"
@@ -210,7 +211,7 @@ template<typename H>
              "SELECT provider, subject, created_at FROM auth_identities WHERE user_id = ? ORDER BY created_at, "
              "provider, subject",
              std::string(user_id))) {
-        out.push_back({std::move(provider), std::move(subject), created});
+        out.emplace_back(std::move(provider), std::move(subject), created);
     }
     return out;
 }

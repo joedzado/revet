@@ -9,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace validate {
@@ -104,7 +105,7 @@ struct Field {
 private:
     void check_rule(const auto& rule, std::string_view val, std::vector<Error>& out) const {
         if (!rule.check(val)) {
-            out.push_back({std::string(name), rule.msg()});
+            out.emplace_back(std::string(name), rule.msg());
         }
     }
 };

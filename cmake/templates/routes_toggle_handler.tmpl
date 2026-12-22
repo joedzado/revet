@@ -11,5 +11,5 @@
             resp.cookies.data["_cw_$name"] = cur ? "0" : "1";
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }

@@ -4,5 +4,5 @@
             return web::serve_static_asset(req, revet::detail::$symbol, "application/javascript; charset=utf-8",
                                            "public, max-age=86400");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }

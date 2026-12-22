@@ -8,6 +8,7 @@
 #include <ranges>
 #include <set>
 #include <tuple>
+#include <utility>
 
 #include "common.hpp"
 #include "node.hpp"
@@ -277,7 +278,7 @@ void patch_compile_commands(const Ctx& ctx, const fs::path& out_c, const fs::pat
                 args.items.push_back(str_node(h.string()));
             });
             args.items.push_back(str_node("-Wno-unused-function"));
-            entry.set("arguments", args);
+            entry.set("arguments", std::move(args));
         }
         return entry;
     };
@@ -570,7 +571,7 @@ auto gen_routes(const Ctx& ctx) -> int {
             cpp.push_back(cat("        r.guards = route_", e.ns, "::route_guards();"));
         }
 
-        cpp.emplace_back("        out.push_back(r);");
+        cpp.emplace_back("        out.push_back(std::move(r));");
         cpp.emplace_back("    }");
     }
 

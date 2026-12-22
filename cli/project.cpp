@@ -706,7 +706,8 @@ auto cmake_build(bool release, bool asan, bool debug, const std::optional<std::s
 auto parse_routes(std::string_view routes_cpp) -> std::vector<Route> {
     std::vector<Route> routes;
     for (const auto block :
-         ctre::search_all<R"RE(\{\s*web::Route r;[\s\S]*?out\.push_back\(r\);[\s\S]*?\})RE">(routes_cpp)) {
+         ctre::search_all<R"RE(\{\s*web::Route r;[\s\S]*?out\.push_back\((?:std::move\(r\)|r)\);[\s\S]*?\})RE">(
+             routes_cpp)) {
         std::string_view b = block.to_view();
         const auto path = ctre::search<R"RE(r\.path\s*=\s*"([^"]+)")RE">(b);
         if (!path) {

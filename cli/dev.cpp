@@ -5,10 +5,10 @@
 #include <cerrno>
 #include <chrono>
 #include <csignal>
-#include <ctre.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <ctre.hpp>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -22,6 +22,7 @@
 #include <termios.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 
 #include "cli.hpp"
 
@@ -189,21 +190,20 @@ private:
             if (ec) {
                 continue;
             }
-            const std::string key = p.lexically_relative(".").string();
+            std::string key = p.lexically_relative(".").string();
             seen.insert(key);
             const auto found = mtimes_.find(key);
             if (initial) {
                 mtimes_[key] = t;
             } else if (found == mtimes_.end() || found->second != t) {
                 mtimes_[key] = t;
-                changed.push_back(key);
+                changed.push_back(std::move(key));
             }
         }
         if (!initial) {
             for (auto it = mtimes_.begin(); it != mtimes_.end();) {
                 if (!seen.contains(it->first)) {
-                    changed.push_back(it->first);
-                    it = mtimes_.erase(it);
+                    changed.push_back(std::move(mtimes_.extract(it++).key()));
                 } else {
                     ++it;
                 }

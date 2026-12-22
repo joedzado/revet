@@ -1402,7 +1402,7 @@ void setup(std::vector<web::Route>& out) {
             return web::serve_static_asset(req, revet::detail::htmx_js, "application/javascript; charset=utf-8",
                                            "public, max-age=86400");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/_revet/optimistic.js";
@@ -1410,7 +1410,7 @@ void setup(std::vector<web::Route>& out) {
             return web::serve_static_asset(req, revet::detail::optimistic_js, "application/javascript; charset=utf-8",
                                            "public, max-age=86400");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/_app/9-lives.min.f2acf862b5.js";
@@ -1418,7 +1418,7 @@ void setup(std::vector<web::Route>& out) {
             return web::serve_static_asset(req, scripts::_9_lives_min_js, "application/javascript; charset=utf-8",
                                            "public, max-age=31536000, immutable");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/_app/chart.85c991bf8f.js";
@@ -1426,7 +1426,7 @@ void setup(std::vector<web::Route>& out) {
             return web::serve_static_asset(req, scripts::chart_js, "application/javascript; charset=utf-8",
                                            "public, max-age=31536000, immutable");
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/toggle_compact";
@@ -1441,7 +1441,7 @@ void setup(std::vector<web::Route>& out) {
             resp.cookies.data["_cw_compact"] = cur ? "0" : "1";
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/toggle_sidebar";
@@ -1456,7 +1456,7 @@ void setup(std::vector<web::Route>& out) {
             resp.cookies.data["_cw_sb_open"] = cur ? "0" : "1";
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/toggle_theme";
@@ -1471,7 +1471,7 @@ void setup(std::vector<web::Route>& out) {
             resp.cookies.data["_cw_dark_mode"] = cur ? "0" : "1";
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/";
@@ -1479,7 +1479,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_index::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/about";
@@ -1487,7 +1487,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_about::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/about/team";
@@ -1495,7 +1495,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_about_team::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/api/v1/users";
@@ -1518,7 +1518,7 @@ void setup(std::vector<web::Route>& out) {
             return web::Response{.body = revet::json::to_json<User>(result), .content_type = "application/json"};
         };
         r.guards = route_api_v1_users::api_guards();
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/api/v2/items";
@@ -1558,7 +1558,7 @@ void setup(std::vector<web::Route>& out) {
             }
             return web::to_response(route_api_v2_items::render_patch(body));
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/chat";
@@ -1566,7 +1566,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_chat::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/chat/send";
@@ -1574,14 +1574,14 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_chat_send::render_post(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/chat/stream";
         r.sse = [](const web::Request& req, web::SSEWriter& sse) {
             route_chat_stream::render_sse(req, sse);
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/components";
@@ -1589,7 +1589,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_components::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/contact";
@@ -1601,7 +1601,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_contact::render_post(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/interactive";
@@ -1609,7 +1609,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_interactive::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/interactive/search";
@@ -1617,14 +1617,14 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_interactive_search::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/items";
         r.async_get = [](const web::Request& req) -> web::Task<web::Response> {
             return route_items::render_get(req);
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/live";
@@ -1632,21 +1632,21 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_live::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/live/stream";
         r.sse = [](const web::Request& req, web::SSEWriter& sse) {
             route_live_stream::render_sse(req, sse);
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/quakes";
         r.async_get = [](const web::Request& req) -> web::Task<web::Response> {
             return route_quakes::render_get(req);
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/set_locale";
@@ -1654,11 +1654,11 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_set_locale::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/site_init";
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/upload";
@@ -1671,7 +1671,7 @@ void setup(std::vector<web::Route>& out) {
             return resp;
         };
         r.guards = route_upload::route_guards();
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/users";
@@ -1679,7 +1679,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_users::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/ws/echo";
@@ -1692,7 +1692,7 @@ void setup(std::vector<web::Route>& out) {
             route_ws_echo::render_ws(req, state_Cart, conn);
         };
         r.guards = route_ws_echo::route_guards();
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/fonts/:file";
@@ -1700,7 +1700,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_fonts__file_::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/items/:id/edit-form";
@@ -1736,7 +1736,7 @@ void setup(std::vector<web::Route>& out) {
             ctx.states[typeid(Notice)] = state_Notice;
             route_items__id__edit_form::render_sse(req, state_Notice, sse);
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
     {
         web::Route r; r.path = "/users/:id";
@@ -1744,7 +1744,7 @@ void setup(std::vector<web::Route>& out) {
             auto resp = web::to_response(route_users__id_::render_get(req));
             return resp;
         };
-        out.push_back(r);
+        out.push_back(std::move(r));
     }
 }
 } // namespace routes
