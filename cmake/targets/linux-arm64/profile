@@ -14,7 +14,8 @@ compiler.cppstd=23
 tools.build:compiler_executables={"c": "{{ profile_dir }}/cc", "cpp": "{{ profile_dir }}/c++"}
 tools.cmake.cmaketoolchain:system_name=Linux
 tools.cmake.cmaketoolchain:system_processor=aarch64
-tools.cmake.cmaketoolchain:extra_variables={"CMAKE_AR": "{{ profile_dir }}/ar", "CMAKE_RANLIB": "{{ profile_dir }}/ranlib"}
+# zig's linker has no --dependency-file, which CMake 3.27+ asks for.
+tools.cmake.cmaketoolchain:extra_variables={"CMAKE_AR": "{{ profile_dir }}/ar", "CMAKE_RANLIB": "{{ profile_dir }}/ranlib", "CMAKE_LINK_DEPENDS_USE_LINKER": "OFF"}
 tools.gnu:host_triplet=aarch64-linux-gnu
 
 [buildenv]

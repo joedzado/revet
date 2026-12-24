@@ -1,3 +1,4 @@
 #!/bin/sh
 # zig as an aarch64 Linux cross toolchain (glibc 2.36: Debian 12+, Raspberry Pi OS Bookworm+).
-exec zig c++ -target aarch64-linux-gnu.2.36 "$@"
+# zig turns the removed std::unexpected() back on, which clashes with C++23 std::unexpected<E>.
+exec zig c++ -target aarch64-linux-gnu.2.36 -U_LIBCPP_ENABLE_CXX17_REMOVED_UNEXPECTED_FUNCTIONS "$@"

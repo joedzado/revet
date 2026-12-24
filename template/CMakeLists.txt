@@ -134,6 +134,10 @@ endif()
 # zlib (websocket permessage-deflate) arrives through CURL::libcurl.
 target_link_libraries(revet_core INTERFACE
     libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre OpenSSL::Crypto)
+# Conan hides the headers of zlib, a dependency of libcurl, and a cross build has no system <zlib.h>.
+if(CMAKE_CROSSCOMPILING AND EXISTS "${zlib_PACKAGE_FOLDER_RELEASE}/include/zlib.h")
+    target_include_directories(revet_core SYSTEM INTERFACE "${zlib_PACKAGE_FOLDER_RELEASE}/include")
+endif()
 
 find_package(Threads REQUIRED)
 

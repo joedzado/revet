@@ -65,6 +65,12 @@ else()
         set(REVET_SODIUM_CFLAGS "-O3 -isysroot ${REVET_SDK_PATH}")
         set(REVET_SODIUM_LDFLAGS "-isysroot ${REVET_SDK_PATH}")
     endif()
+    # Cross builds: configure cannot run a target program, so name the target and its archiver.
+    set(REVET_SODIUM_CROSS "")
+    if(CMAKE_CROSSCOMPILING)
+        string(TOLOWER "${CMAKE_SYSTEM_NAME}" _REVET_SODIUM_OS)
+        set(REVET_SODIUM_CROSS "--host=${CMAKE_SYSTEM_PROCESSOR}-${_REVET_SODIUM_OS}-gnu" "AR=${CMAKE_AR}" "RANLIB=${CMAKE_RANLIB}")
+    endif()
     include(ProcessorCount)
     ProcessorCount(_REVET_NPROC)
     if(_REVET_NPROC EQUAL 0)
@@ -76,7 +82,7 @@ else()
         URL_HASH SHA256=adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349
         PREFIX "${REVET_SODIUM_PREFIX}"
         BUILD_IN_SOURCE TRUE
-        CONFIGURE_COMMAND ./configure --prefix=${REVET_SODIUM_PREFIX} --disable-shared --enable-static CC=${CMAKE_C_COMPILER} "CFLAGS=${REVET_SODIUM_CFLAGS}" "LDFLAGS=${REVET_SODIUM_LDFLAGS}"
+        CONFIGURE_COMMAND ./configure --prefix=${REVET_SODIUM_PREFIX} --disable-shared --enable-static ${REVET_SODIUM_CROSS} CC=${CMAKE_C_COMPILER} "CFLAGS=${REVET_SODIUM_CFLAGS}" "LDFLAGS=${REVET_SODIUM_LDFLAGS}"
         # make does not notice changed flags: after a re-configure it would re-pack the old objects.
         # That shipped an unoptimised libsodium (argon2 27x slow) for weeks. The build step runs only
         # when configure has, so cleaning first costs nothing in a tree that is up to date.
