@@ -99,7 +99,15 @@ struct Node {
     }
 
     template<std::floating_point T>
-    Node(T v) : str(std::format("{}", v)) {}
+    Node(T v) {
+        std::array<char, 64> buf{};
+        const auto [ptr, ec] = std::to_chars(buf.begin(), buf.end(), v);
+        if (ec == std::errc{}) {
+            str.assign(buf.data(), static_cast<size_t>(ptr - buf.data()));
+        } else {
+            str = std::format("{}", v);
+        }
+    }
 
     constexpr operator std::string() const& {
         return str;
@@ -794,7 +802,8 @@ struct NodeView {
         sv = owned;
     }
     template<size_t N>
-    constexpr NodeView(char (&s)[N]) : NodeView(std::string_view(s, Node::bounded_len(s, N))) {} // NOLINT(*-avoid-c-arrays)
+    constexpr NodeView(char (&s)[N])
+        : NodeView(std::string_view(s, Node::bounded_len(s, N))) {} // NOLINT(*-avoid-c-arrays)
     template<typename P>
         requires std::same_as<std::remove_cvref_t<P>, const char*> || std::same_as<std::remove_cvref_t<P>, char*>
     constexpr NodeView(P&& s) : NodeView(s != nullptr ? std::string_view(s) : std::string_view{}) {}
@@ -819,8 +828,7 @@ struct NodeView {
     template<typename T>
         requires(!std::derived_from<std::decay_t<T>, Node>) && (!std::same_as<std::decay_t<T>, std::string>) &&
                     (!std::same_as<std::decay_t<T>, std::string_view>) &&
-                    (!std::convertible_to<const T&, std::string_view>) &&
-                    (!std::is_array_v<std::remove_cvref_t<T>>) &&
+                    (!std::convertible_to<const T&, std::string_view>) && (!std::is_array_v<std::remove_cvref_t<T>>) &&
                     (!std::same_as<std::decay_t<T>, const char*>) && (!std::same_as<std::decay_t<T>, char*>) &&
                     (!std::same_as<std::decay_t<T>, std::nullptr_t>) &&
                     (!(std::integral<std::decay_t<T>> && !std::same_as<std::decay_t<T>, bool> &&

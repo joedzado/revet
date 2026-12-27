@@ -27,6 +27,7 @@ struct HeadOptions {
     // preference with zero JS. Enable only when offering a manual scheme toggle.
     bool theme_restore = false;
     bool htmx = true;
+    bool fast_htmx = true;        // sets defaultSettleDelay:0 when htmx_config is empty
     bool optimistic = false;      // needed for htmx::optimistic_* and htmx::js::*
     std::string_view htmx_config; // JSON for <meta name="htmx-config">
     std::string_view nonce;       // optional CSP nonce for <script> tags
@@ -78,9 +79,13 @@ inline auto standard_head(const HeadOptions& o, std::initializer_list<Node> extr
         sanitize::append_html_escaped(out, sanitize::safe_url_view(o.icon));
         out.append("\">");
     }
-    if (!o.htmx_config.empty()) {
-        out.append("<meta name=\"htmx-config\" content=\"");
-        sanitize::append_html_escaped(out, o.htmx_config);
+    std::string_view eff_htmx_cfg = o.htmx_config;
+    if (eff_htmx_cfg.empty() && o.htmx && o.fast_htmx) {
+        eff_htmx_cfg = R"({"defaultSettleDelay":0})";
+    }
+    if (!eff_htmx_cfg.empty()) {
+        out.append(R"(<meta name="htmx-config" content=")");
+        sanitize::append_html_escaped(out, eff_htmx_cfg);
         out.append("\">");
     }
     const std::string_view eff_nonce = o.nonce.empty() ? std::string_view(detail::csp_nonce()) : o.nonce;

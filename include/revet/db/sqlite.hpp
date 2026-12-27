@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -28,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <tuple>
 #include <type_traits>
 #include <unistd.h>
@@ -36,6 +38,7 @@
 #include <vector>
 
 #include "../c_api.hpp"
+#include "../detail/timing.hpp"
 #include "common.hpp"
 
 namespace db::sqlite {
@@ -622,6 +625,61 @@ static_assert(is_pragma("PRAGMA journal_mode") && is_pragma(" pragma x") && !is_
 
 } // namespace detail
 
+// Exact change stamp for a WAL-mode SQLite file: main DB + WAL stat metadata and the first 48 bytes
+// of the WAL-index header in -shm (which every commit from any connection or process rewrites).
+struct WalStamp {
+    std::uint64_t db_ino = 0;
+    std::int64_t db_size = 0;
+    std::int64_t db_mtime_ns = 0;
+    std::int64_t wal_size = -1;
+    std::int64_t wal_mtime_ns = 0;
+    std::array<std::uint8_t, 48> shm_hdr{};
+    bool has_shm = false;
+    bool valid = false;
+
+    auto operator==(const WalStamp&) const -> bool = default;
+};
+
+namespace detail {
+inline auto stat_mtime_ns(const struct stat& sb) noexcept -> std::int64_t {
+#ifdef __APPLE__
+    return (static_cast<std::int64_t>(sb.st_mtimespec.tv_sec) * 1'000'000'000LL) + sb.st_mtimespec.tv_nsec;
+#else
+    return (static_cast<std::int64_t>(sb.st_mtim.tv_sec) * 1'000'000'000LL) + sb.st_mtim.tv_nsec;
+#endif
+}
+
+inline auto read_wal_stamp(const std::string& path, const std::string& wal_path, const std::string& shm_path) noexcept
+    -> WalStamp {
+    WalStamp st;
+    if (path.empty() || path == ":memory:" || path.starts_with("file::memory:")) {
+        return st;
+    }
+    struct stat sb{};
+    if (::stat(path.c_str(), &sb) != 0) {
+        return st;
+    }
+    st.db_ino = static_cast<std::uint64_t>(sb.st_ino);
+    st.db_size = static_cast<std::int64_t>(sb.st_size);
+    st.db_mtime_ns = stat_mtime_ns(sb);
+    st.valid = true;
+
+    if (::stat(wal_path.c_str(), &sb) == 0) {
+        st.wal_size = static_cast<std::int64_t>(sb.st_size);
+        st.wal_mtime_ns = stat_mtime_ns(sb);
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg): POSIX open
+    const int fd = ::open(shm_path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        if (::pread(fd, st.shm_hdr.data(), st.shm_hdr.size(), 0) == static_cast<ssize_t>(st.shm_hdr.size())) {
+            st.has_shm = true;
+        }
+        ::close(fd);
+    }
+    return st;
+}
+} // namespace detail
+
 class Pool {
 public:
     Pool(Pool&&) = delete;
@@ -640,6 +698,9 @@ public:
             }
             path_str = value;
         }
+        path_ = path_str;
+        wal_path_ = path_ + "-wal";
+        shm_path_ = path_ + "-shm";
         // A throw below closes the connections opened so far (all_ owns them).
         for (int i = 0; i < size; ++i) {
             sqlite3* c = nullptr;
@@ -664,9 +725,9 @@ public:
             // failing at once, and foreign keys are enforced.
             sqlite3_busy_timeout(c, 5000);
             char* pragma_err = nullptr;
-            const char* pragmas =
-                (all_.size() == 1) ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
-                                   : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;";
+            const char* pragmas = (all_.size() == 1)
+                                      ? "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;"
+                                      : "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;";
             const int prc = sqlite3_exec(c, pragmas, nullptr, nullptr, &pragma_err);
             if (prc != SQLITE_OK) {
                 const std::string msg = pragma_err != nullptr ? pragma_err : sqlite3_errmsg(c);
@@ -702,6 +763,13 @@ public:
     ~Pool() = default;
     Pool(const Pool&) = delete;
     auto operator=(const Pool&) -> Pool& = delete;
+
+    [[nodiscard]] auto path() const noexcept -> const std::string& {
+        return path_;
+    }
+    [[nodiscard]] auto stamp() const noexcept -> WalStamp {
+        return detail::read_wal_stamp(path_, wal_path_, shm_path_);
+    }
 
     // Request-reentrant acquire: if the current request already holds a connection from this
     // pool, reuse it instead of blocking on a second slot (prevents pool self-deadlocks when
@@ -740,8 +808,8 @@ public:
         detail::Conn* conn = nullptr;
         {
             const std::scoped_lock lock(mu_);
-            const auto lease = std::ranges::find_if(
-                active_, [&](const ActiveLease& l) -> bool { return l.conn->db == c; });
+            const auto lease =
+                std::ranges::find_if(active_, [&](const ActiveLease& l) -> bool { return l.conn->db == c; });
             if (lease != active_.end()) {
                 if (--lease->depth > 0) {
                     return;
@@ -797,6 +865,9 @@ private:
         int depth = 0;
     };
 
+    std::string path_;
+    std::string wal_path_;
+    std::string shm_path_;
     std::vector<std::unique_ptr<detail::Conn>> all_; // every connection, for its lifetime
     std::vector<detail::Conn*> idle_;                // those not leased
     std::vector<ActiveLease> active_;                // currently leased connections (bounded by all_.size())
@@ -887,6 +958,13 @@ public:
     }
     Handle(const Handle&) = delete;
     auto operator=(const Handle&) -> Handle& = delete;
+
+    [[nodiscard]] auto pool() const noexcept -> const Pool& {
+        return pool_;
+    }
+    [[nodiscard]] auto in_transaction() const noexcept -> bool {
+        return conn_ != nullptr && sqlite3_get_autocommit(conn_) == 0;
+    }
 
     // Runs fn with its reads in one read transaction, and returns what fn returns:
     //   const auto page = h.read_tx([&] { return Page{.user = find_user(h, id), .posts = posts_of(h, id)}; });
@@ -1111,6 +1189,7 @@ private:
 
     // The whole of sql through sqlite3_exec: every statement of a script, rows as text.
     [[nodiscard]] auto run_script(std::string_view sql) const -> Result {
+        const web::TimingSpan timing("sql");
         struct ExecState {
             Result result;
             std::exception_ptr ex;
@@ -1317,6 +1396,7 @@ private:
     // Steps sql and hands each row's statement to on_row, for reading columns in place.
     template<typename... Cols, typename OnRow, typename... Args>
     void run_typed(std::string_view sql, const OnRow& on_row, Args&&... args) const {
+        const web::TimingSpan timing("sql");
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, ErrorText::with_sql);
         const detail::StmtLease stmt(raw_stmt, cached);
@@ -1341,6 +1421,7 @@ private:
 
     template<typename RowT, typename... Args>
     [[nodiscard]] auto run(ErrorText errors, std::string_view sql, Args&&... args) const -> std::vector<RowT> {
+        const web::TimingSpan timing("sql");
         const detail::SchemaWatch watch(!detail::keeps_schema(sql)); // outlives the statement's run
         const auto [raw_stmt, cached] = statement(sql, errors);
         const detail::StmtLease stmt(raw_stmt, cached);
@@ -1533,6 +1614,77 @@ auto backup(Handle<Intent>& h, const BackupOptions& o) -> std::optional<std::fil
     }
     return file;
 }
+
+// Bounded, thread-safe, WAL-stamped cache bound to a SQLite database file.
+// Entries are invalidated automatically whenever any connection or process commits to the database.
+// Never serves or populates cached entries when called on a handle inside an open transaction.
+template<typename Key, typename Value>
+class WalCache {
+public:
+    explicit WalCache(std::size_t max_entries = 32) : max_entries_(std::max<std::size_t>(1, max_entries)) {}
+
+    template<typename HandleT, typename Fn>
+    auto get_or_compute(const HandleT& h, const Key& key, Fn&& fn) -> Value {
+        if (h.in_transaction()) {
+            return std::forward<Fn>(fn)();
+        }
+        const WalStamp st = h.pool().stamp();
+        if (!st.valid) {
+            return std::forward<Fn>(fn)();
+        }
+        {
+            const std::scoped_lock lk(mu_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->key == key && it->stamp == st) {
+                    Value hit = it->value;
+                    if (std::next(it) != entries_.end()) {
+                        auto e = std::move(*it);
+                        entries_.erase(it);
+                        entries_.push_back(std::move(e));
+                    }
+                    return hit;
+                }
+            }
+        }
+        Value computed = std::forward<Fn>(fn)();
+        const WalStamp post_st = h.pool().stamp();
+        if (post_st.valid) {
+            const std::scoped_lock lk(mu_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (it->key == key) {
+                    entries_.erase(it);
+                    break;
+                }
+            }
+            if (entries_.size() >= max_entries_) {
+                entries_.erase(entries_.begin());
+            }
+            entries_.push_back(Entry{.stamp = post_st, .key = key, .value = computed});
+        }
+        return computed;
+    }
+
+    void clear() {
+        const std::scoped_lock lk(mu_);
+        entries_.clear();
+    }
+
+    [[nodiscard]] auto size() const -> std::size_t {
+        const std::scoped_lock lk(mu_);
+        return entries_.size();
+    }
+
+private:
+    struct Entry {
+        WalStamp stamp;
+        Key key;
+        Value value;
+    };
+
+    std::size_t max_entries_;
+    mutable std::mutex mu_;
+    std::vector<Entry> entries_;
+};
 
 } // namespace db::sqlite
 #endif // REVET_DB_SQLITE

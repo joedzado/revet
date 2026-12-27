@@ -103,6 +103,17 @@ inline auto replace_url(std::string_view url) -> html::Node {
 inline auto boost() -> html::Node {
     return html::attr("hx-boost", "true");
 }
+// Boosted navigation that swaps only the target region (e.g. `#page`) instead of rebuilding `<body>`.
+inline auto boost_target(std::string_view sel) -> html::Node {
+    return html::Node(html::raw_tag{}, boost().str + target(sel).str + select(sel).str + swap_outer_html().str);
+}
+inline auto boost_target(const html::id& id) -> html::Node {
+    return boost_target(id.selector());
+}
+// Starts an htmx GET on mousedown (~60-120 ms before click) with zero wasted hover requests.
+inline auto trigger_mousedown() -> html::Node {
+    return trigger("mousedown");
+}
 inline auto vals(std::string_view json) -> html::Node {
     return html::attr("hx-vals", json);
 }
@@ -470,7 +481,17 @@ inline auto swap(std::string_view target) -> html::Node {
 }
 } // namespace sse
 
-// ── Script tags ───────────────────────────────────────────────────────────────
+// ── Configuration & Script tags ───────────────────────────────────────────────
+// CSP-safe htmx configuration via <meta name="htmx-config"> (no inline <script> needed).
+inline auto config_meta(std::string_view json) -> html::Node {
+    return html::meta{html::attr.name("htmx-config"), html::attr.content(json)};
+}
+
+// Removes htmx's 20 ms default settle delay on every swap and boosted navigation.
+inline auto fast_config() -> html::Node {
+    return config_meta(R"({"defaultSettleDelay":0})");
+}
+
 // Drop into html::head{} instead of CDN <script> tags. Deferred so they never
 // block HTML parsing or FCP/LCP.
 inline auto script_tag(std::string_view nonce = {}) -> html::Node {

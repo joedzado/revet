@@ -10,6 +10,7 @@
 
 #include "detail/reactor.hpp"
 #include "detail/stderr.hpp"
+#include "detail/timing.hpp"
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -2820,6 +2821,83 @@ using SSEHandler = std::function<void(const Request&, SSEWriter&)>;
 using WSHandler = std::function<void(const Request&, ws::Conn&)>;
 using Next = std::function<Response()>;
 using Middleware = std::function<Response(const Request&, const Next&)>;
+
+// ── Server-Timing (W3C) ───────────────────────────────────────────────────────
+// Opt-in per-request server span recorder:
+//   web::use(web::server_timing_middleware());
+// Emits `Server-Timing: sql;dur=1.23, total;dur=1.80`.
+// db::sqlite::Handle records `sql` automatically when active; app code may add
+// custom spans with `web::TimingSpan("render")`.
+inline auto server_timing_middleware() -> Middleware {
+    return [](const Request& /*req*/, const Next& next) -> Response {
+        detail::TimingContext ctx;
+        detail::TimingContext* const prev = detail::active_timing_ctx();
+        detail::active_timing_ctx() = &ctx;
+        const auto t0 = std::chrono::steady_clock::now();
+        struct Restore {
+            detail::TimingContext* prev;
+            explicit Restore(detail::TimingContext* p) noexcept : prev(p) {}
+            ~Restore() {
+                detail::active_timing_ctx() = prev;
+            }
+            Restore(const Restore&) = delete;
+            auto operator=(const Restore&) -> Restore& = delete;
+            Restore(Restore&&) = delete;
+            auto operator=(Restore&&) -> Restore& = delete;
+        };
+        const Restore restore(prev);
+
+        Response resp = next();
+        const double total_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::string hdr;
+        hdr.reserve((ctx.count * 24) + 24);
+        for (std::size_t i = 0; i < ctx.count; ++i) {
+            if (!hdr.empty()) {
+                hdr += ", ";
+            }
+            const auto& e = ctx.entries.at(i);
+            hdr += std::format("{};dur={:.2f}", e.name(), e.dur_ms);
+        }
+        if (!hdr.empty()) {
+            hdr += ", ";
+        }
+        hdr += std::format("total;dur={:.2f}", total_ms);
+        resp.headers["Server-Timing"] = std::move(hdr);
+        return resp;
+    };
+}
+
+// ── Weak ETag / 304 for dynamic HTML pages ────────────────────────────────────
+// Computes a fast weak ETag over HTML GET responses and returns 304 Not Modified
+// when If-None-Match matches. Skips non-HTML, errors, cached files, already-tagged
+// responses, and responses carrying hx-* headers.
+inline auto page_etag_middleware() -> Middleware {
+    return [](const Request& req, const Next& next) -> Response {
+        Response resp = next();
+        if (req.method != Method::GET || resp.status.code != 200 || resp.body.empty() || resp.cached_file ||
+            !resp.content_type.starts_with("text/html") || detail::has_header_ci(resp.headers, "ETag") ||
+            detail::has_header_ci(resp.headers, "Cache-Control")) {
+            return resp;
+        }
+        const auto is_hx = [](const auto& kv) -> bool {
+            const std::string_view k = kv.first;
+            return k.size() > 3 &&
+                   (k.starts_with("hx-") || k.starts_with("HX-") || k.starts_with("Hx-") || k.starts_with("hX-"));
+        };
+        if (std::ranges::any_of(resp.headers.data, is_hx)) {
+            return resp;
+        }
+        const std::string etag = std::format("W/\"{:016x}\"", detail::etag_hash(resp.body));
+        resp.headers["Cache-Control"] = "private, no-cache";
+        if (const std::string_view inm = req.headers.get_view("if-none-match"); !inm.empty() && inm.contains(etag)) {
+            resp.status = status::not_modified;
+            resp.body.clear();
+        }
+        resp.headers["ETag"] = etag;
+        return resp;
+    };
+}
 
 inline auto error_handlers() -> std::flat_map<int, Handler>& {
     static std::flat_map<int, Handler> handlers;
