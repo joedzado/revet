@@ -2,6 +2,7 @@
 
 | Library | Version | License | Source | Notes |
 |---|---|---|---|---|
+| sceptre | 0.1.0 | MIT (`sceptre/LICENSE`) | joedzado/sceptre (include/sceptre.hpp + LICENSE) | header-only |
 | CTRE | 3.11.0 | Apache-2.0 with LLVM exceptions (`ctre/LICENSE`) | hanickadot/compile-time-regular-expressions (include/ + LICENSE) | header-only |
 | simdjson | 5.2.0 | Apache-2.0 (`simdjson/LICENSE`); upstream also offers MIT | simdjson/simdjson release (simdjson.h, simdjson.cpp, LICENSE) | amalgamation; embeds code under BSD-3-Clause, BSL-1.0 and MIT, notices inline |
 | libsodium | 1.0.22 | ISC (`LICENSE` inside the tarball) | jedisct1/libsodium release tarball, sha256 adbdd8f16149e81ac6078a03aca6fc03b592b89ef7b5ed83841c086191be3349 | build with ./configure && make |

@@ -1,8 +1,8 @@
 #pragma once
-// Thin convenience helpers over Hana Dusíková's CTRE (see THIRD_PARTY_LICENSES).
+// Thin convenience helpers over sceptre compile-time regexes.
 #include <array>
 #include <cctype>
-#include <ctre.hpp>
+#include <sceptre.hpp>
 #include <string>
 #include <string_view>
 
@@ -27,28 +27,28 @@ template<typename Fn>
 } // namespace detail
 
 // Case-sensitive compile-time search/match.
-template<ctll::fixed_string Pattern>
+template<sceptre::FixedString Pattern>
 [[nodiscard]] inline auto search(std::string_view sv) -> bool {
-    return static_cast<bool>(ctre::search<Pattern>(sv));
+    return static_cast<bool>(sceptre::search<Pattern>(sv));
 }
 
-template<ctll::fixed_string Pattern>
+template<sceptre::FixedString Pattern>
 [[nodiscard]] inline auto match(std::string_view sv) -> bool {
-    return static_cast<bool>(ctre::match<Pattern>(sv));
+    return static_cast<bool>(sceptre::match<Pattern>(sv));
 }
 
 // ASCII case-insensitive compile-time search/match (pattern must be lowercase; zero heap alloc for <= 256 bytes).
-template<ctll::fixed_string LowerPattern>
+template<sceptre::FixedString LowerPattern>
 [[nodiscard]] inline auto icase_search(std::string_view sv) -> bool {
     return detail::with_ascii_lower(sv, [](std::string_view lower) -> bool {
-        return static_cast<bool>(ctre::search<LowerPattern>(lower));
+        return static_cast<bool>(sceptre::search<LowerPattern>(lower));
     });
 }
 
-template<ctll::fixed_string LowerPattern>
+template<sceptre::FixedString LowerPattern>
 [[nodiscard]] inline auto icase_match(std::string_view sv) -> bool {
     return detail::with_ascii_lower(sv, [](std::string_view lower) -> bool {
-        return static_cast<bool>(ctre::match<LowerPattern>(lower));
+        return static_cast<bool>(sceptre::match<LowerPattern>(lower));
     });
 }
 

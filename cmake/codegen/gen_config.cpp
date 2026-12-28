@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
-#include <iterator>
 #include <map>
-#include <ranges>
 #include <set>
 #include <sys/stat.h>
 
@@ -37,10 +35,13 @@ struct Pair {
 };
 
 auto items_of(const Node& table) -> std::vector<Pair> {
-    return std::views::zip(table.keys, table.vals) | std::views::transform([](const auto& kv) -> Pair {
-               return {.key = std::get<0>(kv), .value = &std::get<1>(kv)};
-           }) |
-           std::ranges::to<std::vector<Pair>>();
+    std::vector<Pair> out;
+    const size_t n = std::min(table.keys.size(), table.vals.size());
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        out.push_back({.key = table.keys[i], .value = &table.vals[i]});
+    }
+    return out;
 }
 
 } // namespace
@@ -136,21 +137,25 @@ auto gen_resources(const Ctx& ctx) -> int {
         }
         return r;
     };
-    auto resources = items_of(*table_or_empty(data, "resources")) | std::views::transform(resource_of) |
-                     std::ranges::to<std::vector<Resource>>();
+    std::vector<Resource> resources;
+    for (const Pair& item : items_of(*table_or_empty(data, "resources"))) {
+        resources.push_back(resource_of(item));
+    }
 
     if (resources.empty()) {
         return exit_empty("// no [resources.*] in revet.toml");
     }
 
     // The engines export the same sqlite3_* symbols, so one binary links one of them.
-    const auto is_sqlite = [](const Resource& r) -> bool { return r.type == "sqlite"; };
-    if (const auto first = std::ranges::find_if(resources, is_sqlite); first != resources.end()) {
-        const auto other = std::ranges::find_if(
-            resources, [&](const Resource& r) -> bool { return is_sqlite(r) && r.engine != first->engine; });
-        if (other != resources.end()) {
-            throw GenError("gen_resources: sqlite resources must share one engine: '" + first->name + "' uses " +
-                           first->engine + ", '" + other->name + "' uses " + other->engine);
+    const Resource* first_sqlite = nullptr;
+    for (const Resource& r : resources) {
+        if (r.type == "sqlite") {
+            if (first_sqlite == nullptr) {
+                first_sqlite = &r;
+            } else if (r.engine != first_sqlite->engine) {
+                throw GenError("gen_resources: sqlite resources must share one engine: '" + first_sqlite->name +
+                               "' uses " + first_sqlite->engine + ", '" + r.name + "' uses " + r.engine);
+            }
         }
     }
 
@@ -165,8 +170,14 @@ auto gen_resources(const Ctx& ctx) -> int {
     };
 
     // The first resource marked default, else the first one.
-    const auto dflt_it = std::ranges::find_if(resources, &Resource::is_default);
-    const Resource& dflt_res = dflt_it == resources.end() ? resources.front() : *dflt_it;
+    const Resource* dflt_ptr = &resources.front();
+    for (const Resource& r : resources) {
+        if (r.is_default) {
+            dflt_ptr = &r;
+            break;
+        }
+    }
+    const Resource& dflt_res = *dflt_ptr;
     std::string dflt = dflt_res.name;
     std::string dflt_ns = ns_for(dflt_res.type);
 
@@ -187,27 +198,32 @@ auto gen_resources(const Ctx& ctx) -> int {
                    "namespace _pools {",
                    ""};
     // Each pool function is followed by a blank line.
-    std::ranges::transform(resources, std::back_inserter(lines), [&](const Resource& r) -> std::string {
+    for (const Resource& r : resources) {
         if (r.per_user) {
-            return subst(user_pools_fn_t, {{"name", r.name},
-                                           {"path", escape_str(r.path)},
-                                           {"pool", std::to_string(r.pool)},
-                                           {"max_open_pools", std::to_string(r.max_open_pools)}}) +
-                   "\n";
+            lines.push_back(subst(user_pools_fn_t, {{"name", r.name},
+                                                    {"path", escape_str(r.path)},
+                                                    {"pool", std::to_string(r.pool)},
+                                                    {"max_open_pools", std::to_string(r.max_open_pools)}}) +
+                            "\n");
+        } else {
+            lines.push_back(subst(pool_fn_t, {{"ns", ns_for(r.type)},
+                                              {"name", r.name},
+                                              {"path", escape_str(r.path)},
+                                              {"pool", std::to_string(r.pool)}}) +
+                            "\n");
         }
-        return subst(pool_fn_t,
-                     {{"ns", ns_for(r.type)}, {"name", r.name}, {"path", escape_str(r.path)}, {"pool", std::to_string(r.pool)}}) +
-               "\n";
-    });
+    }
     lines.emplace_back("} // namespace _pools");
     lines.emplace_back("");
-    std::ranges::transform(resources, std::back_inserter(lines), [&](const Resource& r) -> std::string {
+    std::set<std::string> backends;
+    for (const Resource& r : resources) {
         if (r.per_user) {
-            return subst(user_handle_fn_t, {{"name", r.name}});
+            lines.push_back(subst(user_handle_fn_t, {{"name", r.name}}));
+        } else {
+            lines.push_back(subst(handle_fn_t, {{"ns", ns_for(r.type)}, {"name", r.name}}));
         }
-        return subst(handle_fn_t, {{"ns", ns_for(r.type)}, {"name", r.name}});
-    });
-    auto backends = resources | std::views::transform(&Resource::type) | std::ranges::to<std::set<std::string>>();
+        backends.insert(r.type);
+    }
 
     if (dflt != "db") {
         lines.emplace_back("");
@@ -222,7 +238,7 @@ auto gen_resources(const Ctx& ctx) -> int {
     lines.emplace_back("");
     write_lines(out, lines);
 
-    const std::string list = join(backends | std::ranges::to<Lines>(), " ");
+    const std::string list = join(Lines(backends.begin(), backends.end()), " ");
     write_file(backends_out, "# Auto-generated — do not edit\nset(REVET_DB_BACKENDS " + list + ")\n");
     return 0;
 }
@@ -245,19 +261,19 @@ auto gen_uploads(const Ctx& ctx) -> int {
         std::string incoming;
         std::string validated;
     };
-    auto dirs = items_of(*table_or_empty(data, "uploads")) | std::views::transform([](const Pair& item) -> Bucket {
-                    const auto& [name, d] = item;
-                    if (!is_ident(name)) {
-                        throw GenError("gen_uploads: upload '" + name + "': the name becomes a C++ namespace, so it " +
-                                       "must be letters, digits and _ and not a C++ keyword");
-                    }
-                    const Node* inc = d->find("incoming");
-                    const Node* val = d->find("validated");
-                    return {.name = name,
-                            .incoming = (inc != nullptr) ? py_str(*inc) : "app/uploads/" + name + "/incoming",
-                            .validated = (val != nullptr) ? py_str(*val) : "app/uploads/" + name + "/validated"};
-                }) |
-                std::ranges::to<std::vector<Bucket>>();
+    std::vector<Bucket> dirs;
+    for (const Pair& item : items_of(*table_or_empty(data, "uploads"))) {
+        const auto& [name, d] = item;
+        if (!is_ident(name)) {
+            throw GenError("gen_uploads: upload '" + name + "': the name becomes a C++ namespace, so it " +
+                           "must be letters, digits and _ and not a C++ keyword");
+        }
+        const Node* inc = d->find("incoming");
+        const Node* val = d->find("validated");
+        dirs.push_back({.name = name,
+                        .incoming = (inc != nullptr) ? py_str(*inc) : "app/uploads/" + name + "/incoming",
+                        .validated = (val != nullptr) ? py_str(*val) : "app/uploads/" + name + "/validated"});
+    }
 
     if (dirs.empty()) {
         write_file(out, empty);
@@ -269,8 +285,14 @@ auto gen_uploads(const Ctx& ctx) -> int {
         for (const auto& [rel, mode] :
              std::vector<std::pair<std::string, mode_t>>{{b.incoming, 0700}, {b.validated, 0750}}) {
             const fs::path rp(rel);
-            if (rp.empty() || rp.is_absolute() ||
-                std::ranges::any_of(rp, [](const fs::path& part) -> bool { return part == ".."; })) {
+            bool has_dotdot = false;
+            for (const fs::path& part : rp) {
+                if (part == "..") {
+                    has_dotdot = true;
+                    break;
+                }
+            }
+            if (rp.empty() || rp.is_absolute() || has_dotdot) {
                 throw GenError("gen_uploads: upload path '" + rel + "' must be relative inside project");
             }
             const fs::path p = ctx.proj / rp;
@@ -284,9 +306,9 @@ auto gen_uploads(const Ctx& ctx) -> int {
     lines.emplace_back("namespace uploads {");
     lines.emplace_back("");
     // Each namespace is followed by a blank line.
-    std::ranges::transform(dirs, std::back_inserter(lines), [&](const Bucket& b) -> std::string {
-        return subst(ns_t, {{"name", b.name}, {"incoming", escape_str(b.incoming)}, {"validated", escape_str(b.validated)}}) + "\n";
-    });
+    for (const Bucket& b : dirs) {
+        lines.push_back(subst(ns_t, {{"name", b.name}, {"incoming", escape_str(b.incoming)}, {"validated", escape_str(b.validated)}}) + "\n");
+    }
     lines.emplace_back("} // namespace uploads");
     lines.emplace_back("");
     write_lines(out, lines);
@@ -302,30 +324,45 @@ auto gen_dependencies(const Ctx& ctx) -> int {
 
     // Line-based on purpose: matches the original parser's behaviour exactly.
     std::vector<std::pair<std::string, std::string>> deps; // key -> conan ref (insertion order)
-    Lines lines = file_exists(toml)
-                      ? splitlines(read_text(toml)) | std::views::transform(strip) | std::ranges::to<Lines>()
-                      : Lines{};
-    const auto start = std::ranges::find_if(
-        lines, [](const std::string& l) -> bool { return starts_with(l, "[build.dependencies]"); });
-    if (start != lines.end()) {
-        const auto section = std::ranges::subrange(std::next(start), lines.end()) |
-                             std::views::take_while([](const std::string& l) -> bool { return !starts_with(l, "["); });
-        for (const auto& stripped : section) {
+    Lines lines;
+    if (file_exists(toml)) {
+        for (const std::string& raw : splitlines(read_text(toml))) {
+            lines.push_back(strip(raw));
+        }
+    }
+    size_t start_idx = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (starts_with(lines[i], "[build.dependencies]")) {
+            start_idx = i;
+            break;
+        }
+    }
+    if (start_idx < lines.size()) {
+        for (size_t i = start_idx + 1; i < lines.size(); ++i) {
+            const std::string& stripped = lines[i];
+            if (starts_with(stripped, "[")) {
+                break;
+            }
             std::string key;
             std::string ref;
-            if (const auto m = ctre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=\s*"([^"]+)")RE">(stripped)) {
-                key = m.get<1>().to_string();
-                ref = m.get<2>().to_string();
-            } else if (const auto b = ctre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=)RE">(stripped)) {
-                key = b.get<1>().to_string();
+            if (const auto m = sceptre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=\s*"([^"]+)")RE">(stripped)) {
+                key = std::string(m.get<1>().to_view());
+                ref = std::string(m.get<2>().to_view());
+            } else if (const auto b = sceptre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=)RE">(stripped)) {
+                key = std::string(b.get<1>().to_view());
                 ref = key;
             } else {
                 continue;
             }
-            if (const auto it = std::ranges::find(deps, key, &std::pair<std::string, std::string>::first);
-                it != deps.end()) {
-                it->second = ref;
-            } else {
+            bool updated = false;
+            for (auto& [k, v] : deps) {
+                if (k == key) {
+                    v = ref;
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated) {
                 deps.emplace_back(key, ref);
             }
         }
@@ -343,8 +380,8 @@ auto gen_dependencies(const Ctx& ctx) -> int {
                 continue;
             }
             std::string text = read_text(f);
-            if (const auto m = ctre::search<R"RE(set\((\w+)_PACKAGE_FOLDER_RELEASE)RE">(text)) {
-                cmake_names[m.get<1>().to_string()] = name.substr(0, name.find("-release-"));
+            if (const auto m = sceptre::search<R"RE(set\((\w+)_PACKAGE_FOLDER_RELEASE)RE">(text)) {
+                cmake_names[std::string(m.get<1>().to_view())] = name.substr(0, name.find("-release-"));
             }
         }
     }
@@ -380,10 +417,10 @@ auto gen_toggles(const Ctx& ctx) -> int {
     std::vector<Toggle> toggles;
     for (const auto& f : glob(ctx.proj / "app" / "states", ".hpp")) {
         const std::string content = read_text(f);
-        std::ranges::transform(
-            find_toggles(std::string_view(content)), std::back_inserter(toggles), [](const auto& m) -> Toggle {
-                return {.name = m.template get<3>().to_string(), .default_on = m.template get<2>().to_view() == "true"};
-            });
+        for (const auto& m : find_toggles(std::string_view(content))) {
+            toggles.push_back({.name = std::string(m.template get<3>().to_view()),
+                               .default_on = m.template get<2>().to_view() == "true"});
+        }
     }
 
     if (toggles.empty()) {
@@ -392,10 +429,11 @@ auto gen_toggles(const Ctx& ctx) -> int {
     }
 
     const std::string fn_t = tmpl(ctx, "toggles_fn.tmpl");
-    const auto fns = toggles | std::views::transform([&](const Toggle& t) -> std::string {
-                         return subst(fn_t, {{"name", t.name}, {"default_str", t.default_on ? "true" : "false"}});
-                     }) |
-                     std::ranges::to<Lines>();
+    Lines fns;
+    fns.reserve(toggles.size());
+    for (const Toggle& t : toggles) {
+        fns.push_back(subst(fn_t, {{"name", t.name}, {"default_str", t.default_on ? "true" : "false"}}));
+    }
     const std::string header_t = tmpl_whole(ctx, "toggles_header.tmpl");
     write_file(out, subst(header_t, {{"functions", join(fns, "\n\n")}}));
     return 0;

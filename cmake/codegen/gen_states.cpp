@@ -76,8 +76,8 @@ auto struct_fields(const std::string& body) -> std::vector<Field> {
     // One declaration per ';'.
     auto field_of = [](auto piece) -> std::optional<Field> {
         std::string line = drop_default(strip(std::string_view(piece)));
-        if (const auto m = ctre::search<R"RE(([\w:<>]+)\s+(\w+)$)RE">(line)) {
-            return Field{.type = m.get<1>().to_string(), .name = m.get<2>().to_string()};
+        if (const auto m = sceptre::search<R"RE(([\w:<>]+)\s+(\w+)$)RE">(line)) {
+            return Field{.type = std::string(m.get<1>().to_view()), .name = std::string(m.get<2>().to_view())};
         }
         return std::nullopt;
     };
@@ -144,14 +144,14 @@ auto gen_states(const Ctx& ctx) -> int {
         const std::string content = read_text(f);
         // `struct T { fields };` (optionally `struct [[attr]] T`). First definition of each type wins.
         const std::string_view view = content;
-        for (const auto head : ctre::search_all<R"RE((?:struct|class)\s+(?:\[\[[^\n]*?\]\]\s*)?(\w+)\s*\{)RE">(view)) {
-            const std::string name = head.get<1>().to_string();
+        for (const auto head : sceptre::search_all<R"RE((?:struct|class)\s+(?:\[\[[^\n]*?\]\]\s*)?(\w+)\s*\{)RE">(view)) {
+            const std::string name(head.get<1>().to_view());
             if ((!types.contains(name)) || struct_defs.contains(name)) {
                 continue;
             }
             const std::string_view rest = view.substr(offset_in(view, head.to_view()) + head.size());
-            if (const auto body = ctre::starts_with<R"RE(([^}]+)\};)RE">(rest)) {
-                struct_defs[name] = struct_fields(body.get<1>().to_string());
+            if (const auto body = sceptre::starts_with<R"RE(([^}]+)\};)RE">(rest)) {
+                struct_defs[name] = struct_fields(std::string(body.get<1>().to_view()));
             }
         }
     }

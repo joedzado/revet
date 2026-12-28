@@ -20,7 +20,7 @@ struct FormStruct {
 
 auto find_form_structs(const std::string& src) -> std::vector<FormStruct> {
     std::vector<FormStruct> out;
-    for (const auto m : ctre::search_all<R"RE(struct\s+\[\[revet::form\]\]\s+(\w+)\s*\{)RE">(std::string_view(src))) {
+    for (const auto m : sceptre::search_all<R"RE(struct\s+\[\[revet::form\]\]\s+(\w+)\s*\{)RE">(std::string_view(src))) {
         const size_t start = offset_in(src, m.to_view()) + m.size();
         int depth = 1;
         size_t i = start;
@@ -33,7 +33,7 @@ auto find_form_structs(const std::string& src) -> std::vector<FormStruct> {
             ++i;
         }
         // Drops the closing brace.
-        out.push_back({.name = m.get<1>().to_string(), .body = src.substr(start, i - 1 - start)});
+        out.push_back({.name = std::string(m.get<1>().to_view()), .body = src.substr(start, i - 1 - start)});
     }
     return out;
 }
@@ -61,8 +61,8 @@ auto parse_members(const std::string& body) -> std::vector<Member> {
         }
         const bool optional = starts_with(decl, "std::optional");
         std::string no_init = strip(replace_all<R"RE(\{[^}]*\})RE">(decl, ""));
-        if (const auto m = ctre::search<R"RE((\w+)\s*$)RE">(no_init)) {
-            members.push_back({.name = m.get<1>().to_string(), .optional = optional});
+        if (const auto m = sceptre::search<R"RE((\w+)\s*$)RE">(no_init)) {
+            members.push_back({.name = std::string(m.get<1>().to_view()), .optional = optional});
         }
     }
     return members;

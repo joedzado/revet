@@ -113,7 +113,7 @@ TEST_CASE("crypto sha256_hex, random_hex, and base64 round-trip") {
     REQUIRE(!web::crypto::base64_decode("!!!invalid!!!", true).has_value());
 }
 
-TEST_CASE("html::join concatenates nodes without extra copies and ctre helpers match case-insensitively") {
+TEST_CASE("html::join concatenates nodes without extra copies and regex helpers match case-insensitively") {
     std::vector<html::Node> items;
     items.emplace_back(html::li{"a"});
     items.emplace_back(html::li{"b"});
@@ -149,7 +149,7 @@ TEST_CASE("proc::run overrides existing environment variables via extra_env") {
     REQUIRE(res.out == "new-val\n");
 }
 
-TEST_CASE("revet::Email CTRE regex compiles and validates addresses") {
-    REQUIRE(static_cast<bool>(ctre::match<revet::Email::regex_pattern>("alice+tag@sub-domain.example.com")));
-    REQUIRE(!static_cast<bool>(ctre::match<revet::Email::regex_pattern>("not-an-email")));
+TEST_CASE("revet::Email regex compiles and validates addresses") {
+    REQUIRE(static_cast<bool>(sceptre::match<revet::Email::regex_pattern>("alice+tag@sub-domain.example.com")));
+    REQUIRE(!static_cast<bool>(sceptre::match<revet::Email::regex_pattern>("not-an-email")));
 }

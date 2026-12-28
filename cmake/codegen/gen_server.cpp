@@ -20,11 +20,11 @@ auto to_bytes(const Node& value) -> unsigned long long {
     }
 
     double n = 0;
-    if (value.kind == Node::Kind::Number && ctre::match<R"RE([+\-]?\d+)RE">(value.s)) {
+    if (value.kind == Node::Kind::Number && sceptre::match<R"RE([+\-]?\d+)RE">(value.s)) {
         n = static_cast<double>(py_int(value));
     } else {
         const std::string text = py_str(value);
-        const auto m = ctre::match<R"RE(\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)[iI]?[bB]?\s*)RE">(text);
+        const auto m = sceptre::match<R"RE(\s*(\d+(?:\.\d+)?)\s*([kKmMgG]?)[iI]?[bB]?\s*)RE">(text);
         if (!m) {
             bad_size(text);
         }
@@ -42,7 +42,7 @@ auto to_bytes(const Node& value) -> unsigned long long {
             default:
                 break;
         }
-        n = std::stod(m.get<1>().to_string()) * unit;
+        n = std::stod(std::string(m.get<1>().to_view())) * unit;
     }
     if (n < 1) {
         throw GenError("revet.toml: max_body must be at least 1 byte");

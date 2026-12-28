@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
-#include <ctre.hpp>
+#include <sceptre.hpp>
 #include <iterator>
 #include <ranges>
 #include <sys/utsname.h>
@@ -69,16 +69,16 @@ auto cmake_version() -> std::optional<std::string> {
     if (!r.started || r.rc != 0) {
         return std::nullopt;
     }
-    const auto m = ctre::search<R"RE(cmake version (\d+)\.(\d+)[\d.]*)RE">(r.out);
+    const auto m = sceptre::search<R"RE(cmake version (\d+)\.(\d+)[\d.]*)RE">(r.out);
     if (!m) {
         return "found";
     }
-    const int major = std::stoi(m.get<1>().to_string());
-    const int minor = std::stoi(m.get<2>().to_string());
+    const int major = std::stoi(std::string(m.get<1>().to_view()));
+    const int minor = std::stoi(std::string(m.get<2>().to_view()));
     if (major < 3 || (major == 3 && minor < 20)) {
         return std::nullopt;
     }
-    return m.get<0>().to_string().substr(14);
+    return std::string(m.get<0>().to_view().substr(14));
 }
 
 auto cxx_compiler() -> std::string {
@@ -404,8 +404,8 @@ auto cmd_doctor() -> int {
         return pattern_fn(r.out + r.err);
     };
     auto first_number = [](const std::string& text) -> std::optional<std::string> {
-        if (const auto m = ctre::search<R"RE((\d+\.\d+(?:\.\d+)*))RE">(text)) {
-            return m.get<1>().to_string();
+        if (const auto m = sceptre::search<R"RE((\d+\.\d+(?:\.\d+)*))RE">(text)) {
+            return std::string(m.get<1>().to_view());
         }
         return "found";
     };

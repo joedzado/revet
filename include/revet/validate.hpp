@@ -73,20 +73,19 @@ struct max_len_t {
 template<std::size_t N>
 inline constexpr max_len_t<N> max_len;
 
-// ctre recurses once per repetition of a group or an overlapping class, and a thread has as little as 512 KiB
-// of stack, so a longer value fails the rule unread.
+// Cap regex validation input length so oversized form fields fail fast unread.
 inline constexpr std::size_t k_max_regex_input = 1024;
 
-template<ctll::fixed_string Pattern, msg_str Msg = "invalid format">
+template<sceptre::FixedString Pattern, msg_str Msg = "invalid format">
 struct regex_t {
     static auto check(std::string_view val) -> bool {
-        return val.size() <= k_max_regex_input && static_cast<bool>(ctre::match<Pattern>(val));
+        return val.size() <= k_max_regex_input && static_cast<bool>(sceptre::match<Pattern>(val));
     }
     static auto msg() -> std::string {
         return std::string(std::string_view(Msg));
     }
 };
-template<ctll::fixed_string Pattern>
+template<sceptre::FixedString Pattern>
 inline constexpr regex_t<Pattern> regex;
 
 // ── Field ─────────────────────────────────────────────────────────────────────

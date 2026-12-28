@@ -89,7 +89,9 @@ auto gen_components(const Ctx& ctx) -> int {
             }
 
             // State/Flash arguments get a default so callers may omit them.
-            constexpr auto state_arg = ctre::search<R"RE(web::(State|Flash)<(\w+)>)RE">;
+            constexpr auto state_arg = [](std::string_view s) {
+                return sceptre::search<R"RE(web::(State|Flash)<(\w+)>)RE">(s);
+            };
             auto base_of = [](const std::string& arg) -> std::string { return strip(arg.substr(0, arg.find('='))); };
             Lines args = split_args(args_str);
             const auto header_args =
@@ -105,7 +107,7 @@ auto gen_components(const Ctx& ctx) -> int {
                             [&](const std::string& base) -> bool { return static_cast<bool>(state_arg(base)); }) |
                         std::views::transform([&](const std::string& base) -> std::pair<std::string, std::string> {
                             const auto sm = state_arg(base);
-                            return {sm.get<1>().to_string(), sm.get<2>().to_string()};
+                            return {std::string(sm.get<1>().to_view()), std::string(sm.get<2>().to_view())};
                         }) |
                         std::ranges::to<std::vector<std::pair<std::string, std::string>>>();
 

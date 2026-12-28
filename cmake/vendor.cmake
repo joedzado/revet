@@ -1,8 +1,13 @@
 # Vendored third-party dependencies (see vendor/README.md for versions).
-# Provides: ctre::ctre, simdjson::simdjson, libsodium::libsodium, and zlibng::zlibng (unless REVET_ZLIB_NG=OFF).
+# Provides: sceptre::sceptre, ctre::ctre, simdjson::simdjson, libsodium::libsodium, and zlibng::zlibng (unless REVET_ZLIB_NG=OFF).
 # Include after CMAKE_CXX_STANDARD is set. Requires a C toolchain for libsodium.
 
 set(REVET_VENDOR_DIR "${CMAKE_CURRENT_LIST_DIR}/../vendor")
+
+# sceptre — single-header C++23 compile-time regex engine.
+add_library(sceptre_vendor INTERFACE)
+target_include_directories(sceptre_vendor SYSTEM INTERFACE "${REVET_VENDOR_DIR}/sceptre/include")
+add_library(sceptre::sceptre ALIAS sceptre_vendor)
 
 # CTRE 3.11.0 — header-only.
 add_library(ctre_vendor INTERFACE)

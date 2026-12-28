@@ -1,9 +1,7 @@
 // [[revet::model]] structs -> models.hpp (from_json / from_row / to_json).
 #include <algorithm>
 #include <cctype>
-#include <iterator>
 #include <optional>
-#include <ranges>
 
 #include "common.hpp"
 
@@ -12,9 +10,11 @@ namespace {
 
 // `[[revet::model]] struct Name { ... };` or `struct [[revet::model]] Name { ... };`
 // Capture 1 = name. The match ends at the opening brace; body_at() reads the rest.
-constexpr auto find_models = ctre::search_all<
-    R"RE((?:\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]\s*struct|struct\s*\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]))RE"
-    R"RE(\s+(\w+)\s*\{)RE">;
+constexpr auto find_models = [](std::string_view s) {
+    return sceptre::search_all<
+        R"RE((?:\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]\s*struct|struct\s*\[\[\s*revet::model(?:\s*\(\s*[^)]*\s*\))?\s*\]\]))RE"
+        R"RE(\s+(\w+)\s*\{)RE">(s);
+};
 
 struct Field {
     std::string type;
@@ -144,22 +144,26 @@ auto parse_fields(std::string_view body, const std::string& model) -> std::vecto
             head = strip(head.substr(head.find("]]") + 2));
         }
         if (member.function ||
-            ctre::search<R"RE(\b(?:static|using|typedef|friend|struct|class|enum|template)\b)RE">(head)) {
+            sceptre::search<R"RE(\b(?:static|using|typedef|friend|struct|class|enum|template)\b)RE">(head)) {
             continue;
         }
-        const auto m = ctre::match<R"RE(([\w:<>,\s]+?)\s+(\w+))RE">(head);
+        const auto m = sceptre::match<R"RE(([\w:<>,\s]+?)\s+(\w+))RE">(head);
         // A comma outside <...> declares two members at once.
         const std::string type = m ? strip(m.get<1>().to_view()) : std::string{};
         int angle = 0;
-        const bool two = std::ranges::any_of(type, [&](char c) -> bool {
+        bool two = false;
+        for (char c : type) {
             angle += c == '<' ? 1 : 0;
             angle -= c == '>' ? 1 : 0;
-            return c == ',' && angle == 0;
-        });
+            if (c == ',' && angle == 0) {
+                two = true;
+                break;
+            }
+        }
         if (!m || two) {
             throw GenError(cat("models: ", model, ": cannot read field '", head, "'"));
         }
-        fields.push_back({.type = type, .name = m.get<2>().to_string()});
+        fields.push_back({.type = type, .name = std::string(m.get<2>().to_view())});
     }
     return fields;
 }
@@ -177,9 +181,9 @@ auto ns_at(const std::string& content, size_t pos) -> std::string {
     while (i < pos) {
         if (content.compare(i, 9, "namespace") == 0 && (i == 0 || !is_word(content.at(i - 1)))) {
             if (const auto m =
-                    ctre::starts_with<R"RE(namespace\s+([\w:]+)\s*\{)RE">(std::string_view(content).substr(i))) {
+                    sceptre::starts_with<R"RE(namespace\s+([\w:]+)\s*\{)RE">(std::string_view(content).substr(i))) {
                 ++depth;
-                stack.push_back({.name = m.get<1>().to_string(), .depth = depth});
+                stack.push_back({.name = std::string(m.get<1>().to_view()), .depth = depth});
                 i += m.get<0>().size();
                 continue;
             }
@@ -195,7 +199,12 @@ auto ns_at(const std::string& content, size_t pos) -> std::string {
         }
         ++i;
     }
-    return join(stack | std::views::transform(&Frame::name) | std::ranges::to<Lines>(), "::");
+    Lines ns_names;
+    ns_names.reserve(stack.size());
+    for (const Frame& fr : stack) {
+        ns_names.push_back(fr.name);
+    }
+    return join(ns_names, "::");
 }
 
 auto is_optional(const std::string& t) -> bool {
@@ -214,8 +223,8 @@ auto inner_type(const std::string& t) -> std::string {
 auto deser_expr(const std::string& ftype, const std::string& value_expr) -> std::string {
     if (is_optional(ftype)) {
         const std::string inner = inner_type(ftype);
-        if (const auto km = ctre::search<R"RE(\.at\("([^"]+)"\)$)RE">(value_expr)) {
-            const std::string key = km.get<1>().to_string();
+        if (const auto km = sceptre::search<R"RE(\.at\("([^"]+)"\)$)RE">(value_expr)) {
+            const std::string key(km.get<1>().to_view());
             const std::string base = value_expr.substr(0, value_expr.rfind(".at("));
             return cat("([&]() -> std::optional<", inner, "> { revet::json::Value _f; return (", base, ".try_at(\"",
                        key, "\", _f) && !_f.is_null()) ? std::optional<", inner, ">(static_cast<", inner,
@@ -295,8 +304,12 @@ auto column_expr(const std::string& ftype, const std::string& idx) -> std::strin
 
 // Lines that append the JSON encoding of `expr` to `out_var` .
 auto indented(const Lines& lines) -> Lines {
-    return lines | std::views::transform([](const std::string& ln) -> std::string { return "    " + ln; }) |
-           std::ranges::to<Lines>();
+    Lines out;
+    out.reserve(lines.size());
+    for (const std::string& ln : lines) {
+        out.push_back("    " + ln);
+    }
+    return out;
 }
 
 auto ser_lines(const std::string& ftype, const std::string& expr, const std::string& out_var) -> Lines {
@@ -342,7 +355,8 @@ auto ser_lines(const std::string& ftype, const std::string& expr, const std::str
 
 auto model_sources(const Ctx& ctx) -> std::vector<fs::path> {
     std::vector<fs::path> files = glob(ctx.proj / "models", ".hpp");
-    std::ranges::copy(glob(ctx.proj / "app" / "apis", ".hpp"), std::back_inserter(files));
+    auto api_files = glob(ctx.proj / "app" / "apis", ".hpp");
+    files.insert(files.end(), std::make_move_iterator(api_files.begin()), std::make_move_iterator(api_files.end()));
     return files;
 }
 
@@ -355,24 +369,24 @@ auto gen_json_models(const Ctx& ctx) -> int {
     std::vector<Model> models;
     for (const auto& f : sources) {
         const std::string content = strip_comments(read_text(f));
-        std::ranges::transform(find_models(std::string_view(content)), std::back_inserter(models),
-                               [&](const auto& m) -> Model {
-                                   const std::string name = m.template get<1>().to_string();
-                                   const std::string_view head = m.template get<0>().to_view();
-                                   const size_t at = offset_in(content, head);
-                                   const std::string ns = ns_at(content, at);
-                                   return {.src_file = f.filename().string(),
-                                           .qualified = ns.empty() ? name : cat(ns, "::", name),
-                                           .fields = parse_fields(body_at(content, at + head.size(), name), name)};
-                               });
+        for (const auto& m : find_models(std::string_view(content))) {
+            const std::string name(m.template get<1>().to_view());
+            const std::string_view head = m.template get<0>().to_view();
+            const size_t at = offset_in(content, head);
+            const std::string ns = ns_at(content, at);
+            models.push_back({.src_file = f.filename().string(),
+                              .qualified = ns.empty() ? name : cat(ns, "::", name),
+                              .fields = parse_fields(body_at(content, at + head.size(), name), name)});
+        }
     }
 
     Lines lines =
         file_header({"#include <revet/json.hpp>", "#include <charconv>", "#include <string>", "#include <string_view>",
                      "#include <vector>", "#include <optional>", "#include <cstdio>", "#include <cstddef>",
                      "#include <stdexcept>", "#include <utility>"});
-    std::ranges::transform(sources, std::back_inserter(lines),
-                           [&](const fs::path& hpp) -> std::string { return rel_include(hpp, ctx.proj); });
+    for (const fs::path& hpp : sources) {
+        lines.push_back(rel_include(hpp, ctx.proj));
+    }
 
     // Preamble template: static_tmpl() strips trailing newlines; splitlines() keeps the leading blank line.
     const std::string preamble = tmpl(ctx, "json_models_preamble.tmpl");
@@ -388,52 +402,35 @@ auto gen_json_models(const Ctx& ctx) -> int {
     for (const auto& model : models) {
         std::string name = model.qualified;
 
-        const auto indexed_fields = std::views::zip(std::views::iota(0UZ), model.fields);
-        std::string fv_body =
-            join(model.fields | std::views::transform([](const Field& fd) -> std::string {
-                     return cat("    out.", fd.name, " = ", deser_expr(fd.type, cat("v.at(\"", fd.name, "\")")), ";");
-                 }) | std::ranges::to<Lines>(),
-                 "\n");
-        lines.push_back(subst(from_json_value_t, {{"name", name}, {"src_file", model.src_file}, {"body", fv_body}}));
-        lines.emplace_back("");
-        lines.push_back(subst(from_json_t, {{"name", name}}));
-        lines.emplace_back("");
-
-        std::string fr_body =
-            join(indexed_fields | std::views::transform([](const auto& indexed) -> std::string {
-                     const auto& [i, fd] = indexed;
-                     return cat("    out.", fd.name, " = ", row_expr(fd.type, cat("r[", std::to_string(i), "]")), ";");
-                 }) | std::ranges::to<Lines>(),
-                 "\n");
-        lines.push_back(subst(from_row_t, {{"name", name}, {"body", fr_body}}));
-        lines.emplace_back("");
-
-        std::string fc_body =
-            join(indexed_fields | std::views::transform([](const auto& indexed) -> std::string {
-                     const auto& [i, fd] = indexed;
-                     return cat("        out.", fd.name, " = ", column_expr(fd.type, std::to_string(i)), ";");
-                 }) | std::ranges::to<Lines>(),
-                 "\n");
-        // from_row reads only the cells of fields it can convert, so a row may be shorter than the
-        // struct when the fields past its end are of other types. The same columns are required here.
+        Lines fv_lines;
+        Lines fr_lines;
+        Lines fc_lines;
+        Lines tj_lines;
+        fv_lines.reserve(model.fields.size());
+        fr_lines.reserve(model.fields.size());
+        fc_lines.reserve(model.fields.size());
         size_t needed = 0;
-        for (const auto& [i, fd] : indexed_fields) {
+        for (size_t i = 0; i < model.fields.size(); ++i) {
+            const Field& fd = model.fields[i];
+            fv_lines.push_back(cat("    out.", fd.name, " = ", deser_expr(fd.type, cat("v.at(\"", fd.name, "\")")), ";"));
+            fr_lines.push_back(cat("    out.", fd.name, " = ", row_expr(fd.type, cat("r[", std::to_string(i), "]")), ";"));
+            fc_lines.push_back(cat("        out.", fd.name, " = ", column_expr(fd.type, std::to_string(i)), ";"));
             if (column_expr(fd.type, "0") != cat(fd.type, "{}")) {
                 needed = i + 1;
             }
+            tj_lines.push_back(cat("    out += \"", i > 0 ? "," : "", "\\\"", fd.name, R"(\":";)"));
+            append(tj_lines, ser_lines(fd.type, cat("val.", fd.name), "out"));
         }
-        lines.push_back(subst(from_columns_t, {{"name", name}, {"count", std::to_string(needed)}, {"body", fc_body}}));
+        lines.push_back(
+            subst(from_json_value_t, {{"name", name}, {"src_file", model.src_file}, {"body", join(fv_lines, "\n")}}));
         lines.emplace_back("");
-
-        // Per field: its key (comma-separated after the first), then its value.
-        auto field_json = [](const auto& indexed) -> Lines {
-            const auto& [i, fd] = indexed;
-            Lines out = {cat("    out += \"", i > 0 ? "," : "", "\\\"", fd.name, R"(\":";)")};
-            append(out, ser_lines(fd.type, cat("val.", fd.name), "out"));
-            return out;
-        };
-        const auto tj_lines =
-            indexed_fields | std::views::transform(field_json) | std::views::join | std::ranges::to<Lines>();
+        lines.push_back(subst(from_json_t, {{"name", name}}));
+        lines.emplace_back("");
+        lines.push_back(subst(from_row_t, {{"name", name}, {"body", join(fr_lines, "\n")}}));
+        lines.emplace_back("");
+        lines.push_back(
+            subst(from_columns_t, {{"name", name}, {"count", std::to_string(needed)}, {"body", join(fc_lines, "\n")}}));
+        lines.emplace_back("");
         lines.push_back(subst(to_json_t, {{"name", name}, {"body", join(tj_lines, "\n")}}));
         lines.emplace_back("");
     }

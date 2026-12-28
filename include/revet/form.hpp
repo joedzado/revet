@@ -20,7 +20,7 @@ struct Email {
     static constexpr const char* inputmode = "email";
     static constexpr const char* autocomplete = "email";
     static constexpr const char* label = "Email";
-    static constexpr ctll::fixed_string regex_pattern =
+    static constexpr sceptre::FixedString regex_pattern =
         "[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~\\-]+@[a-zA-Z0-9\\-]+(?:\\.[a-zA-Z0-9\\-]+)*\\.[a-zA-Z]{2,}";
     static constexpr std::size_t max_length = 254; // RFC 5321
     static constexpr bool has_regex = true;
@@ -197,7 +197,7 @@ struct Field {
             if constexpr (requires { FieldType::max_length; }) {
                 limit = std::min(limit, FieldType::max_length);
             }
-            if (value.size() > limit || !static_cast<bool>(ctre::match<FieldType::regex_pattern>(value))) {
+            if (value.size() > limit || !static_cast<bool>(sceptre::match<FieldType::regex_pattern>(value))) {
                 error = "invalid format";
                 return;
             }

@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctre.hpp>
+#include <sceptre.hpp>
 #include <fcntl.h>
 #include <iterator>
 #include <ranges>
@@ -26,25 +26,25 @@ namespace {
 
 // The value of a top-level `key = <value>` in revet.toml: lines before the first [table] header,
 // so a `port` or `name` inside [resources.*] is never mistaken for the app's.
-template<ctll::fixed_string Pattern>
+template<sceptre::FixedString Pattern>
 auto toml_first(const fs::path& project) -> std::optional<std::string> {
     auto content = read_file(project / "revet.toml");
     if (!content) {
         return std::nullopt;
     }
     for (const auto& line : split_lines_keepends(*content)) {
-        if (ctre::starts_with<R"RE(\s*\[)RE">(line)) {
+        if (sceptre::starts_with<R"RE(\s*\[)RE">(line)) {
             return std::nullopt;
         }
-        if (const auto m = ctre::starts_with<Pattern>(line)) {
-            return m.template get<1>().to_string();
+        if (const auto m = sceptre::starts_with<Pattern>(line)) {
+            return std::string(m.template get<1>().to_view());
         }
     }
     return std::nullopt;
 }
 
 auto is_dep_section(std::string_view line) -> bool {
-    return static_cast<bool>(ctre::starts_with<R"RE(\s*\[build\.dependencies\])RE">(line));
+    return static_cast<bool>(sceptre::starts_with<R"RE(\s*\[build\.dependencies\])RE">(line));
 }
 
 // `<ws>["']?name["']?<ws>=` at the start of the line.
@@ -86,7 +86,7 @@ auto project_binary_name(const fs::path& project) -> std::string {
     if (!name) {
         return "revet";
     }
-    if (!ctre::match<R"RE([A-Za-z0-9][A-Za-z0-9._+\-]*)RE">(*name)) {
+    if (!sceptre::match<R"RE([A-Za-z0-9][A-Za-z0-9._+\-]*)RE">(*name)) {
         fail("invalid binary name in revet.toml: " + *name);
     }
     return *name;
@@ -118,11 +118,11 @@ auto deps_from_toml(std::string_view content) -> Deps {
     for (const auto& line : section) {
         std::string key;
         std::string ref;
-        if (const auto m = ctre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=\s*"([^"]+)")RE">(line)) {
-            key = m.get<1>().to_string();
-            ref = m.get<2>().to_string();
-        } else if (const auto b = ctre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=)RE">(line)) {
-            key = b.get<1>().to_string();
+        if (const auto m = sceptre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=\s*"([^"]+)")RE">(line)) {
+            key = std::string(m.get<1>().to_view());
+            ref = std::string(m.get<2>().to_view());
+        } else if (const auto b = sceptre::starts_with<R"RE(["']?([A-Za-z0-9_\-]+)["']?\s*=)RE">(line)) {
+            key = std::string(b.get<1>().to_view());
             ref = key;
         } else {
             continue;
@@ -272,7 +272,7 @@ void conan_update_lockfile(const fs::path& conanfile) {
 auto conan_refs(std::string_view list_output, std::string_view name) -> std::vector<std::string> {
     auto is_ref = [name](const std::string& line) -> bool {
         if (name.empty()) {
-            return static_cast<bool>(ctre::starts_with<R"RE([a-zA-Z][a-zA-Z0-9_\-]*/\d)RE">(line));
+            return static_cast<bool>(sceptre::starts_with<R"RE([a-zA-Z][a-zA-Z0-9_\-]*/\d)RE">(line));
         }
         return starts_with(line, std::string(name) + "/") && line.size() > name.size() + 1 &&
                (std::isdigit(static_cast<unsigned char>(line.at(name.size() + 1))) != 0);
@@ -706,14 +706,14 @@ auto cmake_build(bool release, bool asan, bool debug, const std::optional<std::s
 auto parse_routes(std::string_view routes_cpp) -> std::vector<Route> {
     std::vector<Route> routes;
     for (const auto block :
-         ctre::search_all<R"RE(\{\s*web::Route r;[\s\S]*?out\.push_back\((?:std::move\(r\)|r)\);[\s\S]*?\})RE">(
+         sceptre::search_all<R"RE(\{\s*web::Route r;[\s\S]*?out\.push_back\((?:std::move\(r\)|r)\);[\s\S]*?\})RE">(
              routes_cpp)) {
         std::string_view b = block.to_view();
-        const auto path = ctre::search<R"RE(r\.path\s*=\s*"([^"]+)")RE">(b);
+        const auto path = sceptre::search<R"RE(r\.path\s*=\s*"([^"]+)")RE">(b);
         if (!path) {
             continue;
         }
-        Route r{.path = path.get<1>().to_string(), .methods = {}};
+        Route r{.path = std::string(path.get<1>().to_view()), .methods = {}};
         static constexpr auto fields = std::to_array<std::pair<const char*, std::array<const char*, 2>>>({
             {"GET", {"r.get", "r.async_get"}},
             {"POST", {"r.post", "r.async_post"}},

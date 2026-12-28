@@ -44,17 +44,19 @@ auto gen_htmx(const Ctx& ctx) -> int {
         // `version = "..."` in the [htmx] section.
         Lines lines = splitlines(read_text(toml));
         const auto start = std::ranges::find_if(lines, [](const std::string& l) -> bool {
-            return static_cast<bool>(ctre::starts_with<R"RE(\s*\[htmx\])RE">(l));
+            return static_cast<bool>(sceptre::starts_with<R"RE(\s*\[htmx\])RE">(l));
         });
         if (start != lines.end()) {
             const auto section =
                 std::ranges::subrange(std::next(start), lines.end()) |
                 std::views::take_while([](const std::string& l) -> bool { return !starts_with(strip(l), "["); });
-            constexpr auto version_line = ctre::starts_with<R"RE(\s*version\s*=\s*"([^"]+)")RE">;
+            constexpr auto version_line = [](std::string_view l) {
+                return sceptre::starts_with<R"RE(\s*version\s*=\s*"([^"]+)")RE">(l);
+            };
             const auto line = std::ranges::find_if(
                 section, [&](const std::string& l) -> bool { return static_cast<bool>(version_line(l)); });
             if (line != section.end()) {
-                version = version_line(*line).get<1>().to_string();
+                version = std::string(version_line(*line).get<1>().to_view());
             }
         }
     }

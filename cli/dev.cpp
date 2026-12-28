@@ -8,7 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
-#include <ctre.hpp>
+#include <sceptre.hpp>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -141,8 +141,8 @@ public:
         // revet.toml's [uploads.*].
         data_dirs_.insert(fs::path(".") / "app" / "uploads");
         const std::string toml = read_file("revet.toml").value_or("");
-        for (const auto m : ctre::search_all<R"RE((?:incoming|validated)\s*=\s*"([^"\n]+)")RE">(toml)) {
-            data_dirs_.insert(fs::path(".") / fs::path(m.get<1>().to_string()).lexically_normal());
+        for (const auto m : sceptre::search_all<R"RE((?:incoming|validated)\s*=\s*"([^"\n]+)")RE">(toml)) {
+            data_dirs_.insert(fs::path(".") / fs::path(std::string(m.get<1>().to_view())).lexically_normal());
         }
         scan(true);
     }

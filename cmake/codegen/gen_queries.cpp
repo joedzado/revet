@@ -1,10 +1,8 @@
 // app/queries/*.sql -> queries.hpp (typed async/sync wrappers).
 #include <algorithm>
 #include <cctype>
-#include <iterator>
 #include <map>
 #include <optional>
-#include <ranges>
 #include <set>
 #include <tuple>
 
@@ -103,14 +101,22 @@ auto process_sql(const std::string& sql, const std::set<std::string>* params) ->
 
 auto snake_to_camel(const std::string& s) -> std::string {
     // Each word: first letter upper, the rest lower.
-    auto capitalized = [](auto word) -> std::string {
-        std::string w = lower(std::string_view(word));
+    std::string out;
+    out.reserve(s.size());
+    const std::string_view sv(s);
+    for (size_t pos = 0;;) {
+        const size_t us = sv.find('_', pos);
+        std::string w = lower(us == std::string_view::npos ? sv.substr(pos) : sv.substr(pos, us - pos));
         if (!w.empty()) {
             w.at(0) = static_cast<char>(std::toupper(static_cast<unsigned char>(w.at(0))));
+            out += w;
         }
-        return w;
-    };
-    return join(s | std::views::split('_') | std::views::transform(capitalized) | std::ranges::to<Lines>(), "");
+        if (us == std::string_view::npos) {
+            break;
+        }
+        pos = us + 1;
+    }
+    return out;
 }
 
 // 'int64' -> 'int64_t', 'string?' -> 'std::optional<std::string>'.
@@ -119,7 +125,12 @@ auto cpp_type(const std::string& t, const std::string& file, const std::string& 
     const std::string base = nullable ? t.substr(0, t.size() - 1) : t;
     const auto it = param_types().find(base);
     if (it == param_types().end()) {
-        const std::string valid = join(param_types() | std::views::keys | std::ranges::to<Lines>(), ", ");
+        Lines keys;
+        for (const auto& [k, v] : param_types()) {
+            (void)v;
+            keys.push_back(k);
+        }
+        const std::string valid = join(keys, ", ");
         die(cat(file, ": block '", name, "': unknown type '", t, "' — valid types: ", valid,
                 " (add '?' for nullable)"));
     }
@@ -131,7 +142,7 @@ auto main_verb_after_with(const std::string& sql) -> std::optional<std::string> 
     const std::string scrubbed = lower(process_sql(sql, nullptr));
     int depth = 0;
     for (const auto m :
-         ctre::search_all<R"RE([()]|\b(?:select|insert|update|delete)\b)RE">(std::string_view(scrubbed))) {
+         sceptre::search_all<R"RE([()]|\b(?:select|insert|update|delete)\b)RE">(std::string_view(scrubbed))) {
         const std::string_view tok = m.to_view();
         if (tok == "(") {
             ++depth;
@@ -146,13 +157,18 @@ auto main_verb_after_with(const std::string& sql) -> std::optional<std::string> 
 
 auto infer_verb(const std::string& sql, const std::string& file, const std::string& name) -> std::string_view {
     const std::string scrubbed = process_sql(sql, nullptr);
-    auto lines = splitlines(scrubbed) | std::views::transform(strip) | std::ranges::to<Lines>();
-    const auto first =
-        std::ranges::find_if(lines, [](const std::string& l) -> bool { return !l.empty(); });
-    if (first == lines.end()) {
+    std::string first;
+    for (const std::string& raw : splitlines(scrubbed)) {
+        std::string s = strip(raw);
+        if (!s.empty()) {
+            first = std::move(s);
+            break;
+        }
+    }
+    if (first.empty()) {
         die(cat(file, ": block '", name, "': no SQL statement found"));
     }
-    const std::string token = lower(first->substr(0, first->find_first_of(" \t\n\r\f\v")));
+    const std::string token = lower(first.substr(0, first.find_first_of(" \t\n\r\f\v")));
     if (exec_verbs().contains(token)) {
         return "exec";
     }
@@ -165,7 +181,7 @@ auto infer_verb(const std::string& sql, const std::string& file, const std::stri
             die(cat(file, ": block '", name, "': WITH has no statement after its CTEs"));
         }
         // A data-modifying CTE statement with RETURNING still yields rows.
-        if (*main != "select" && !ctre::search<R"RE(\breturning\b)RE">(lower(process_sql(sql, nullptr)))) {
+        if (*main != "select" && !sceptre::search<R"RE(\breturning\b)RE">(lower(process_sql(sql, nullptr)))) {
             return "exec";
         }
         return "query";
@@ -263,32 +279,33 @@ auto gen_queries(const Ctx& ctx) -> int {
         std::string file = sql_file.filename().string();
         const std::string content = read_text(sql_file);
 
-        for (const auto& [lineno, line] : std::views::zip(std::views::iota(1UZ), splitlines(content))) {
-            std::string stripped = strip(line);
-            const std::string where = file + ":" + std::to_string(lineno) + ": ";
-            if (ctre::match<R"RE(--\s*exec\s*)RE">(stripped)) {
+        const Lines content_lines = splitlines(content);
+        for (size_t idx = 0; idx < content_lines.size(); ++idx) {
+            std::string stripped = strip(content_lines[idx]);
+            const std::string where = file + ":" + std::to_string(idx + 1) + ": ";
+            if (sceptre::match<R"RE(--\s*exec\s*)RE">(stripped)) {
                 die(where + "'-- exec' is not a valid directive — exec/query is inferred from the SQL verb");
             }
-            if (ctre::starts_with<R"RE(--\s*columns\s*:)RE">(stripped)) {
+            if (sceptre::starts_with<R"RE(--\s*columns\s*:)RE">(stripped)) {
                 die(where + "'-- columns:' is not a valid directive — use '-- @revet:model: <Type>'");
             }
-            if (const auto m = ctre::starts_with<R"RE(--\s*@revet:(\w+))RE">(stripped)) {
-                const std::string key = m.get<1>().to_string();
+            if (const auto m = sceptre::starts_with<R"RE(--\s*@revet:(\w+))RE">(stripped)) {
+                const std::string key(m.get<1>().to_view());
                 if (!valid_directives().contains(key)) {
-                    const std::string valid =
-                        join(valid_directives() | std::views::transform([](const std::string& d) -> std::string {
-                                 return "@revet:" + d;
-                             }) | std::ranges::to<Lines>(),
-                             ", ");
-                    die(cat(where, "unknown directive '@revet:", key, "' — valid directives: ", valid));
+                    Lines valid_list;
+                    for (const std::string& d : valid_directives()) {
+                        valid_list.push_back("@revet:" + d);
+                    }
+                    die(cat(where, "unknown directive '@revet:", key, "' — valid directives: ", join(valid_list, ", ")));
                 }
             }
         }
 
         Lines ns_out;
         // The text before the first `-- @revet:name:` is not a block.
-        for (const auto& block : split_at<R"RE(--\s*@revet:name:\s*)RE">(content) | std::views::drop(1)) {
-            Lines block_lines = splitlines(block);
+        const Lines blocks = split_at<R"RE(--\s*@revet:name:\s*)RE">(content);
+        for (size_t bi = 1; bi < blocks.size(); ++bi) {
+            Lines block_lines = splitlines(blocks[bi]);
             if (block_lines.empty()) {
                 die(file + ": empty @revet:name block");
             }
@@ -300,28 +317,31 @@ auto gen_queries(const Ctx& ctx) -> int {
             std::string scalar;
             std::vector<std::pair<std::string, std::string>> params; // ordered: (name, C++ type)
             Lines sql_lines;
-            for (auto& line : block_lines | std::views::drop(1)) {
-                std::string stripped = strip(line);
-                if (const auto m = ctre::starts_with<R"RE(--\s*@revet:model:\s*(\w+))RE">(stripped)) {
-                    model = m.get<1>().to_string();
-                } else if (ctre::match<R"RE(--\s*@revet:raw\s*)RE">(stripped)) {
+            for (size_t li = 1; li < block_lines.size(); ++li) {
+                std::string stripped = strip(block_lines[li]);
+                if (const auto m = sceptre::starts_with<R"RE(--\s*@revet:model:\s*(\w+))RE">(stripped)) {
+                    model = std::string(m.get<1>().to_view());
+                } else if (sceptre::match<R"RE(--\s*@revet:raw\s*)RE">(stripped)) {
                     is_raw = true;
-                } else if (const auto r = ctre::match<R"RE(--\s*@revet:returns:\s*([^\n]+))RE">(stripped)) {
-                    std::ranges::transform(
-                        split_args(r.get<1>().to_view()), std::back_inserter(returns),
-                        [&](const std::string& t) -> std::string { return cpp_type(t, file, name); });
-                } else if (const auto sc = ctre::match<R"RE(--\s*@revet:scalar:\s*(\w+\??)\s*)RE">(stripped)) {
-                    scalar = cpp_type(sc.get<1>().to_string(), file, name);
+                } else if (const auto r = sceptre::match<R"RE(--\s*@revet:returns:\s*([^\n]+))RE">(stripped)) {
+                    for (const std::string& t : split_args(r.get<1>().to_view())) {
+                        returns.push_back(cpp_type(t, file, name));
+                    }
+                } else if (const auto sc = sceptre::match<R"RE(--\s*@revet:scalar:\s*(\w+\??)\s*)RE">(stripped)) {
+                    scalar = cpp_type(std::string(sc.get<1>().to_view()), file, name);
                 } else if (const auto pm =
-                               ctre::starts_with<R"RE(--\s*@revet:param:\s*(\w+)\s+(\w+\??))RE">(stripped)) {
-                    std::string pname = pm.get<1>().to_string();
-                    std::string ctype = cpp_type(pm.get<2>().to_string(), file, name);
-                    if (std::ranges::contains(params, pname, &std::pair<std::string, std::string>::first)) {
-                        die(cat(file, ": block '", name, "': duplicate param '", pname, "'"));
+                               sceptre::starts_with<R"RE(--\s*@revet:param:\s*(\w+)\s+(\w+\??))RE">(stripped)) {
+                    std::string pname(pm.get<1>().to_view());
+                    std::string ctype = cpp_type(std::string(pm.get<2>().to_view()), file, name);
+                    for (const auto& [k, v] : params) {
+                        (void)v;
+                        if (k == pname) {
+                            die(cat(file, ": block '", name, "': duplicate param '", pname, "'"));
+                        }
                     }
                     params.emplace_back(std::move(pname), std::move(ctype));
                 } else {
-                    sql_lines.push_back(std::move(line));
+                    sql_lines.push_back(std::move(block_lines[li]));
                 }
             }
 
@@ -337,41 +357,40 @@ auto gen_queries(const Ctx& ctx) -> int {
             std::string args_decl;
             std::string call_args;
             if (!params.empty()) {
-                auto declared = params | std::views::keys | std::ranges::to<std::set<std::string>>();
-                if (const auto unused = std::ranges::find_if(
-                        params, [&](const std::string& p) -> bool { return !sql_param_set.contains(p); },
-                        &std::pair<std::string, std::string>::first);
-                    unused != params.end()) {
-                    die(cat(file, ": block '", name, "': param '", unused->first, "' declared but not used in SQL"));
+                std::set<std::string> declared;
+                for (const auto& [k, v] : params) {
+                    (void)v;
+                    declared.insert(k);
+                    if (!sql_param_set.contains(k)) {
+                        die(cat(file, ": block '", name, "': param '", k, "' declared but not used in SQL"));
+                    }
                 }
-                if (const auto undeclared = std::ranges::find_if(
-                        sql_param_set, [&](const std::string& r) -> bool { return !declared.contains(r); });
-                    undeclared != sql_param_set.end()) {
-                    die(cat(file, ": block '", name, "': SQL uses ':", *undeclared,
-                            "' but it is not declared with @revet:param"));
+                for (const std::string& r : sql_param_set) {
+                    if (!declared.contains(r)) {
+                        die(cat(file, ": block '", name, "': SQL uses ':", r,
+                                "' but it is not declared with @revet:param"));
+                    }
                 }
                 sql_escaped = escape_str(process_sql(sql, &declared));
                 struct_name = snake_to_camel(name) + "Params";
 
                 ns_out.push_back(cat("struct ", struct_name, " {"));
-                std::ranges::transform(params, std::back_inserter(ns_out), [](const auto& p) -> std::string {
-                    return cat("    ", p.second, " ", p.first, ";");
-                });
+                for (const auto& p : params) {
+                    ns_out.push_back(cat("    ", p.second, " ", p.first, ";"));
+                }
                 ns_out.emplace_back("};");
                 ns_out.emplace_back("");
 
                 args_decl = "const " + struct_name + "& p";
-                call_args = join(sql_param_refs | std::views::transform([](const std::string& r) -> std::string {
-                                     return ", p." + r;
-                                 }) | std::ranges::to<Lines>(),
-                                 "");
+                for (const std::string& r : sql_param_refs) {
+                    call_args += ", p." + r;
+                }
             } else if (!sql_param_set.empty()) {
-                const std::string refs =
-                    join(sql_param_set | std::views::transform([](const std::string& r) -> std::string {
-                             return ":" + r;
-                         }) | std::ranges::to<Lines>(),
-                         ", ");
-                die(cat(file, ": block '", name, "': SQL uses named params (", refs,
+                Lines ref_list;
+                for (const std::string& r : sql_param_set) {
+                    ref_list.push_back(":" + r);
+                }
+                die(cat(file, ": block '", name, "': SQL uses named params (", join(ref_list, ", "),
                         ") but no '@revet:param' directives are declared"));
             } else {
                 sql_escaped = escape_str(sql);

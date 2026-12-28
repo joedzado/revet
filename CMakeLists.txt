@@ -20,14 +20,14 @@ if(CCACHE_EXE)
     endif()
 endif()
 
-# ── Dependencies: vendored (libsodium, simdjson, ctre) + system/Conan (curl) ──
+# ── Dependencies: vendored (libsodium, simdjson, sceptre) + system/Conan (curl) ──
 set(REVET_BUILDING_FRAMEWORK ON)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/vendor.cmake)
 
 # ── Codegen tool: built once here; app builds reuse it from <framework>/prebuilt ──
 file(GLOB CODEGEN_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/codegen/*.cpp)
 add_executable(revet_codegen_tool ${CODEGEN_SOURCES})
-target_link_libraries(revet_codegen_tool PRIVATE ctre::ctre)
+target_link_libraries(revet_codegen_tool PRIVATE sceptre::sceptre)
 set_target_properties(revet_codegen_tool PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tools)
 
 # ── revet CLI (cli/): the `revet` command, installed to <framework>/prebuilt/bin ──
@@ -36,7 +36,7 @@ file(GLOB REVET_CLI_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cli/*.
 list(FILTER REVET_CLI_SOURCES EXCLUDE REGEX "/main\\.cpp$")
 add_library(revet_cli_core STATIC ${REVET_CLI_SOURCES})
 target_include_directories(revet_cli_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(revet_cli_core PUBLIC ctre::ctre ftxui::component ftxui::dom ftxui::screen Threads::Threads)
+target_link_libraries(revet_cli_core PUBLIC sceptre::sceptre ftxui::component ftxui::dom ftxui::screen Threads::Threads)
 target_compile_options(revet_cli_core PRIVATE -Wall -Wextra)
 target_compile_definitions(revet_cli_core PRIVATE REVET_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 add_executable(revet_cli ${CMAKE_CURRENT_SOURCE_DIR}/cli/main.cpp)
@@ -70,7 +70,7 @@ endif()
 # ── Target: revet_core (Framework library) ──────────────────────────────────
 add_library(revet_core src/http_client.cpp src/json.cpp src/webauthn.cpp src/mail.cpp src/compression.cpp src/reactor.cpp)
 target_include_directories(revet_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(revet_core PUBLIC libsodium::libsodium CURL::libcurl simdjson::simdjson ctre::ctre ZLIB::ZLIB OpenSSL::Crypto)
+target_link_libraries(revet_core PUBLIC libsodium::libsodium CURL::libcurl simdjson::simdjson sceptre::sceptre ZLIB::ZLIB OpenSSL::Crypto)
 if(TARGET zlibng::zlibng)
     message(STATUS "Revet: using vendored zlib-ng for gzip compression")
     target_link_libraries(revet_core PUBLIC zlibng::zlibng)

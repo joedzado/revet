@@ -2,11 +2,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
-#include <format>
+#include <cstdio>
 #include <iostream>
-#include <iterator>
 #include <map>
-#include <ranges>
 #include <set>
 #include <utility>
 
@@ -33,7 +31,7 @@ auto replace_dashes(std::string s) -> std::string {
         "true",        "try",       "typedef",    "typeid",    "typename", "union",        "unsigned",
         "using",       "virtual",   "void",       "volatile",  "wchar_t",  "while",        "xor",
         "xor_eq"};
-    std::ranges::replace(s, '-', '_');
+    std::replace(s.begin(), s.end(), '-', '_');
     if (keywords.contains(s)) {
         s += '_';
     }
@@ -193,7 +191,7 @@ auto selectors_on_line(std::string_view line) -> std::string {
             out.resize(last_open);
         }
     }
-    std::ranges::replace(out, '\x01', ' ');
+    std::replace(out.begin(), out.end(), '\x01', ' ');
     return out;
 }
 
@@ -223,7 +221,10 @@ auto gen_styles(const Ctx& ctx) -> int {
 
         // Selectors on lines that end with a comma carry over to the block's '{' line.
         std::vector<std::pair<size_t, std::string>> pending;
-        for (const auto& [lineno, line] : std::views::zip(std::views::iota(1UZ), splitlines(scan_content))) {
+        const Lines scan_lines = splitlines(scan_content);
+        for (size_t idx = 0; idx < scan_lines.size(); ++idx) {
+            const size_t lineno = idx + 1;
+            const std::string& line = scan_lines[idx];
             std::string stripped = strip(line);
             if (stripped.empty()) {
                 pending.clear();
@@ -250,12 +251,9 @@ auto gen_styles(const Ctx& ctx) -> int {
                             defined_classes.insert(cpp_name);
                         }
                     }
-                    std::ranges::transform(
-                        captures<R"RE(#([A-Za-z][A-Za-z0-9_\-]*))RE">(sel),
-                        std::inserter(defined_ids, defined_ids.end()),
-                        [](const std::string& css_name) -> std::pair<const std::string, std::string> {
-                            return {replace_dashes(css_name), css_name};
-                        });
+                    for (const std::string& css_name : captures<R"RE(#([A-Za-z][A-Za-z0-9_\-]*))RE">(sel)) {
+                        defined_ids.emplace(replace_dashes(css_name), css_name);
+                    }
                 }
                 pending.clear();
             } else {
@@ -270,9 +268,9 @@ auto gen_styles(const Ctx& ctx) -> int {
     if (!defined_ids.empty()) {
         out.emplace_back("namespace ids {");
         out.emplace_back("");
-        std::ranges::transform(defined_ids, std::back_inserter(out), [&](const auto& id) -> std::string {
-            return subst(id_t, {{"cpp_name", id.first}, {"css_name", id.second}});
-        });
+        for (const auto& [cpp_name, css_name] : defined_ids) {
+            out.push_back(subst(id_t, {{"cpp_name", cpp_name}, {"css_name", css_name}}));
+        }
         out.emplace_back("");
         out.emplace_back("} // namespace ids");
     }
@@ -334,8 +332,15 @@ auto gen_styles(const Ctx& ctx) -> int {
         css_hash ^= static_cast<unsigned char>(c);
         css_hash *= 1099511628211ULL;
     }
-    const std::string css_url =
-        minified_css.empty() ? std::string{} : std::format("/_app/styles.{:010x}.css", css_hash & 0xFFFFFFFFFFULL);
+    std::string css_url;
+    if (!minified_css.empty()) {
+        char url_buf[48];
+        const int n = std::snprintf(url_buf, sizeof(url_buf), "/_app/styles.%010llx.css",
+                                    static_cast<unsigned long long>(css_hash & 0xFFFFFFFFFFULL));
+        if (n > 0) {
+            css_url.assign(url_buf, static_cast<size_t>(n));
+        }
+    }
 
     out.emplace_back("");
     out.emplace_back("namespace html::detail {");
@@ -365,67 +370,83 @@ auto gen_i18n(const Ctx& ctx) -> int {
     }
     const auto& header = rows.front();
 
-    auto locales =
-        header | std::views::filter([](const std::string& h) -> bool { return h != "key"; }) | std::ranges::to<Lines>();
+    Lines locales;
+    for (const std::string& h : header) {
+        if (h != "key") {
+            locales.push_back(h);
+        }
+    }
 
-    // Each row as column name → value (zip stops at the shorter of header and row).
+    // Each row as column name → value (stops at the shorter of header and row).
     using Record = std::map<std::string, std::string>;
-    auto records = rows | std::views::drop(1) | std::views::transform([&](const Lines& row) -> Record {
-                       return std::views::zip(header, row) | std::ranges::to<Record>();
-                   }) |
-                   std::ranges::to<std::vector<Record>>();
+    std::vector<Record> records;
+    records.reserve(rows.size() > 0 ? rows.size() - 1 : 0);
+    for (size_t ri = 1; ri < rows.size(); ++ri) {
+        Record rec;
+        const size_t cols = std::min(header.size(), rows[ri].size());
+        for (size_t ci = 0; ci < cols; ++ci) {
+            rec.emplace(header[ci], rows[ri][ci]);
+        }
+        records.push_back(std::move(rec));
+    }
 
-    const auto bad = locales |
-                     std::views::filter([](const std::string& l) -> bool { return !iso_639_1().contains(l); }) |
-                     std::ranges::to<Lines>();
+    Lines bad;
+    for (const std::string& l : locales) {
+        if (!iso_639_1().contains(l)) {
+            bad.push_back(l);
+        }
+    }
     if (!bad.empty()) {
         throw GenError("ERROR gen_i18n: unrecognized locale code(s): " + join(bad, ", ") +
                        "\n  Locale column headers must be ISO 639-1 two-letter codes (e.g. en, es, fr, de).");
     }
 
     const size_t n = locales.size();
-    auto button = [](const auto& indexed) -> std::string {
-        const auto& [i, l] = indexed;
-        const auto upper = l | std::views::transform([](char c) -> char {
-                               return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                           }) |
-                           std::ranges::to<std::string>();
-        return cat(R"(html::button{html::attr.type("submit"), html::attr.name("lang"), html::attr.value(")", l,
-                   "\"), styles::btn, detail::locale_idx() == ", std::to_string(i),
-                   " ? html::Node(styles::btn_solid) : html::Node(styles::btn_ghost), \"", upper, "\"},");
-    };
-    std::string picker =
-        join(std::views::zip(std::views::iota(0UZ), locales) | std::views::transform(button) | std::ranges::to<Lines>(),
-             "\n        ");
+    Lines picker_lines;
+    picker_lines.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const std::string& l = locales[i];
+        std::string upper = l;
+        for (char& c : upper) {
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        }
+        picker_lines.push_back(cat(R"(html::button{html::attr.type("submit"), html::attr.name("lang"), html::attr.value(")",
+                                   l, "\"), styles::btn, detail::locale_idx() == ", std::to_string(i),
+                                   " ? html::Node(styles::btn_solid) : html::Node(styles::btn_ghost), \"", upper, "\"},"));
+    }
+    std::string picker = join(picker_lines, "\n        ");
 
     const std::string str_const_t = tmpl(ctx, "i18n_str_const.tmpl");
-    auto str_const = [&](const Record& rec) -> std::string {
+    Lines str_const_lines;
+    str_const_lines.reserve(records.size());
+    for (const Record& rec : records) {
         auto key_it = rec.find("key");
         if (key_it == rec.end()) {
             throw GenError("gen_i18n: row without a 'key' column");
         }
-        auto translation = [&](const std::string& locale) -> std::string {
+        Lines trans_parts;
+        trans_parts.reserve(n);
+        for (const std::string& locale : locales) {
             const auto v = rec.find(locale);
             if (v == rec.end()) {
                 throw GenError("gen_i18n: missing translation for " + locale + " in " + key_it->second);
             }
-            return "\"" + escape_str(v->second) + "\"";
-        };
-        std::string translations = join(locales | std::views::transform(translation) | std::ranges::to<Lines>(), ", ");
-        return subst(str_const_t, {{"n", std::to_string(n)}, {"key", key_it->second}, {"translations", translations}});
-    };
-    std::string str_consts = join(records | std::views::transform(str_const) | std::ranges::to<Lines>(), "\n");
+            trans_parts.push_back("\"" + escape_str(v->second) + "\"");
+        }
+        str_const_lines.push_back(
+            subst(str_const_t, {{"n", std::to_string(n)}, {"key", key_it->second}, {"translations", join(trans_parts, ", ")}}));
+    }
+    std::string str_consts = join(str_const_lines, "\n");
 
-    std::string quoted_locales = join(locales | std::views::transform([](const std::string& l) -> std::string {
-                                          return "\"" + l + "\"";
-                                      }) | std::ranges::to<Lines>(),
-                                      ", ");
-
-    const Lines enum_locales = locales |
-                               std::views::transform([](const std::string& l) -> std::string {
-                                   return replace_dashes(l);
-                               }) |
-                               std::ranges::to<Lines>();
+    Lines quoted_parts;
+    Lines enum_locales;
+    quoted_parts.reserve(n);
+    enum_locales.reserve(n);
+    for (const std::string& l : locales) {
+        quoted_parts.push_back("\"" + l + "\"");
+        enum_locales.push_back(replace_dashes(l));
+    }
+    std::string quoted_locales = join(quoted_parts, ", ");
 
     const std::string header_t = tmpl_whole(ctx, "i18n_header.tmpl");
     write_file(out_path, subst(header_t, {{"locale_enum", join(enum_locales, ", ")},
