@@ -1,15 +1,35 @@
 #pragma once
 
 #include <coroutine>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <functional>
 #include <optional>
 #include <type_traits>
 #include <utility>
-#include <variant>
 
-#include "thread_pool.hpp"
+namespace web::detail {
+using LeaseOwner = std::uint64_t;
+auto new_lease_owner() noexcept -> LeaseOwner;
+[[gnu::noinline]] auto lease_owner() -> LeaseOwner;
+[[gnu::noinline]] auto exchange_lease_owner(LeaseOwner owner) -> LeaseOwner;
+class LeaseOwnerScope {
+public:
+    explicit LeaseOwnerScope(LeaseOwner owner) : prev_(exchange_lease_owner(owner)) {}
+    LeaseOwnerScope(const LeaseOwnerScope&) = delete;
+    auto operator=(const LeaseOwnerScope&) -> LeaseOwnerScope& = delete;
+    LeaseOwnerScope(LeaseOwnerScope&&) = delete;
+    auto operator=(LeaseOwnerScope&&) -> LeaseOwnerScope& = delete;
+    ~LeaseOwnerScope() {
+        (void)exchange_lease_owner(prev_);
+    }
+
+private:
+    LeaseOwner prev_;
+};
+void io_submit(std::function<void()> f);
+} // namespace web::detail
 
 namespace web {
 
@@ -218,8 +238,9 @@ private:
 
 template<typename F>
 class IOAwaitable {
+    struct Empty {};
     using R = std::invoke_result_t<F>;
-    using Storage = std::conditional_t<std::is_void_v<R>, std::monostate, std::optional<R>>;
+    using Storage = std::conditional_t<std::is_void_v<R>, Empty, std::optional<R>>;
 
 public:
     explicit IOAwaitable(F fn) : fn_(std::move(fn)) {}

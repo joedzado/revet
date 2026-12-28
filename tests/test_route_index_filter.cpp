@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <revet/sanitize.hpp>
 #include <revet/web.hpp>
 #include <string>
 #include <string_view>

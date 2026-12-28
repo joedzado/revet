@@ -1,5 +1,6 @@
 #pragma once
 
+#include "html.hpp"
 #include "web.hpp"
 
 #include <chrono>

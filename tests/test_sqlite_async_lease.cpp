@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <revet/db/sqlite.hpp>
+#include <revet/thread_pool.hpp>
 #include <revet/web.hpp>
 #include <semaphore>
 #include <string>

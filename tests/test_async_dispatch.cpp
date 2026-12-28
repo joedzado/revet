@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <revet/thread_pool.hpp>
 #include <revet/web.hpp>
 #include <stdexcept>
 #include <string>

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 // Drives a single request through the full parse → dispatch → send pipeline

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <memory>
 #include <revet/db/postgres.hpp>
+#include <revet/thread_pool.hpp>
 #include <revet/web.hpp>
 #include <semaphore>
 

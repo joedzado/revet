@@ -5,6 +5,7 @@
 #include <span>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {

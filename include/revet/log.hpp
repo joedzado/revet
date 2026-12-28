@@ -370,3 +370,17 @@ struct TuTag {
 #ifndef __GLIBC__
 namespace log = web::log;
 #endif
+
+namespace web {
+struct Status;
+namespace detail {
+auto status_to_string(const Status& s) -> std::string;
+} // namespace detail
+} // namespace web
+
+template<>
+struct std::formatter<web::Status> : std::formatter<std::string> {
+    auto format(const web::Status& s, auto& ctx) const {
+        return std::formatter<std::string>::format(web::detail::status_to_string(s), ctx);
+    }
+};

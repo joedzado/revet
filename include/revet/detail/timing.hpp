@@ -2,11 +2,10 @@
 // Lightweight per-request W3C Server-Timing span recorder.
 // Zero cost when server_timing_middleware() is not active (single thread_local pointer check).
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
-#include <span>
+#include <cstring>
 #include <string_view>
 
 namespace web {
@@ -31,7 +30,8 @@ struct TimingContext {
     void add(std::string_view name, double dur_ms) noexcept {
         const std::size_t n = std::min(name.size(), TimingEntry::k_max_name);
         const std::string_view key(name.data(), n);
-        for (auto& e : std::span(entries).first(count)) {
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& e = entries.at(i);
             if (e.name() == key) {
                 e.dur_ms += dur_ms;
                 return;
@@ -40,9 +40,8 @@ struct TimingContext {
         if (count >= k_max_entries) {
             return;
         }
-        auto& e = std::span(entries).subspan(count, 1).front();
-        ++count;
-        std::ranges::copy(key, e.buf.begin());
+        auto& e = entries.at(count++);
+        std::memcpy(e.buf.data(), key.data(), n);
         e.len = n;
         e.dur_ms = dur_ms;
     }
