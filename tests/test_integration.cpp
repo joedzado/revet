@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ranges>
 #include <revet/web.hpp>
+#include <revet/websocket.hpp>
 #include <span>
 #include <string>
 #include <sys/socket.h>

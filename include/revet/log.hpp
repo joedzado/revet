@@ -7,8 +7,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <format>
 #include <cstring>
+#include <ctime>
+#include <format>
 #include <mutex>
 #include <source_location>
 #include <string>
@@ -68,8 +69,17 @@ inline auto level_name(Level lvl) -> std::string_view {
 }
 
 inline auto timestamp() -> std::string {
-    auto now = std::chrono::system_clock::now();
-    return std::format("{:%Y-%m-%d %H:%M:%S}", now);
+    const std::time_t t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    std::tm utc{};
+#ifdef _WIN32
+    gmtime_s(&utc, &t);
+#else
+    gmtime_r(&t, &utc);
+#endif
+    char buf[24];
+    const int n = std::snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d", utc.tm_year + 1900,
+                                utc.tm_mon + 1, utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
 }
 
 inline auto needs_sanitize(std::string_view text) noexcept -> bool {
@@ -94,7 +104,10 @@ inline auto sanitize(std::string_view text) -> std::string {
         } else if (c == '\t') {
             out += "\\t";
         } else if (uc < 0x20U || uc == 0x7fU) {
-            out += std::format("\\x{:02x}", uc);
+            static constexpr char kHex[] = "0123456789abcdef";
+            out += "\\x";
+            out += kHex[uc >> 4U];
+            out += kHex[uc & 0x0fU];
         } else {
             out += c;
         }
@@ -111,7 +124,18 @@ inline void write_impl(Level lvl, std::string_view tag, std::string_view msg) {
     std::string msg_buf;
     const std::string_view safe_tag = needs_sanitize(tag) ? std::string_view(tag_buf = sanitize(tag)) : tag;
     const std::string_view safe_msg = needs_sanitize(msg) ? std::string_view(msg_buf = sanitize(msg)) : msg;
-    std::string output = std::format("[{}] {} [{}] {}", timestamp(), level_name(lvl), safe_tag, safe_msg);
+    const std::string ts = timestamp();
+    const std::string_view lvl_sv = level_name(lvl);
+    std::string output;
+    output.reserve(ts.size() + lvl_sv.size() + safe_tag.size() + safe_msg.size() + 7);
+    output += '[';
+    output += ts;
+    output += "] ";
+    output += lvl_sv;
+    output += " [";
+    output += safe_tag;
+    output += "] ";
+    output += safe_msg;
     const std::scoped_lock lock(log_mutex());
     revet::detail::report(output);
 }

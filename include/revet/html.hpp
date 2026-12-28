@@ -7,7 +7,7 @@
 #include <charconv>
 #include <cmath>
 #include <concepts>
-#include <format>
+#include <cstdio>
 #include <initializer_list>
 #include <ranges>
 #include <string>
@@ -105,7 +105,11 @@ struct Node {
         if (ec == std::errc{}) {
             str.assign(buf.data(), static_cast<size_t>(ptr - buf.data()));
         } else {
-            str = std::format("{}", v);
+            char tmp[64];
+            const int n = std::snprintf(tmp, sizeof(tmp), "%g", static_cast<double>(v));
+            if (n > 0) {
+                str.assign(tmp, static_cast<size_t>(n));
+            }
         }
     }
 
@@ -138,7 +142,9 @@ inline void append_num(std::string& out, double v, int decimals = 3) {
     std::array<char, 128> buf{};
     const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), v, std::chars_format::fixed, prec);
     if (ec != std::errc{}) {
-        std::string s = std::format("{:.{}f}", v, prec);
+        char tmp[512];
+        const int n = std::snprintf(tmp, sizeof(tmp), "%.*f", prec, v);
+        std::string s = n > 0 ? std::string(tmp, static_cast<std::size_t>(n)) : std::string{};
         if (s.contains('.')) {
             s.erase(s.find_last_not_of('0') + 1);
             if (s.back() == '.') {
@@ -1409,10 +1415,18 @@ using dd = elem<"dd">;
 class inline_style {
 public:
     auto var(std::string_view name, double v, std::string_view unit = "", int decimals = 2) -> inline_style& {
-        return add(std::format("--{}", name), num(v, decimals) + std::string(unit));
+        std::string key;
+        key.reserve(2 + name.size());
+        key.append("--");
+        key.append(name);
+        return add(std::move(key), num(v, decimals) + std::string(unit));
     }
     auto var(std::string_view name, std::string_view v) -> inline_style& {
-        return add(std::format("--{}", name), std::string(v));
+        std::string key;
+        key.reserve(2 + name.size());
+        key.append("--");
+        key.append(name);
+        return add(std::move(key), std::string(v));
     }
     auto prop(std::string_view name, double v, std::string_view unit = "", int decimals = 2) -> inline_style& {
         return add(name, num(v, decimals) + std::string(unit));

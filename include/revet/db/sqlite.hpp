@@ -14,13 +14,11 @@
 #include <exception>
 #include <fcntl.h>
 #include <filesystem>
-#include <format>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <ranges>
 #include <revet/log.hpp>
 #include <revet/task.hpp>
 #include <semaphore>
@@ -75,7 +73,8 @@ using NullableResult = std::vector<NullableRow>;
 inline void check_bind(sqlite3_stmt* stmt, int rc) {
     if (rc != SQLITE_OK) {
         const char* msg = sqlite3_errmsg(sqlite3_db_handle(stmt));
-        throw std::runtime_error(std::format("db::sqlite: bind failed ({}): {}", rc, msg != nullptr ? msg : "unknown"));
+        throw std::runtime_error("db::sqlite: bind failed (" + std::to_string(rc) + "): " +
+                                 (msg != nullptr ? msg : "unknown"));
     }
 }
 
@@ -220,14 +219,27 @@ constexpr auto keeps_schema(std::string_view sql) -> bool {
     const auto word_char = [](char c) -> bool {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
     };
-    return std::ranges::any_of(k_plain, [&](std::string_view word) -> bool {
-        if (sql.size() < word.size() || !std::ranges::equal(sql.substr(0, word.size()), word, {}, lower)) {
-            return false;
+    for (const std::string_view word : k_plain) {
+        if (sql.size() < word.size()) {
+            continue;
+        }
+        bool match = true;
+        for (std::size_t i = 0; i < word.size(); ++i) {
+            if (lower(sql[i]) != word[i]) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) {
+            continue;
         }
         // The keyword must end there: "selection" is not "select".
         const std::string_view rest = sql.substr(word.size());
-        return rest.empty() || !word_char(rest.front());
-    });
+        if (rest.empty() || !word_char(rest.front())) {
+            return true;
+        }
+    }
+    return false;
 }
 static_assert(keeps_schema("select 1") && keeps_schema("  SELECT 1") && keeps_schema("-- note\n/* x */ (Select 1)"));
 static_assert(keeps_schema("INSERT INTO t VALUES (1)") && keeps_schema("with a as (select 1) select * from a"));
@@ -616,10 +628,17 @@ static_assert(!is_blank_sql("-- x\nselect 1") && !is_blank_sql("/*/ select 1 */ 
 [[nodiscard]] constexpr auto is_pragma(std::string_view sql) -> bool {
     constexpr std::string_view word = "pragma";
     const auto start = sql.find_first_not_of(" \t\n\r\f;");
-    return start != std::string_view::npos && sql.size() - start >= word.size() &&
-           std::ranges::equal(sql.substr(start, word.size()), word, {}, [](char c) -> char {
-               return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-           });
+    if (start == std::string_view::npos || sql.size() - start < word.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < word.size(); ++i) {
+        const char c = sql[start + i];
+        const char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        if (lc != word[i]) {
+            return false;
+        }
+    }
+    return true;
 }
 static_assert(is_pragma("PRAGMA journal_mode") && is_pragma(" pragma x") && !is_pragma("delete") && !is_pragma("p"));
 
@@ -798,7 +817,8 @@ public:
     // One more lease on a connection the caller has leased already.
     void retain(const detail::Conn* conn) {
         const std::scoped_lock lock(mu_);
-        const auto lease = std::ranges::find(active_, conn, &ActiveLease::conn);
+        const auto lease = std::find_if(active_.begin(), active_.end(),
+                                        [conn](const ActiveLease& l) -> bool { return l.conn == conn; });
         if (lease == active_.end()) {
             throw std::logic_error("db::sqlite: the connection is not leased");
         }
@@ -808,8 +828,8 @@ public:
         detail::Conn* conn = nullptr;
         {
             const std::scoped_lock lock(mu_);
-            const auto lease =
-                std::ranges::find_if(active_, [&](const ActiveLease& l) -> bool { return l.conn->db == c; });
+            const auto lease = std::find_if(active_.begin(), active_.end(),
+                                            [c](const ActiveLease& l) -> bool { return l.conn->db == c; });
             if (lease != active_.end()) {
                 if (--lease->depth > 0) {
                     return;
@@ -821,7 +841,8 @@ public:
         }
         if (conn == nullptr) {
             // Not in active_ (e.g. raw connection): still one of ours, so it goes back.
-            const auto it = std::ranges::find(all_, c, [](const auto& owned) -> sqlite3* { return owned->db; });
+            const auto it = std::find_if(all_.begin(), all_.end(),
+                                         [c](const auto& owned) -> bool { return owned->db == c; });
             if (it == all_.end()) {
                 return;
             }
@@ -1207,10 +1228,12 @@ private:
             [](void* data, int cols, char** vals, char**) -> int {
                 auto& st = *static_cast<ExecState*>(data);
                 try {
-                    st.result.push_back(
-                        std::span(vals, static_cast<size_t>(cols)) |
-                        std::views::transform([](const char* v) -> std::string { return v != nullptr ? v : ""; }) |
-                        std::ranges::to<Row>());
+                    Row row;
+                    row.reserve(static_cast<size_t>(cols));
+                    for (int i = 0; i < cols; ++i) {
+                        row.emplace_back(vals[i] != nullptr ? vals[i] : "");
+                    }
+                    st.result.push_back(std::move(row));
                     return 0;
                 } catch (...) {
                     st.ex = std::current_exception();
@@ -1252,7 +1275,8 @@ private:
                 break; // SQLite stops at a NUL byte, as sqlite3_exec does
             }
             require_allowed(raw, sql);
-            std::ranges::move(step_rows<Row>(raw, ErrorText::plain, sql), std::back_inserter(rows));
+            auto part = step_rows<Row>(raw, ErrorText::plain, sql);
+            rows.insert(rows.end(), std::make_move_iterator(part.begin()), std::make_move_iterator(part.end()));
             sql = rest_of(sql, tail);
         }
         return rows;
@@ -1441,7 +1465,7 @@ private:
             const int cols = sqlite3_column_count(stmt);
             RowT row;
             row.reserve(static_cast<size_t>(cols));
-            for (const auto i : std::views::iota(0, cols)) {
+            for (int i = 0; i < cols; ++i) {
                 const int type = sqlite3_column_type(stmt, i);
                 if (type == SQLITE_NULL) {
                     if constexpr (std::is_same_v<RowT, NullableRow>) {
@@ -1599,18 +1623,20 @@ auto backup(Handle<Intent>& h, const BackupOptions& o) -> std::optional<std::fil
     }
     fs::permissions(tmp_file, fs::perms::owner_read | fs::perms::owner_write, fs::perm_options::replace);
     fs::rename(tmp_file, file);
-    auto kept = fs::directory_iterator(o.dir) | std::views::filter([&](const fs::directory_entry& e) -> bool {
-                    return e.path().extension() == ".db" && e.path().filename().string().starts_with(o.prefix + "-");
-                }) |
-                std::views::transform([](const fs::directory_entry& e) -> fs::path { return e.path(); }) |
-                std::ranges::to<std::vector<fs::path>>();
-    std::ranges::sort(kept); // stamps sort by time
+    std::vector<fs::path> kept;
+    const std::string pfx = o.prefix + "-";
+    for (const fs::directory_entry& e : fs::directory_iterator(o.dir)) {
+        if (e.path().extension() == ".db" && e.path().filename().string().starts_with(pfx)) {
+            kept.push_back(e.path());
+        }
+    }
+    std::sort(kept.begin(), kept.end()); // stamps sort by time
     if (o.keep > 0 && kept.size() > o.keep) {
         const auto stale = kept.size() - o.keep;
-        std::ranges::for_each(kept | std::views::take(stale), [](const fs::path& p) -> void {
+        for (std::size_t i = 0; i < stale; ++i) {
             std::error_code ec;
-            fs::remove(p, ec);
-        });
+            fs::remove(kept[i], ec);
+        }
     }
     return file;
 }

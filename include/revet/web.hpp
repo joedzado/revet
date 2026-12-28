@@ -11,12 +11,6 @@
 #include "detail/reactor.hpp"
 #include "detail/stderr.hpp"
 #include "detail/timing.hpp"
-#if defined(__ARM_NEON) || defined(__aarch64__)
-#include <arm_neon.h>
-#endif
-#ifdef __ARM_FEATURE_CRC32
-#include <arm_acle.h>
-#endif
 #include <cerrno>
 #include <charconv>
 #include <climits>
@@ -27,13 +21,18 @@
 #include <expected>
 #include <filesystem>
 #include <flat_map>
+#include <functional>
+#include <string>
+
+#ifndef REVET_NO_EXTERN_TEMPLATES
+extern template class std::flat_map<std::string, std::string, std::less<>>;
+#endif
 #include <format>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <print>
 #include <ranges>
 #include <shared_mutex>
 #include <span>
@@ -51,19 +50,39 @@
 #include "css_utils.hpp"
 #include "json_write.hpp"
 #include "task.hpp"
-#include "websocket.hpp"
 // Network headers
 #include <arpa/inet.h>
-#include <csignal>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+namespace web::ws {
+class Conn;
+} // namespace web::ws
+
+namespace web::detail {
+[[nodiscard]] inline auto trim_sv(std::string_view s, std::string_view chars = " \t\r\n") noexcept -> std::string_view {
+    const std::size_t a = s.find_first_not_of(chars);
+    if (a == std::string_view::npos) {
+        return {};
+    }
+    return s.substr(a, s.find_last_not_of(chars) - a + 1);
+}
+[[nodiscard]] inline auto lower_ascii(std::string_view s) -> std::string {
+    std::string out(s);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
+} // namespace web::detail
 
 namespace web {
 
@@ -175,7 +194,7 @@ inline auto server_config() -> ServerConfig& {
 namespace detail {
 // "64MB", "512k", "1.5GiB", "1048576" → bytes. Units are binary (K = 1024). Empty on bad input.
 inline auto parse_size(std::string_view text) -> std::optional<size_t> {
-    text = ws::detail::trim(text);
+    text = detail::trim_sv(text);
     const size_t i = std::min(text.find_first_not_of("0123456789."), text.size());
     if (i == 0) {
         return std::nullopt;
@@ -186,8 +205,13 @@ inline auto parse_size(std::string_view text) -> std::optional<size_t> {
     if (ec != std::errc{} || ptr != num_sv.data() + num_sv.size() || !std::isfinite(value)) {
         return std::nullopt;
     }
-    const std::string unit = ws::detail::lower(
-        text.substr(i) | std::views::filter([](char c) -> bool { return c != ' '; }) | std::ranges::to<std::string>());
+    std::string unit_raw;
+    for (const char c : text.substr(i)) {
+        if (c != ' ') {
+            unit_raw.push_back(c);
+        }
+    }
+    const std::string unit = detail::lower_ascii(unit_raw);
     double mult = 1;
     if (unit.empty() || unit == "b") {
         mult = 1;
@@ -380,8 +404,9 @@ struct ParamMap {
             }
         }
         if (!views.empty()) {
-            const auto it = std::ranges::lower_bound(
-                views, key, std::less<>{}, [](const auto& kv) noexcept -> std::string_view { return kv.first; });
+            const auto it = std::lower_bound(
+                views.begin(), views.end(), key,
+                [](const auto& kv, std::string_view k) noexcept -> bool { return kv.first < k; });
             if (it != views.end() && it->first == key) {
                 return it->second;
             }
@@ -412,7 +437,7 @@ struct ParamMap {
             return std::nullopt;
         }
         // NOLINTNEXTLINE(misc-const-correctness): the numeric branch strips a leading '+'
-        std::string_view v = ws::detail::trim(*found, " \t");
+        std::string_view v = detail::trim_sv(*found, " \t");
         if (v.empty()) {
             return std::nullopt;
         }
@@ -1467,69 +1492,7 @@ struct CachedEmbeddedAsset {
 };
 
 // Fast 64-bit non-cryptographic hash for embedded asset ETags (ARMv8 HW CRC32 or 64-bit mix).
-// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
-inline auto etag_hash(std::string_view s) noexcept -> std::uint64_t {
-    const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
-    std::size_t n = s.size();
-#ifdef __ARM_FEATURE_CRC32
-    std::uint32_t c0 = 0xFFFFFFFFU;
-    std::uint32_t c1 = 0x9E3779B9U;
-    std::uint32_t c2 = 0x85EBCA6BU;
-    std::uint32_t c3 = 0xC2B2AE35U;
-    while (n >= 32) {
-        std::uint64_t w0 = 0;
-        std::uint64_t w1 = 0;
-        std::uint64_t w2 = 0;
-        std::uint64_t w3 = 0;
-        std::memcpy(&w0, p, 8);
-        std::memcpy(&w1, p + 8, 8);
-        std::memcpy(&w2, p + 16, 8);
-        std::memcpy(&w3, p + 24, 8);
-        c0 = __crc32cd(c0, w0);
-        c1 = __crc32cd(c1, w1);
-        c2 = __crc32cd(c2, w2);
-        c3 = __crc32cd(c3, w3);
-        p += 32;
-        n -= 32;
-    }
-    while (n >= 8) {
-        std::uint64_t w = 0;
-        std::memcpy(&w, p, 8);
-        c0 = __crc32cd(c0, w);
-        p += 8;
-        n -= 8;
-    }
-    while (n > 0) {
-        c0 = __crc32cb(c0, *p++);
-        --n;
-    }
-    const std::uint64_t lo = static_cast<std::uint64_t>(c0 ^ c2);
-    const std::uint64_t hi = static_cast<std::uint64_t>(c1 ^ c3);
-    std::uint64_t h = (hi << 32U) | lo;
-    h ^= h >> 33U;
-    h *= 0xFF51AFD7ED558CCDULL;
-    h ^= h >> 33U;
-    return h;
-#else
-    std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<std::uint64_t>(n);
-    while (n >= 8) {
-        std::uint64_t w = 0;
-        std::memcpy(&w, p, 8);
-        h ^= w;
-        h *= 0xBF58476D1CE4E5B9ULL;
-        h ^= h >> 31U;
-        p += 8;
-        n -= 8;
-    }
-    while (n > 0) {
-        h ^= *p++;
-        h *= 0x94D049BB133111EBULL;
-        --n;
-    }
-    return h ^ (h >> 31U);
-#endif
-}
-// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
+auto etag_hash(std::string_view s) noexcept -> std::uint64_t;
 
 inline auto get_cached_embedded_asset(std::string_view raw) -> const CachedEmbeddedAsset& {
     // Thread-local 8-slot direct-mapped cache avoids shared_mutex atomic contention on hot static assets.
@@ -1939,7 +1902,7 @@ inline auto back(const Request& req) -> Response {
         const std::string_view ref_host =
             path_start == std::string_view::npos ? after_scheme : after_scheme.substr(0, path_start);
         const std::string req_host = req.headers.get("host");
-        if (req_host.empty() || ws::detail::lower(ref_host) != ws::detail::lower(req_host)) {
+        if (req_host.empty() || detail::lower_ascii(ref_host) != detail::lower_ascii(req_host)) {
             return redirect("/");
         }
         ref = path_start == std::string_view::npos ? std::string_view("/") : after_scheme.substr(path_start);
@@ -2040,7 +2003,8 @@ inline auto match_route(std::string_view pattern, std::string_view path, ParamMa
         }
         // Sort captured (key, val) on stack by key, keeping last on duplicate, then bulk-load flat_map.
         auto span = std::span(captured.data(), param_count);
-        std::ranges::stable_sort(span, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+        std::stable_sort(span.begin(), span.end(),
+                         [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
         for (std::size_t i = 0; i < param_count; ++i) {
             if (i + 1 < param_count && span[i].first == span[i + 1].first) {
                 continue;
@@ -2146,7 +2110,8 @@ inline void sort_dedup_views(std::vector<std::pair<std::string_view, std::string
         }
         // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
     } else {
-        std::ranges::stable_sort(v, [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+        std::stable_sort(v.begin(), v.end(),
+                         [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
     }
     std::size_t w = 0;
     for (std::size_t i = 0; i < v.size(); ++i) {
@@ -2169,8 +2134,8 @@ inline void parse_params_views_into(std::string_view s, ParamMap& out, char pair
         const std::size_t amp = s.find(pair_sep, pos);
         const std::string_view pair = (amp == std::string_view::npos) ? s.substr(pos) : s.substr(pos, amp - pos);
         if (const std::size_t sep = pair.find('='); sep != std::string_view::npos) {
-            const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
-            const auto val = ws::detail::trim(pair.substr(sep + 1), " \t\r\n");
+            const auto key = detail::trim_sv(pair.substr(0, sep), " \t\r\n");
+            const auto val = detail::trim_sv(pair.substr(sep + 1), " \t\r\n");
             if (!key.empty()) {
                 const bool k_enc = url_decode && key.find_first_of("%+") != std::string_view::npos;
                 const bool v_enc = url_decode && val.find_first_of("%+") != std::string_view::npos;
@@ -2214,8 +2179,8 @@ inline auto parse_params_into(std::string_view s, ParamMap& out, char pair_sep =
         const std::size_t amp = s.find(pair_sep, pos);
         const std::string_view pair = (amp == std::string_view::npos) ? s.substr(pos) : s.substr(pos, amp - pos);
         if (const std::size_t sep = pair.find('='); sep != std::string_view::npos) {
-            const auto key = ws::detail::trim(pair.substr(0, sep), " \t\r\n");
-            const auto val = ws::detail::trim(pair.substr(sep + 1), " \t\r\n");
+            const auto key = detail::trim_sv(pair.substr(0, sep), " \t\r\n");
+            const auto val = detail::trim_sv(pair.substr(sep + 1), " \t\r\n");
             if (!key.empty()) {
                 if (++taken > config::k_max_form_fields) {
                     complete = false;
@@ -2234,8 +2199,8 @@ inline auto parse_params_into(std::string_view s, ParamMap& out, char pair_sep =
         pos = amp + 1;
     }
     if (bulk && !pairs.empty()) {
-        std::ranges::stable_sort(pairs,
-                                 [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
+        std::stable_sort(pairs.begin(), pairs.end(),
+                         [](const auto& a, const auto& b) noexcept -> bool { return a.first < b.first; });
         std::vector<std::string> keys;
         std::vector<std::string> vals;
         keys.reserve(pairs.size());
@@ -2291,43 +2256,7 @@ inline auto peer_ip(int fd) -> std::string {
 } // namespace detail
 
 namespace detail {
-// NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
-inline auto has_crlf_or_nul(std::string_view s) noexcept -> bool {
-    const char* p = s.data();
-    const std::size_t n = s.size();
-    std::size_t i = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    const uint8x16_t v_cr = vdupq_n_u8('\r');
-    const uint8x16_t v_lf = vdupq_n_u8('\n');
-    const uint8x16_t v_nul = vdupq_n_u8('\0');
-    while (i + 32 <= n) {
-        const uint8x16_t a = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
-        const uint8x16_t b = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i + 16));
-        const uint8x16_t ma = vorrq_u8(vorrq_u8(vceqq_u8(a, v_cr), vceqq_u8(a, v_lf)), vceqq_u8(a, v_nul));
-        const uint8x16_t mb = vorrq_u8(vorrq_u8(vceqq_u8(b, v_cr), vceqq_u8(b, v_lf)), vceqq_u8(b, v_nul));
-        if (vmaxvq_u8(vorrq_u8(ma, mb)) != 0) {
-            return true;
-        }
-        i += 32;
-    }
-    if (i + 16 <= n) {
-        const uint8x16_t a = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
-        const uint8x16_t ma = vorrq_u8(vorrq_u8(vceqq_u8(a, v_cr), vceqq_u8(a, v_lf)), vceqq_u8(a, v_nul));
-        if (vmaxvq_u8(ma) != 0) {
-            return true;
-        }
-        i += 16;
-    }
-#endif
-    for (; i < n; ++i) {
-        const char c = p[i];
-        if (c == '\r' || c == '\n' || c == '\0') {
-            return true;
-        }
-    }
-    return false;
-}
-// NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast,cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
+auto has_crlf_or_nul(std::string_view s) noexcept -> bool;
 
 inline void append_strip_crlf(std::string& out, std::string_view s) {
     if (!has_crlf_or_nul(s)) {
@@ -2376,40 +2305,7 @@ inline auto is_header_tchar(char c) noexcept -> bool {
     return kTchar[static_cast<unsigned char>(c)] != 0;
 }
 
-inline auto is_header_tchar_all(std::string_view s) noexcept -> bool {
-    const char* p = s.data();
-    const std::size_t n = s.size();
-    std::size_t i = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-    const uint8x16_t v_a = vdupq_n_u8('a');
-    const uint8x16_t v_A = vdupq_n_u8('A');
-    const uint8x16_t v_0 = vdupq_n_u8('0');
-    const uint8x16_t v_26 = vdupq_n_u8(26);
-    const uint8x16_t v_10 = vdupq_n_u8(10);
-    const uint8x16_t v_dash = vdupq_n_u8('-');
-    const uint8x16_t v_under = vdupq_n_u8('_');
-    while (i + 16 <= n) {
-        const uint8x16_t v = vld1q_u8(reinterpret_cast<const uint8_t*>(p + i));
-        const uint8x16_t common =
-            vorrq_u8(vorrq_u8(vcltq_u8(vsubq_u8(v, v_a), v_26), vcltq_u8(vsubq_u8(v, v_A), v_26)),
-                     vorrq_u8(vcltq_u8(vsubq_u8(v, v_0), v_10), vorrq_u8(vceqq_u8(v, v_dash), vceqq_u8(v, v_under))));
-        if (vminvq_u8(common) == 0) {
-            for (std::size_t k = 0; k < 16; ++k) {
-                if (!is_header_tchar(p[i + k])) {
-                    return false;
-                }
-            }
-        }
-        i += 16;
-    }
-#endif
-    for (; i < n; ++i) {
-        if (!is_header_tchar(p[i])) {
-            return false;
-        }
-    }
-    return true;
-}
+auto is_header_tchar_all(std::string_view s) noexcept -> bool;
 
 // NOLINTEND(cppcoreguidelines-pro-bounds-avoid-unchecked-container-access,cppcoreguidelines-pro-bounds-constant-array-index)
 } // namespace detail
@@ -2623,7 +2519,7 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
         if (detail::has_crlf_or_nul(raw_val)) {
             return {};
         }
-        const std::string_view val_sv = ws::detail::trim(raw_val, " \t");
+        const std::string_view val_sv = detail::trim_sv(raw_val, " \t");
 
         // Lowercase header key in-place inside backing buffer (zero heap allocation).
         // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-pointer-arithmetic)
@@ -2737,7 +2633,7 @@ inline auto parse_request(int fd, std::string* leftover = nullptr, std::string* 
                 if (const auto semi = boundary.find(';'); semi != std::string_view::npos) {
                     boundary = boundary.substr(0, semi);
                 }
-                boundary = ws::detail::trim(boundary, " \t");
+                boundary = detail::trim_sv(boundary, " \t");
                 if (boundary.size() >= 2 && boundary.front() == '"' && boundary.back() == '"') {
                     boundary = boundary.substr(1, boundary.size() - 2);
                 }
@@ -3232,8 +3128,12 @@ inline auto run_async_handler(std::shared_ptr<const Request> req, AsyncHandler h
     }
     // Keep what middleware added on the way out, such as a CSRF cookie.
     // The handler wins where both set the same name.
-    resp.cookies.data.insert(from_pipeline.cookies.data.begin(), from_pipeline.cookies.data.end());
-    resp.headers.data.insert(from_pipeline.headers.data.begin(), from_pipeline.headers.data.end());
+    for (const auto& [k, v] : from_pipeline.cookies.data) {
+        resp.cookies.data.try_emplace(k, v);
+    }
+    for (const auto& [k, v] : from_pipeline.headers.data) {
+        resp.headers.data.try_emplace(k, v);
+    }
     co_return resp;
 }
 
@@ -3387,8 +3287,8 @@ public:
             has_param_routes_ = true;
             if (seg_idx < kMaxInlineSegs) {
                 // Pre-sort params by name (keeping last on duplicate) so find() can bulk-load flat_map directly.
-                std::ranges::stable_sort(
-                    cr.params, [](const auto& a, const auto& b) noexcept -> bool { return a.second < b.second; });
+                std::stable_sort(cr.params.begin(), cr.params.end(),
+                                 [](const auto& a, const auto& b) noexcept -> bool { return a.second < b.second; });
                 std::vector<std::pair<std::uint8_t, std::string_view>> dedup;
                 dedup.reserve(cr.params.size());
                 for (std::size_t k = 0; k < cr.params.size(); ++k) {
@@ -3409,11 +3309,11 @@ public:
         };
         for (auto& bucket : by_depth_) {
             if (bucket.size() > 1) {
-                std::ranges::stable_sort(bucket, by_specificity);
+                std::stable_sort(bucket.begin(), bucket.end(), by_specificity);
             }
         }
         if (overflow_routes_.size() > 1) {
-            std::ranges::stable_sort(overflow_routes_, by_specificity);
+            std::stable_sort(overflow_routes_.begin(), overflow_routes_.end(), by_specificity);
         }
         for (std::size_t depth = 0; depth < by_depth_.size(); ++depth) {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
@@ -3861,780 +3761,24 @@ inline auto find_route(const std::vector<Route>& all_routes, std::string_view pa
 }
 
 namespace detail {
-// A listening socket, or the reason there isn't one. Empty address → every interface.
-inline auto open_listener(const std::string& address, int port) -> std::expected<int, std::string> {
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    addr.sin_addr.s_addr = INADDR_ANY;
-    if (!address.empty() && inet_pton(AF_INET, address.c_str(), &addr.sin_addr) != 1) {
-        return std::unexpected(std::format("not an IPv4 address: {}", address));
-    }
-    const int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return std::unexpected("socket failed");
-    }
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-    (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-    int opt = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    if (bind(fd, c_api::sockaddr_of(addr), sizeof(addr)) < 0 || ::listen(fd, SOMAXCONN) < 0) {
-        const std::string reason = std::strerror(errno);
-        close(fd);
-        return std::unexpected(std::format("can't listen on {}:{}: {}", address.empty() ? "*" : address, port, reason));
-    }
-    return fd;
-}
-
-// Runs route guards and global middleware. A response means do not take over the socket.
-inline auto sse_gate(const Request& req, const std::vector<Middleware>& guards, std::string* out_user = nullptr)
-    -> std::optional<Response> {
-    bool reached = false;
-    const auto sentinel = [&reached, out_user](const Request&) -> Response {
-        reached = true;
-        if (out_user != nullptr) {
-            *out_user = Context::current().user;
-        }
-        return {};
-    };
-    Response refused = dispatch(req, sentinel, guards);
-    if (reached) {
-        return std::nullopt;
-    }
-    return refused;
-}
-inline constexpr int k_max_sse_connections = 256;
-
-// Counts open SSE connections process-wide; holds one slot for its lifetime.
-class SseSlot {
-public:
-    [[nodiscard]] static auto acquire() -> std::optional<SseSlot> {
-        auto& live = counter();
-        if (live.fetch_add(1) >= k_max_sse_connections) {
-            live.fetch_sub(1);
-            return std::nullopt;
-        }
-        return SseSlot{};
-    }
-    SseSlot(SseSlot&& other) noexcept : owns_(std::exchange(other.owns_, false)) {}
-    auto operator=(SseSlot&&) -> SseSlot& = delete;
-    SseSlot(const SseSlot&) = delete;
-    auto operator=(const SseSlot&) -> SseSlot& = delete;
-    ~SseSlot() {
-        if (owns_) {
-            counter().fetch_sub(1);
-        }
-    }
-
-private:
-    SseSlot() = default;
-    static auto counter() -> std::atomic<int>& {
-        static std::atomic<int> live{0};
-        return live;
-    }
-    bool owns_ = true;
-};
-} // namespace detail
-
-inline auto ascii_lower(std::string_view s) -> std::string {
-    std::string out(s);
-    std::ranges::transform(out, out.begin(),
-                           [](unsigned char c) -> char { return static_cast<char>(std::tolower(c)); });
-    return out;
-}
-
-// RFC 6455 §4.2.1: Connection is a token list that must include "upgrade".
-inline auto is_ws_upgrade(const Request& req) -> bool {
-    if (req.method != Method::GET || !detail::ascii_iequals(req.headers.get_view("upgrade"), "websocket")) {
-        return false;
-    }
-    const std::string_view connection = req.headers.get_view("connection");
-    const bool has_upgrade_token = std::ranges::any_of(connection | std::views::split(','), [](auto token) -> bool {
-        return detail::ascii_iequals(ws::detail::trim(std::string_view(token), " \t"), "upgrade");
-    });
-    return has_upgrade_token && ws::valid_key(req.headers.get_view("sec-websocket-key"));
-}
-
-// Browsers send Origin on WebSocket upgrades; a cross-site page must not open one with the user's cookies.
-// Origin's host must equal Host. Scheme and case are ignored: hosts are case-insensitive and TLS is terminated
-// upstream. Proxies must preserve Host. Requests without Origin (devices, CLIs) pass; auth is the route's guard.
-inline auto ws_origin_allowed(const Request& req) -> bool {
-    const std::string_view origin = req.headers.get_view("origin");
-    if (origin.empty()) {
-        return true;
-    }
-    const auto scheme_end = origin.find("://");
-    if (scheme_end == std::string_view::npos) {
-        return false;
-    }
-    const std::string_view origin_host = origin.substr(scheme_end + 3);
-    const std::string_view host = req.headers.get_view("host");
-    return !host.empty() && detail::ascii_iequals(origin_host, host);
-}
-
-namespace detail {
-
-inline auto token_list_contains_ci(std::string_view header_val, std::string_view want_lower) noexcept -> bool {
-    std::size_t pos = 0;
-    while (pos <= header_val.size()) {
-        const std::size_t comma = header_val.find(',', pos);
-        const std::string_view raw_tok =
-            (comma == std::string_view::npos) ? header_val.substr(pos) : header_val.substr(pos, comma - pos);
-        const std::string_view tok = ws::detail::trim(raw_tok, " \t");
-        if (tok.size() == want_lower.size() && std::ranges::equal(tok, want_lower, [](char a, char b) -> bool {
-                return std::tolower(static_cast<unsigned char>(a)) == static_cast<unsigned char>(b);
-            })) {
-            return true;
-        }
-        if (comma == std::string_view::npos) {
-            break;
-        }
-        pos = comma + 1;
-    }
-    return false;
-}
-
-inline auto request_wants_keep_alive(const Request& req) noexcept -> bool {
-    if (req.method != Method::POST && req.method != Method::PUT && req.method != Method::PATCH &&
-        req.method != Method::DEL) {
-        if (const auto cl = req.headers.find_view("content-length"); cl && *cl != "0") {
-            return false;
-        }
-    }
-    const std::string_view conn = req.headers.get_view("connection");
-    if (req.http_version == "HTTP/1.1") {
-        return !token_list_contains_ci(conn, "close");
-    }
-    if (req.http_version == "HTTP/1.0") {
-        return token_list_contains_ci(conn, "keep-alive");
-    }
-    return false;
-}
-
-inline auto response_forces_close(const Response& resp) noexcept -> bool {
-    const auto is_conn = [](std::string_view k) noexcept -> bool {
-        return k.size() == 10 && std::ranges::equal(k, std::string_view("connection"), [](char a, char b) -> bool {
-                   return std::tolower(static_cast<unsigned char>(a)) == b;
-               });
-    };
-    for (const auto& [k, v] : resp.headers.data) {
-        if (is_conn(k) && token_list_contains_ci(v, "close")) {
-            return true;
-        }
-    }
-    for (std::size_t i = 0; i < resp.headers.few_count; ++i) {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-bounds-constant-array-index)
-        if (is_conn(resp.headers.few[i].first) && token_list_contains_ci(resp.headers.few[i].second, "close")) {
-            return true;
-        }
-    }
-    for (const auto& [k, v] : resp.headers.views) {
-        if (is_conn(k) && token_list_contains_ci(v, "close")) {
-            return true;
-        }
-    }
-    return false;
-}
-
-// Handles a single HTTP request on `client_fd`. Returns true iff the socket remains owned by the caller
-// and keep-alive should continue for a subsequent request; otherwise `client_fd` has been closed (or
-// transferred to an async/SSE/WebSocket worker).
-inline auto handle_client_request(int client_fd, const std::vector<Route>& all_routes, const std::string* pre_peer_ip,
-                                  std::string& io_buf, bool allow_keep_alive) -> bool {
-    Context::current().reset();
-    std::string leftover;
-    Request req;
-    try {
-        req = parse_request(client_fd, &leftover, &io_buf);
-    } catch (const std::exception& e) {
-        revet::detail::report("Error parsing request", e.what());
-        send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
-        close(client_fd);
-        return false;
-    } catch (...) {
-        revet::detail::report("Error parsing request: unknown exception");
-        send_response(client_fd, Response{.body = "500 Internal Server Error", .status = status::internal_error});
-        close(client_fd);
-        return false;
-    }
-    if (req.path.path.empty()) {
-        close(client_fd);
-        return false;
-    }
-    req.peer_ip = (pre_peer_ip != nullptr) ? *pre_peer_ip : detail::peer_ip(client_fd);
-
-    if (req.body_too_large) {
-        const Response resp = detail::error_response(req, status::payload_too_large);
-        send_response(client_fd, resp);
-        close(client_fd);
-        return false;
-    }
-
-    if (req.method == Method::UNKNOWN) {
-        const Response resp = detail::error_response(req, status::not_implemented);
-        send_response(client_fd, resp);
-        close(client_fd);
-        return false;
-    }
-
-    const bool want_ka = allow_keep_alive && request_wants_keep_alive(req);
-    // While the path is still the one received, its parameters point into the request's own buffer,
-    // which every copy of the Request shares; a path a middleware rewrote has its parameters copied.
-    const bool as_received = !req.raw_path_.empty() && req.raw_path_ == std::string_view(req.path.path);
-    const Route* it = as_received ? detail::find_route_with(all_routes, req.raw_path_, req.params,
-                                                            detail::RouteIndex::Params::borrowed)
-                                  : find_route(all_routes, req.path.path, req.params);
-
-    if (it == nullptr) {
-        Response resp = detail::error_response(req, status::not_found);
-        const bool is_head = (req.method == Method::HEAD);
-        const bool keep = want_ka && !response_forces_close(resp);
-        detail::maybe_compress(req, resp, is_head);
-        if (!send_response(client_fd, resp, is_head, keep) || !keep) {
-            close(client_fd);
-            return false;
-        }
-        io_buf = std::move(leftover);
-        return true;
-    }
-
-    // WebSocket is checked first: a route may declare both, and an upgrade must not reach SSE.
-    // Guards and global middleware run before the 101, so a refused upgrade stays HTTP.
-    if (it->ws && is_ws_upgrade(req)) {
-        // RFC 6455 §4.1 requires HTTP/1.1 and Host. Content-Length on an upgrade is a pipelined request.
-        if (req.http_version != "HTTP/1.1" || req.headers.get_view("host").empty() ||
-            req.headers.has("content-length")) {
-            send_response(client_fd, Response{.body = "Bad Request", .status = status::bad_request});
-            close(client_fd);
-            return false;
-        }
-        if (!ws_origin_allowed(req)) {
-            send_response(client_fd, Response{.body = "Forbidden", .status = status::forbidden});
-            close(client_fd);
-            return false;
-        }
-        if (req.headers.get_view("sec-websocket-version") != "13") {
-            Response resp = to_response(std::string("Unsupported WebSocket version"));
-            resp.status = Status{.code = 426, .text = "Upgrade Required"};
-            resp.headers.data["Sec-WebSocket-Version"] = "13";
-            send_response(client_fd, resp);
-            close(client_fd);
-            return false;
-        }
-        // Cap is checked before any thread or guard work, so floods can't exhaust threads.
-        auto slot = ws::Slot::acquire();
-        if (!slot) {
-            send_response(client_fd,
-                          Response{.body = "Too many WebSocket connections", .status = status::service_unavailable});
-            close(client_fd);
-            return false;
-        }
-        try {
-            const bool spawned = revet::background::spawn([client_fd, slot = std::move(*slot),
-                                                           leftover = std::move(leftover), ws_fn = it->ws,
-                                                           guards = it->guards,
-                                                           req](const std::stop_token& stop) mutable -> void {
-                // Declared before on_stop so on_stop is always destroyed before ~Conn() closes client_fd.
-                std::shared_ptr<ws::Conn> conn;
-                auto shutdown_fd = [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); };
-                // At shutdown, unblock reads and writes so the handler returns and the thread can be joined.
-                std::optional<std::stop_callback<decltype(shutdown_fd)>> on_stop(std::in_place, stop, shutdown_fd);
-                std::optional<Response> refused;
-                std::string scoped_user;
-                try {
-                    refused = detail::sse_gate(req, guards, &scoped_user);
-                } catch (const std::exception& e) {
-                    revet::detail::report("WebSocket middleware error", e.what());
-                    refused = to_response(std::string("500 Internal Server Error"));
-                    refused->status = status::internal_error;
-                } catch (...) {
-                    revet::detail::report("WebSocket middleware error: unknown exception");
-                    refused = to_response(std::string("500 Internal Server Error"));
-                    refused->status = status::internal_error;
-                }
-                if (refused) {
-                    send_response(client_fd, *refused);
-                    on_stop.reset();
-                    close(client_fd);
-                    return;
-                }
-                Context::current().user = std::move(scoped_user);
-                // Conn owns fd from here: it closes when the last reference drops.
-                conn = ws::Conn::make(client_fd, std::move(slot));
-                conn->prime(std::move(leftover));
-                const auto deflate = ws::negotiate_deflate(req.headers.get("sec-websocket-extensions"));
-                const std::string extensions =
-                    deflate.enabled ? std::format("Sec-WebSocket-Extensions: {}\r\n", deflate.response) : "";
-                const std::string handshake =
-                    std::format("HTTP/1.1 101 Switching Protocols\r\n"
-                                "Upgrade: websocket\r\n"
-                                "Connection: Upgrade\r\n"
-                                "Sec-WebSocket-Accept: {}\r\n"
-                                "{}"
-                                "\r\n",
-                                ws::accept_key(req.headers.get("sec-websocket-key")), extensions);
-                size_t sent = 0;
-                while (sent < handshake.size()) {
-                    const ssize_t n =
-                        ::send(client_fd, std::string_view(handshake).substr(sent).data(), handshake.size() - sent, 0);
-                    if (n < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    if (n <= 0) {
-                        return;
-                    }
-                    sent += static_cast<size_t>(n);
-                }
-                try {
-                    conn->set_deflate(deflate);
-                    ws_fn(req, *conn);
-                } catch (const std::exception& e) {
-                    revet::detail::report("WebSocket handler error", e.what());
-                } catch (...) {
-                    revet::detail::report("WebSocket handler error: unknown exception");
-                }
-                conn->close();
-            });
-            if (!spawned) {
-                close(client_fd);
-            }
-        } catch (const std::exception& e) {
-            revet::detail::report("WebSocket thread", e.what());
-            close(client_fd);
-        } catch (...) {
-            revet::detail::report("WebSocket thread: unknown exception");
-            close(client_fd);
-        }
-        return false;
-    }
-
-    // SSE — its own thread, so the pool isn't held for the connection's duration
-    if (req.method == Method::GET && it->sse) {
-        auto slot = detail::SseSlot::acquire();
-        if (!slot) {
-            send_response(client_fd,
-                          Response{.body = "Too many SSE connections", .status = status::service_unavailable});
-            close(client_fd);
-            return false;
-        }
-        try {
-            const bool spawned = revet::background::spawn([client_fd, slot = std::move(*slot), sse_fn = it->sse,
-                                                           guards = it->guards, req](const std::stop_token& stop) -> void {
-                (void)slot;
-                // Close fd on exit AFTER on_stop is destroyed (avoids FD-reuse race).
-                struct FdCloser {
-                    int fd;
-                    explicit FdCloser(int f) noexcept : fd(f) {}
-                    FdCloser(const FdCloser&) = delete;
-                    auto operator=(const FdCloser&) -> FdCloser& = delete;
-                    FdCloser(FdCloser&&) = delete;
-                    auto operator=(FdCloser&&) -> FdCloser& = delete;
-                    ~FdCloser() {
-                        close(fd);
-                    }
-                };
-                const FdCloser closer{client_fd};
-                // At shutdown, unblock writes so the handler returns and the thread can be joined.
-                const std::stop_callback on_stop(stop, [client_fd] -> void { ::shutdown(client_fd, SHUT_RDWR); });
-                std::optional<Response> refused;
-                std::string scoped_user;
-                try {
-                    refused = detail::sse_gate(req, guards, &scoped_user);
-                } catch (const std::exception& e) {
-                    revet::detail::report("SSE middleware error", e.what());
-                    refused = to_response(std::string("500 Internal Server Error"));
-                    refused->status = status::internal_error;
-                } catch (...) {
-                    revet::detail::report("SSE middleware error: unknown exception");
-                    refused = to_response(std::string("500 Internal Server Error"));
-                    refused->status = status::internal_error;
-                }
-                if (refused) {
-                    send_response(client_fd, *refused);
-                } else {
-                    Context::current().user = std::move(scoped_user);
-                    const std::string_view sse_head = "HTTP/1.1 200 OK\r\n"
-                                                      "Content-Type: text/event-stream\r\n"
-                                                      "Cache-Control: no-cache\r\n"
-                                                      "Connection: keep-alive\r\n"
-                                                      "X-Accel-Buffering: no\r\n"
-                                                      "\r\n";
-                    send_all(client_fd, sse_head);
-                    SSEWriter writer{.fd = client_fd};
-                    try {
-                        sse_fn(req, writer);
-                    } catch (const std::exception& e) {
-                        revet::detail::report("SSE handler error", e.what());
-                    } catch (...) {
-                        revet::detail::report("SSE handler error: unknown exception");
-                    }
-                }
-            });
-            if (!spawned) {
-                close(client_fd);
-            }
-        } catch (const std::exception& e) {
-            revet::detail::report("SSE thread", e.what());
-            close(client_fd);
-        } catch (...) {
-            revet::detail::report("SSE thread: unknown exception");
-            close(client_fd);
-        }
-        return false;
-    }
-
-    const bool is_head = (req.method == Method::HEAD);
-
-    // Async handlers — pool thread is freed immediately after start()
-    const AsyncHandler* async_h = nullptr;
-    if ((req.method == Method::GET || is_head) && it->async_get) {
-        async_h = &it->async_get;
-    } else if (req.method == Method::POST && it->async_post) {
-        async_h = &it->async_post;
-    } else if (req.method == Method::PUT && it->async_put) {
-        async_h = &it->async_put;
-    } else if (req.method == Method::DEL && it->async_del) {
-        async_h = &it->async_del;
-    } else if (req.method == Method::PATCH && it->async_patch) {
-        async_h = &it->async_patch;
-    }
-
-    if (async_h != nullptr) {
-        const auto req_ptr = std::make_shared<const Request>(std::move(req));
-        dispatch_async(req_ptr, *async_h, it->guards, [client_fd, req_ptr, is_head](Response resp) -> void {
-            detail::maybe_compress(*req_ptr, resp, is_head);
-            send_response(client_fd, resp, is_head, false);
-            close(client_fd);
-        });
-        return false;
-    }
-
-    // Sync handlers
-    Response resp;
-    try {
-        if ((req.method == Method::GET || is_head) && it->get) {
-            resp = dispatch(req, it->get, it->guards);
-        } else if (req.method == Method::POST && it->post) {
-            resp = dispatch(req, it->post, it->guards);
-        } else if (req.method == Method::PUT && it->put) {
-            resp = dispatch(req, it->put, it->guards);
-        } else if (req.method == Method::DEL && it->del) {
-            resp = dispatch(req, it->del, it->guards);
-        } else if (req.method == Method::PATCH && it->patch) {
-            resp = dispatch(req, it->patch, it->guards);
-        } else {
-            resp = detail::error_response(req, status::method_not_allowed);
-        }
-    } catch (const std::exception& e) {
-        revet::detail::report("Error handling request", e.what());
-        resp = detail::error_response(req, status::internal_error);
-    } catch (...) {
-        revet::detail::report("Error handling request: unknown exception");
-        resp = detail::error_response(req, status::internal_error);
-    }
-    const bool keep = want_ka && !response_forces_close(resp);
-    detail::maybe_compress(req, resp, is_head);
-    if (!send_response(client_fd, resp, is_head, keep) || !keep) {
-        close(client_fd);
-        return false;
-    }
-    io_buf = std::move(leftover);
-    return true;
-}
-
-struct ParkedConn {
-    int fd = -1;
-    std::string peer;
-    int req_num = 1;
-    std::chrono::steady_clock::time_point deadline{};
-};
-
-// Evented kqueue (macOS/BSD) / epoll (Linux) reactor for listeners and idle keep-alive sockets.
-// Idle connections never pin worker threads; workers are only dispatched when bytes are ready.
-class KeepAliveReactor {
-public:
+auto open_listener(const std::string& address, int port) -> std::expected<int, std::string>;
+auto sse_gate(const Request& req, const std::vector<Middleware>& guards, std::string* out_user = nullptr)
+    -> std::optional<Response>;
+struct KeepAliveReactor {
     static constexpr int kMaxKeepAliveReqs = kKeepAliveMaxRequests;
     static constexpr int kIdleTimeoutSec = kKeepAliveIdleSec;
-    static constexpr std::size_t kMaxParkedConns = 4096;
-
-    KeepAliveReactor() : ev_fd_(reactor_create()) {}
-
-    ~KeepAliveReactor() {
-        if (ev_fd_ >= 0) {
-            ::close(ev_fd_);
-        }
-        const std::scoped_lock lk(mu_);
-        for (const auto& [fd, _] : parked_) {
-            ::close(fd);
-        }
-        parked_.clear();
-    }
-
-    KeepAliveReactor(const KeepAliveReactor&) = delete;
-    auto operator=(const KeepAliveReactor&) -> KeepAliveReactor& = delete;
-    KeepAliveReactor(KeepAliveReactor&&) = delete;
-    auto operator=(KeepAliveReactor&&) -> KeepAliveReactor& = delete;
-
-    [[nodiscard]] auto valid() const noexcept -> bool {
-        return ev_fd_ >= 0;
-    }
-
-    auto add_listener(int fd) const noexcept -> bool {
-        return reactor_add_listener(ev_fd_, fd);
-    }
-
-    // Thread-safe: called from worker threads after finishing a keep-alive request.
-    void park(ParkedConn conn) {
-        const int fd = conn.fd;
-        bool should_close = false;
-        {
-            const std::scoped_lock lk(mu_);
-            if (parked_.size() >= kMaxParkedConns && !parked_.contains(fd)) {
-                should_close = true;
-            } else {
-                parked_.insert_or_assign(fd, std::move(conn));
-                if (!reactor_arm_oneshot(ev_fd_, fd)) {
-                    parked_.erase(fd);
-                    should_close = true;
-                }
-            }
-        }
-        if (should_close) {
-            ::close(fd);
-        }
-    }
-
-    auto take(int fd) -> std::optional<ParkedConn> {
-        const std::scoped_lock lk(mu_);
-        const auto it = parked_.find(fd);
-        if (it == parked_.end()) {
-            return std::nullopt;
-        }
-        ParkedConn out = std::move(it->second);
-        parked_.erase(it);
-        return out;
-    }
-
-    void sweep_expired(std::chrono::steady_clock::time_point now) {
-        std::vector<int> expired;
-        {
-            const std::scoped_lock lk(mu_);
-            for (auto it = parked_.begin(); it != parked_.end();) {
-                if (it->second.deadline <= now) {
-                    expired.push_back(it->first);
-                    it = parked_.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        for (const int fd : expired) {
-            ::close(fd); // closing removes fd from kqueue/epoll automatically
-        }
-    }
-
-    [[nodiscard]] auto fd() const noexcept -> int {
-        return ev_fd_;
-    }
-
-private:
-    int ev_fd_ = -1;
-    std::mutex mu_;
-    std::unordered_map<int, ParkedConn> parked_;
 };
-
-inline void serve_client_reactor(ParkedConn conn, const std::vector<Route>& all_routes, KeepAliveReactor& reactor) {
-    std::string io_buf;
-    while (conn.req_num <= KeepAliveReactor::kMaxKeepAliveReqs) {
-        const bool allow_ka = (conn.req_num < KeepAliveReactor::kMaxKeepAliveReqs);
-        if (!handle_client_request(conn.fd, all_routes, &conn.peer, io_buf, allow_ka)) {
-            return;
-        }
-        ++conn.req_num;
-        if (!io_buf.empty()) {
-            continue;
-        }
-        conn.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(KeepAliveReactor::kIdleTimeoutSec);
-        reactor.park(std::move(conn));
-        return;
-    }
-    ::close(conn.fd);
-}
-
+auto handle_client_request(int client_fd, const std::vector<Route>& all_routes, const std::string* pre_peer_ip,
+                           std::string& io_buf, bool allow_keep_alive) -> bool;
 } // namespace detail
 
-// One accepted connection (single-request mode; tests call this with a socketpair).
-inline void on_client(int client_fd, const std::vector<Route>& all_routes) {
-    std::string io_buf;
-    (void)detail::handle_client_request(client_fd, all_routes, nullptr, io_buf, false);
-}
+auto ascii_lower(std::string_view s) -> std::string;
+auto is_ws_upgrade(const Request& req) -> bool;
+auto ws_origin_allowed(const Request& req) -> bool;
+void on_client(int client_fd, const std::vector<Route>& all_routes);
+void listen(const std::vector<Route>& all_routes);
 
-inline void listen(const std::vector<Route>& all_routes) {
-    // A client that disconnects mid-response (closing a tab on an SSE stream,
-    // say) would otherwise kill the server with SIGPIPE on its next write;
-    // with it ignored, send() just returns EPIPE.
-    (void)std::signal(SIGPIPE, SIG_IGN);
 
-    const auto& cfg = detail::server_config();
-    // Found now rather than on the first login.
-    if (crypto::key_required() && std::getenv("REVET_COOKIE_KEY") == nullptr) {
-        throw StartupError("REVET_COOKIE_KEY is not set, and REVET_REQUIRE_COOKIE_KEY=1 forbids the hostname fallback",
-                           1);
-    }
-    crypto::freeze_key();
-    const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
-    const int rthreads = cfg.request_threads > 0 ? cfg.request_threads : static_cast<int>(hw);
-    const int ithreads = cfg.io_threads > 0 ? cfg.io_threads : 4 * static_cast<int>(hw);
-
-    {
-        const std::scoped_lock lk(detail::pool_mutex());
-        detail::request_pool() = std::make_unique<WorkerPool>(rthreads);
-        detail::io_pool() = std::make_unique<WorkerPool>(ithreads);
-    }
-
-    detail::check_routes(all_routes);
-
-    // Index the routes once before accepting traffic, and pin them for as long as this call serves.
-    // The table must not change from here on: lookups no longer check it against its index.
-    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): never freed, see RoutePin
-    detail::route_pin().store(
-        new detail::RoutePin{.routes = &all_routes, .index = detail::shared_route_index(all_routes)},
-        std::memory_order_release);
-    struct Unpin {
-        Unpin() = default;
-        Unpin(const Unpin&) = delete;
-        auto operator=(const Unpin&) -> Unpin& = delete;
-        Unpin(Unpin&&) = delete;
-        auto operator=(Unpin&&) -> Unpin& = delete;
-        ~Unpin() {
-            detail::route_pin().store(nullptr, std::memory_order_release);
-        }
-    } const unpin;
-
-    auto listen_on = [&](const std::string& address) -> pollfd {
-        const auto fd = detail::open_listener(address, cfg.port);
-        if (!fd) {
-            throw StartupError(fd.error(), 1);
-        }
-        return {.fd = *fd, .events = POLLIN, .revents = 0};
-    };
-    const auto binds = cfg.binds.empty() ? std::vector<std::string>{""} : cfg.binds;
-    const auto listeners = binds | std::views::transform(listen_on) | std::ranges::to<std::vector<pollfd>>();
-
-    std::println("Server running on port {} at {} "
-                 "(request-threads={}, io-threads={})",
-                 cfg.port, cfg.binds.empty() ? std::string("every interface") : std::format("{}", cfg.binds), rthreads,
-                 ithreads);
-
-    detail::KeepAliveReactor reactor;
-    if (!reactor.valid()) {
-        throw StartupError(std::format("cannot create the event queue (kqueue/epoll): {}", std::strerror(errno)), 1);
-    }
-    std::vector<int> listener_fds;
-    listener_fds.reserve(listeners.size());
-    for (const auto& l : listeners) {
-        (void)reactor.add_listener(l.fd);
-        listener_fds.push_back(l.fd);
-    }
-    const auto is_listener = [&listener_fds](int fd) noexcept -> bool {
-        return std::ranges::contains(listener_fds, fd);
-    };
-    // Drains the listener's backlog (it is non-blocking), parks each new connection, then re-arms it.
-    const auto accept_all = [&](int lfd) -> void {
-        while (true) {
-            sockaddr_storage peer_ss{};
-            socklen_t peer_len = sizeof(peer_ss);
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-            const int client_fd = accept(lfd, reinterpret_cast<sockaddr*>(&peer_ss), &peer_len);
-            if (client_fd < 0) {
-                if (errno == EINTR || errno == ECONNABORTED) {
-                    continue;
-                }
-                if (errno == EMFILE || errno == ENFILE) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                }
-                break; // EAGAIN: backlog empty
-            }
-            // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-            (void)::fcntl(client_fd, F_SETFD, FD_CLOEXEC);
-            // BSD/macOS accept() inherits O_NONBLOCK from the listener; request I/O is blocking.
-            // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
-            if (const int fl = ::fcntl(client_fd, F_GETFL, 0); fl >= 0 && (fl & O_NONBLOCK) != 0) {
-                (void)::fcntl(client_fd, F_SETFL, fl & ~O_NONBLOCK);
-            }
-            // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
-            const int nodelay = 1;
-            (void)setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-            const int timeout_sec = config::socket_timeout_sec();
-            if (timeout_sec > 0) {
-                timeval tv{.tv_sec = timeout_sec, .tv_usec = 0};
-                setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-                setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-            }
-            const int init_timeout = timeout_sec > 0 ? timeout_sec : detail::KeepAliveReactor::kIdleTimeoutSec;
-            reactor.park(detail::ParkedConn{
-                .fd = client_fd,
-                .peer = detail::format_sockaddr(peer_ss),
-                .req_num = 1,
-                .deadline = std::chrono::steady_clock::now() + std::chrono::seconds(init_timeout),
-            });
-        }
-        (void)detail::reactor_rearm_listener(reactor.fd(), lfd);
-    };
-
-    // Leader/followers: one request thread (the leader) waits on the queue; when a socket becomes
-    // readable it hands leadership to the next thread and serves that connection itself. The
-    // request is handled by the thread the kernel woke, with no reactor-thread -> pool handoff
-    // (mutex + condvar wakeup) on its path. Only the leader waits because kqueue wakes every
-    // thread blocked in kevent() on the same queue. One-shot registrations guarantee a
-    // connection is served by one thread at a time.
-    std::mutex leader_mu;
-    const auto event_loop = [&] -> void {
-        std::array<detail::ReactorEvent, 1> events{};
-        while (true) {
-            {
-                const std::scoped_lock leader(leader_mu);
-                while (detail::reactor_wait(reactor.fd(), events.data(), events.size(), 1000) <= 0) {
-                }
-            } // next follower becomes leader while this thread serves
-            const auto& ev = events.front();
-            if (is_listener(ev.fd)) {
-                accept_all(ev.fd);
-                continue;
-            }
-            auto conn = reactor.take(ev.fd);
-            if (!conn) {
-                continue;
-            }
-            if (ev.peer_closed_empty) {
-                ::close(conn->fd);
-                continue;
-            }
-            try {
-                detail::serve_client_reactor(std::move(*conn), all_routes, reactor);
-            } catch (const std::exception& e) {
-                revet::detail::report("connection error", e.what());
-            } catch (...) {
-                revet::detail::report("connection error: unknown exception");
-            }
-        }
-    };
-    for (const int lfd : listener_fds) {
-        // NOLINTBEGIN(cppcoreguidelines-pro-type-vararg,*-signed-bitwise): POSIX fcntl and its int flags
-        if (const int fl = ::fcntl(lfd, F_GETFL, 0); fl >= 0) {
-            (void)::fcntl(lfd, F_SETFL, fl | O_NONBLOCK);
-        }
-        // NOLINTEND(cppcoreguidelines-pro-type-vararg,*-signed-bitwise)
-    }
-    for (int i = 0; i < rthreads; ++i) {
-        detail::request_pool()->submit(event_loop);
-    }
-    // This thread only expires idle keep-alive connections.
-    while (true) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        reactor.sweep_expired(std::chrono::steady_clock::now());
-    }
-}
 
 } // namespace web
 
