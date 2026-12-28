@@ -1016,6 +1016,175 @@ private:
     std::size_t bytes_ = 0;
 };
 
+} // namespace detail
+
+// Bounded cache of rendered dynamic responses (raw + pre-gzipped + weak ETag), keyed by
+// (key, stamp). On a hit, returns a zero-copy Response backed by CachedFile (or 304 Not Modified
+// when If-None-Match matches) with zero re-render and zero re-gzip.
+class PageCache {
+public:
+    static constexpr std::size_t k_default_max_bytes = 8UL * 1024UL * 1024UL;
+
+    explicit PageCache(std::size_t max_bytes = k_default_max_bytes) noexcept : max_bytes_(max_bytes) {}
+
+    template<typename Fn>
+    [[nodiscard]] auto get_or_render(const Request& req, std::string_view key, std::uint64_t stamp,
+                                     std::string_view content_type, Fn&& render) -> Response {
+        const std::string_view inm = req.headers.get_view("if-none-match");
+        if (auto hit = find(key, stamp)) {
+            return make_response(std::move(hit->file), hit->etag, content_type, inm);
+        }
+        std::string raw = std::forward<Fn>(render)();
+        std::string etag = compute_etag(raw);
+        if (auto stored = store(key, stamp, raw, etag)) {
+            return make_response(std::move(stored), etag, content_type, inm);
+        }
+        if (!inm.empty() && (inm == etag || inm == "*")) {
+            Response r;
+            r.status = status::not_modified;
+            r.content_type = std::string(content_type);
+            r.headers["ETag"] = std::move(etag);
+            return r;
+        }
+        Response r;
+        r.body = std::move(raw);
+        r.content_type = std::string(content_type);
+        r.headers["ETag"] = std::move(etag);
+        return r;
+    }
+
+    void clear() {
+        const std::unique_lock lk(mu_);
+        entries_.clear();
+        bytes_ = 0;
+    }
+
+    [[nodiscard]] auto bytes() const noexcept -> std::size_t {
+        const std::shared_lock lk(mu_);
+        return bytes_;
+    }
+
+    [[nodiscard]] auto entries() const noexcept -> std::size_t {
+        const std::shared_lock lk(mu_);
+        return entries_.size();
+    }
+
+private:
+    struct CachedPage {
+        std::uint64_t stamp = 0;
+        std::string etag;
+        std::shared_ptr<const detail::CachedFile> file;
+    };
+    struct Slot {
+        Slot(std::shared_ptr<const CachedPage> p, std::uint64_t now) noexcept : page(std::move(p)), used(now) {}
+        std::shared_ptr<const CachedPage> page;
+        std::atomic<std::uint64_t> used;
+    };
+    struct StringHash {
+        using is_transparent = void;
+        auto operator()(std::string_view sv) const noexcept -> std::size_t {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    using Map = std::unordered_map<std::string, Slot, StringHash, std::equal_to<>>;
+
+    static auto cost_of(const CachedPage& p) noexcept -> std::size_t {
+        return p.file ? (p.file->raw.size() + p.file->gzipped.size()) : 0;
+    }
+
+    static auto compute_etag(std::string_view body) -> std::string {
+        std::uint64_t h = 14695981039346656037ULL;
+        for (const unsigned char c : body) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return std::format("W/\"{:x}-{:x}\"", body.size(), h);
+    }
+
+    static auto make_response(std::shared_ptr<const detail::CachedFile> file, std::string_view etag,
+                              std::string_view content_type, std::string_view inm) -> Response {
+        Response r;
+        r.content_type = std::string(content_type);
+        r.headers["ETag"] = std::string(etag);
+        if (!inm.empty() && (inm == etag || inm == "*")) {
+            r.status = status::not_modified;
+            return r;
+        }
+        r.cached_file = std::move(file);
+        return r;
+    }
+
+    [[nodiscard]] auto find(std::string_view key, std::uint64_t stamp) -> std::shared_ptr<const CachedPage> {
+        if (max_bytes_ == 0) {
+            return nullptr;
+        }
+        const std::shared_lock lk(mu_);
+        const auto it = entries_.find(key);
+        if (it == entries_.end() || it->second.page->stamp != stamp) {
+            return nullptr;
+        }
+        it->second.used.store(clock_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return it->second.page;
+    }
+
+    [[nodiscard]] auto store(std::string_view key, std::uint64_t stamp, std::string& raw, const std::string& etag)
+        -> std::shared_ptr<const detail::CachedFile> {
+        if (max_bytes_ == 0 || raw.size() > max_bytes_) {
+            return nullptr;
+        }
+        std::string gzipped;
+        if (raw.size() >= detail::FileCache::k_min_file) {
+            if (auto gz = detail::gzip_compress(raw); gz && gz->size() < raw.size()) {
+                gzipped = std::move(*gz);
+            }
+        }
+        const std::size_t cost = raw.size() + gzipped.size();
+        if (cost > max_bytes_) {
+            return nullptr;
+        }
+        auto file = std::make_shared<detail::CachedFile>();
+        file->size = raw.size();
+        file->raw = std::move(raw);
+        file->gzipped = std::move(gzipped);
+        auto page = std::make_shared<CachedPage>();
+        page->stamp = stamp;
+        page->etag = etag;
+        page->file = file;
+
+        const std::unique_lock lk(mu_);
+        if (const auto it = entries_.find(key); it != entries_.end()) {
+            bytes_ -= cost_of(*it->second.page);
+            entries_.erase(it);
+        }
+        if (bytes_ + cost > max_bytes_) {
+            std::vector<std::pair<std::uint64_t, Map::iterator>> by_age;
+            by_age.reserve(entries_.size());
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                by_age.emplace_back(it->second.used.load(std::memory_order_relaxed), it);
+            }
+            std::ranges::sort(by_age, {}, [](const auto& e) noexcept -> std::uint64_t { return e.first; });
+            for (const auto& [used, it] : by_age) {
+                if (bytes_ + cost <= max_bytes_) {
+                    break;
+                }
+                bytes_ -= cost_of(*it->second.page);
+                entries_.erase(it);
+            }
+        }
+        bytes_ += cost;
+        entries_.try_emplace(std::string(key), std::move(page), clock_.fetch_add(2, std::memory_order_relaxed) + 1);
+        return file;
+    }
+
+    std::size_t max_bytes_;
+    mutable std::shared_mutex mu_;
+    Map entries_;
+    std::atomic<std::uint64_t> clock_{0};
+    std::size_t bytes_ = 0;
+};
+
+namespace detail {
+
 inline auto read_file(const std::filesystem::path& full_path, std::string_view content_type,
                       std::string_view if_none_match = {}) -> Response {
     std::error_code ec;
