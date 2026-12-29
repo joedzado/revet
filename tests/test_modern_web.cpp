@@ -17,9 +17,13 @@
 #include <zlib.h>
 
 TEST_CASE("htmx script tags are deferred and support CSP nonces", "[modern-web]") {
-    CHECK(htmx::script_tag().str == R"(<script src="/_revet/htmx.js" defer></script>)");
+    CHECK(htmx::script_tag().str ==
+          R"(<meta name="htmx-config" content="{&quot;defaultSettleDelay&quot;:0}"><script src="/_revet/htmx.js" defer></script>)");
+    CHECK(htmx::script_tag("", false).str == R"(<script src="/_revet/htmx.js" defer></script>)");
     CHECK(htmx::optimistic_script_tag().str == R"(<script src="/_revet/optimistic.js" defer></script>)");
-    CHECK(htmx::script_tag("abc123").str == R"(<script src="/_revet/htmx.js" defer nonce="abc123"></script>)");
+    CHECK(htmx::script_tag("abc123").str ==
+          R"(<meta name="htmx-config" content="{&quot;defaultSettleDelay&quot;:0}"><script src="/_revet/htmx.js" defer nonce="abc123"></script>)");
+    CHECK(htmx::script_tag("abc123", false).str == R"(<script src="/_revet/htmx.js" defer nonce="abc123"></script>)");
     CHECK(htmx::attr::swap_transition().str == R"( hx-swap="innerHTML transition:true")");
     CHECK(htmx::attr::swap_transition("outerHTML").str == R"( hx-swap="outerHTML transition:true")");
 }

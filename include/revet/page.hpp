@@ -107,7 +107,7 @@ inline auto standard_head(const HeadOptions& o, std::initializer_list<Node> extr
     }
     out.append(collect_styles().str);
     if (o.htmx) {
-        out.append(htmx::script_tag(eff_nonce).str);
+        out.append(htmx::script_tag(eff_nonce, false).str);
     }
     if (o.optimistic) {
         out.append(htmx::optimistic_script_tag(eff_nonce).str);

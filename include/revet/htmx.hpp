@@ -494,12 +494,13 @@ inline auto fast_config() -> html::Node {
 }
 
 // Drop into html::head{} instead of CDN <script> tags. Deferred so they never
-// block HTML parsing or FCP/LCP.
-inline auto script_tag(std::string_view nonce = {}) -> html::Node {
-    if (!nonce.empty()) {
-        return html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer(), html::attr("nonce", nonce)};
-    }
-    return html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer()};
+// block HTML parsing or FCP/LCP. Emits defaultSettleDelay:0 unless fast=false.
+inline auto script_tag(std::string_view nonce = {}, bool fast = true) -> html::Node {
+    html::Node tag = nonce.empty()
+        ? html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer()}
+        : html::script{html::attr.src("/_revet/htmx.js"), html::attr.defer(), html::attr("nonce", nonce)};
+    if (!fast) return tag;
+    return html::fragment(fast_config(), std::move(tag));
 }
 
 // Required when using htmx::optimistic_* or any htmx::js::* op.
