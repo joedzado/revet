@@ -214,38 +214,50 @@ inline void append_quoted(std::string& out, std::string_view s) {
     const char* const all = s.data();
     const std::size_t total = s.size();
 
+    static constexpr std::array<std::uint8_t, 256> kNeedsEsc = [] constexpr -> std::array<std::uint8_t, 256> {
+        std::array<std::uint8_t, 256> t{};
+        for (unsigned c = 0; c < 0x20U; ++c) {
+            t[c] = 1;
+        }
+        t[static_cast<unsigned>('"')] = 1;
+        t[static_cast<unsigned>('\\')] = 1;
+        t[static_cast<unsigned>('<')] = 1;
+        return t;
+    }();
+
     // Fast path for clean strings (the common case): avoid 6x worst-case over-allocation and keep
     // short quoted strings inside libc++'s 22-byte SSO buffer.
     const auto find_first_special = [](const char* data, std::size_t n) noexcept -> std::size_t {
         std::size_t i = 0;
 #if defined(__ARM_NEON) || defined(__aarch64__)
-        const uint8x16_t v_sp = vdupq_n_u8(0x20);
-        const uint8x16_t v_quot = vdupq_n_u8('"');
-        const uint8x16_t v_bs = vdupq_n_u8('\\');
-        const uint8x16_t v_lt = vdupq_n_u8('<');
-        const auto match16 = [&](uint8x16_t v) noexcept -> uint8x16_t {
-            const uint8x16_t m0 = vorrq_u8(vcltq_u8(v, v_sp), vceqq_u8(v, v_quot));
-            const uint8x16_t m1 = vorrq_u8(vceqq_u8(v, v_bs), vceqq_u8(v, v_lt));
-            return vorrq_u8(m0, m1);
-        };
-        while (i + 32 <= n) {
-            const uint8x16_t m0 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)));
-            const uint8x16_t m1 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i + 16)));
-            if (vmaxvq_u8(vorrq_u8(m0, m1)) != 0) {
-                break;
+        if (n >= 16) {
+            const uint8x16_t v_sp = vdupq_n_u8(0x20);
+            const uint8x16_t v_quot = vdupq_n_u8('"');
+            const uint8x16_t v_bs = vdupq_n_u8('\\');
+            const uint8x16_t v_lt = vdupq_n_u8('<');
+            const auto match16 = [&](uint8x16_t v) noexcept -> uint8x16_t {
+                const uint8x16_t m0 = vorrq_u8(vcltq_u8(v, v_sp), vceqq_u8(v, v_quot));
+                const uint8x16_t m1 = vorrq_u8(vceqq_u8(v, v_bs), vceqq_u8(v, v_lt));
+                return vorrq_u8(m0, m1);
+            };
+            while (i + 32 <= n) {
+                const uint8x16_t m0 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)));
+                const uint8x16_t m1 = match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i + 16)));
+                if (vmaxvq_u8(vorrq_u8(m0, m1)) != 0) {
+                    break;
+                }
+                i += 32;
             }
-            i += 32;
-        }
-        while (i + 16 <= n) {
-            if (vmaxvq_u8(match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)))) != 0) {
-                break;
+            while (i + 16 <= n) {
+                if (vmaxvq_u8(match16(vld1q_u8(reinterpret_cast<const uint8_t*>(data + i)))) != 0) {
+                    break;
+                }
+                i += 16;
             }
-            i += 16;
         }
 #endif
         while (i < n) {
-            const auto u = static_cast<unsigned char>(data[i]);
-            if (u < 0x20U || u == '"' || u == '\\' || u == '<') {
+            if (kNeedsEsc[static_cast<unsigned char>(data[i])] != 0) {
                 return i;
             }
             ++i;
@@ -363,7 +375,45 @@ public:
         if (!top.object || top.after_key) {
             throw std::logic_error("json::Writer: key() outside an object");
         }
-        if (top.count++ > 0) {
+        const bool comma = (top.count++ > 0);
+        // Fast path for short clean ASCII keys (the 99% case): single write for [,]+"key":
+        if (k.size() < 32) {
+            bool clean = true;
+            for (const char ch : k) {
+                const auto u = static_cast<unsigned char>(ch);
+                if (u < 0x20U || u == '"' || u == '\\' || u == '<') {
+                    clean = false;
+                    break;
+                }
+            }
+            if (clean) {
+                const std::size_t base = out_.size();
+                const std::size_t add = (comma ? 1U : 0U) + k.size() + 3U;
+                const std::size_t need = base + add;
+                if (need > out_.capacity()) {
+                    out_.reserve(std::max({need, std::size_t{256}, out_.capacity() * 2}));
+                }
+                out_.resize_and_overwrite(need, [&](char* buf, std::size_t /*cap*/) noexcept -> std::size_t {
+                    // NOLINTBEGIN(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                    char* dst = buf + base;
+                    if (comma) {
+                        *dst++ = ',';
+                    }
+                    *dst++ = '"';
+                    if (!k.empty()) {
+                        std::memcpy(dst, k.data(), k.size());
+                        dst += k.size();
+                    }
+                    *dst++ = '"';
+                    *dst++ = ':';
+                    // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
+                    return need;
+                });
+                top.after_key = true;
+                return *this;
+            }
+        }
+        if (comma) {
             out_ += ',';
         }
         append_quoted(out_, k);
