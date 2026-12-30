@@ -220,22 +220,44 @@ auto etag_hash(std::string_view s) noexcept -> std::uint64_t {
     h ^= h >> 33U;
     return h;
 #else
-    std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<std::uint64_t>(n);
+    std::uint64_t h0 = 0x9E3779B97F4A7C15ULL ^ static_cast<std::uint64_t>(n);
+    std::uint64_t h1 = 0xBF58476D1CE4E5B9ULL;
+    std::uint64_t h2 = 0x94D049BB133111EBULL;
+    std::uint64_t h3 = 0xFF51AFD7ED558CCDULL;
+    while (n >= 32) {
+        std::uint64_t w0 = 0;
+        std::uint64_t w1 = 0;
+        std::uint64_t w2 = 0;
+        std::uint64_t w3 = 0;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        std::memcpy(&w2, p + 16, 8);
+        std::memcpy(&w3, p + 24, 8);
+        h0 = (h0 ^ w0) * 0xBF58476D1CE4E5B9ULL;
+        h1 = (h1 ^ w1) * 0x94D049BB133111EBULL;
+        h2 = (h2 ^ w2) * 0xFF51AFD7ED558CCDULL;
+        h3 = (h3 ^ w3) * 0xC4CEB9FE1A85EC53ULL;
+        p += 32;
+        n -= 32;
+    }
+    std::uint64_t h = (h0 ^ (h0 >> 33U)) ^ ((h1 ^ (h1 >> 31U)) * 0x9E3779B97F4A7C15ULL) ^
+                      ((h2 ^ (h2 >> 29U)) * 0xBF58476D1CE4E5B9ULL) ^ ((h3 ^ (h3 >> 27U)) * 0x94D049BB133111EBULL);
     while (n >= 8) {
         std::uint64_t w = 0;
         std::memcpy(&w, p, 8);
-        h ^= w;
-        h *= 0xBF58476D1CE4E5B9ULL;
+        h = (h ^ w) * 0xBF58476D1CE4E5B9ULL;
         h ^= h >> 31U;
         p += 8;
         n -= 8;
     }
     while (n > 0) {
-        h ^= *p++;
-        h *= 0x94D049BB133111EBULL;
+        h = (h ^ *p++) * 0x94D049BB133111EBULL;
         --n;
     }
-    return h ^ (h >> 31U);
+    h ^= h >> 33U;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33U;
+    return h;
 #endif
 }
 // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic,cppcoreguidelines-pro-type-reinterpret-cast)
