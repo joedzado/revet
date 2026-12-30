@@ -3,6 +3,10 @@
 
 namespace svg {
 
+template<typename T>
+concept numeric_int = std::integral<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, char> &&
+                      !std::is_same_v<T, signed char> && !std::is_same_v<T, unsigned char>;
+
 // SVG has no void elements: "<path d=...>" without "/>" stays open, and whatever
 // follows it nests inside. So leaves always self-close.
 template<html::fixed_string Tag>
@@ -60,41 +64,93 @@ struct attr_t {
     [[nodiscard]] constexpr auto width(const html::attr_value& v) const {
         return html::attr.unchecked("width", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto width(T v) const {
+        return html::attr.unchecked_int("width", v);
+    }
     [[nodiscard]] constexpr auto height(const html::attr_value& v) const {
         return html::attr.unchecked("height", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto height(T v) const {
+        return html::attr.unchecked_int("height", v);
     }
     [[nodiscard]] constexpr auto x(const html::attr_value& v) const {
         return html::attr.unchecked("x", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto x(T v) const {
+        return html::attr.unchecked_int("x", v);
+    }
     [[nodiscard]] constexpr auto y(const html::attr_value& v) const {
         return html::attr.unchecked("y", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto y(T v) const {
+        return html::attr.unchecked_int("y", v);
     }
     [[nodiscard]] constexpr auto rx(const html::attr_value& v) const {
         return html::attr.unchecked("rx", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto rx(T v) const {
+        return html::attr.unchecked_int("rx", v);
+    }
     [[nodiscard]] constexpr auto ry(const html::attr_value& v) const {
         return html::attr.unchecked("ry", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto ry(T v) const {
+        return html::attr.unchecked_int("ry", v);
     }
     [[nodiscard]] constexpr auto cx(const html::attr_value& v) const {
         return html::attr.unchecked("cx", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto cx(T v) const {
+        return html::attr.unchecked_int("cx", v);
+    }
     [[nodiscard]] constexpr auto cy(const html::attr_value& v) const {
         return html::attr.unchecked("cy", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto cy(T v) const {
+        return html::attr.unchecked_int("cy", v);
     }
     [[nodiscard]] constexpr auto r(const html::attr_value& v) const {
         return html::attr.unchecked("r", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto r(T v) const {
+        return html::attr.unchecked_int("r", v);
+    }
     [[nodiscard]] constexpr auto x1(const html::attr_value& v) const {
         return html::attr.unchecked("x1", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto x1(T v) const {
+        return html::attr.unchecked_int("x1", v);
     }
     [[nodiscard]] constexpr auto y1(const html::attr_value& v) const {
         return html::attr.unchecked("y1", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto y1(T v) const {
+        return html::attr.unchecked_int("y1", v);
+    }
     [[nodiscard]] constexpr auto x2(const html::attr_value& v) const {
         return html::attr.unchecked("x2", v.s);
     }
+    template<numeric_int T>
+    [[nodiscard]] auto x2(T v) const {
+        return html::attr.unchecked_int("x2", v);
+    }
     [[nodiscard]] constexpr auto y2(const html::attr_value& v) const {
         return html::attr.unchecked("y2", v.s);
+    }
+    template<numeric_int T>
+    [[nodiscard]] auto y2(T v) const {
+        return html::attr.unchecked_int("y2", v);
     }
 
     // Path & shape data

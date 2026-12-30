@@ -369,6 +369,28 @@ struct attr_t {
         out.push_back('"');
         return Node{raw_tag{}, std::move(out)};
     }
+
+    template<std::integral T>
+        requires(!std::is_same_v<T, bool>) && (!std::is_same_v<T, char>) && (!std::is_same_v<T, signed char>) &&
+                (!std::is_same_v<T, unsigned char>)
+    [[nodiscard]] auto unchecked_int(std::string_view name, T val) const -> Node {
+        std::string out;
+        out.resize_and_overwrite(name.size() + 28, [&](char* buf, size_t /*cap*/) noexcept -> size_t {
+            char* p = buf;
+            *p++ = ' ';
+            std::memcpy(p, name.data(), name.size());
+            p += name.size();
+            *p++ = '=';
+            *p++ = '"';
+            const auto [ptr, ec] = std::to_chars(p, p + 24, val);
+            if (ec == std::errc{}) {
+                p = ptr;
+            }
+            *p++ = '"';
+            return static_cast<size_t>(p - buf);
+        });
+        return Node{raw_tag{}, std::move(out)};
+    }
     // NOLINTEND(cppcoreguidelines-pro-bounds-pointer-arithmetic)
 
     constexpr auto operator()(std::string_view name, const attr_value& value) const -> Node {
@@ -1580,6 +1602,18 @@ public:
         return *this;
     }
 
+    template<std::size_t N>
+    auto open(const char (&tag)[N]) -> Buf& { // NOLINT(*-avoid-c-arrays)
+        constexpr std::size_t len = N - 1;
+        ensure(len + 1);
+        *cur_++ = '<';
+        if constexpr (len > 0) {
+            std::memcpy(cur_, tag, len);
+            cur_ += len;
+        }
+        return *this;
+    }
+
     auto open(std::string_view tag) -> Buf& {
         ensure(tag.size() + 1);
         *cur_++ = '<';
@@ -1600,6 +1634,20 @@ public:
         return *this;
     }
 
+    template<std::size_t N>
+    auto close(const char (&tag)[N]) -> Buf& { // NOLINT(*-avoid-c-arrays)
+        constexpr std::size_t len = N - 1;
+        ensure(len + 3);
+        *cur_++ = '<';
+        *cur_++ = '/';
+        if constexpr (len > 0) {
+            std::memcpy(cur_, tag, len);
+            cur_ += len;
+        }
+        *cur_++ = '>';
+        return *this;
+    }
+
     auto close(std::string_view tag) -> Buf& {
         ensure(tag.size() + 3);
         *cur_++ = '<';
@@ -1610,11 +1658,23 @@ public:
     }
 
     auto cls(std::string_view v) -> Buf& {
-        return attr_unchecked("class", v);
+        ensure(9);
+        std::memcpy(cur_, " class=\"", 8);
+        cur_ += 8;
+        append_escaped(v);
+        ensure(1);
+        *cur_++ = '"';
+        return *this;
     }
 
     auto id(std::string_view v) -> Buf& {
-        return attr_unchecked("id", v);
+        ensure(6);
+        std::memcpy(cur_, " id=\"", 5);
+        cur_ += 5;
+        append_escaped(v);
+        ensure(1);
+        *cur_++ = '"';
+        return *this;
     }
 
     auto href(std::string_view v) -> Buf& {
@@ -1692,6 +1752,17 @@ public:
 
     auto text(std::string_view s) -> Buf& {
         append_escaped(s);
+        return *this;
+    }
+
+    template<std::size_t N>
+    auto raw(const char (&s)[N]) -> Buf& { // NOLINT(*-avoid-c-arrays)
+        constexpr std::size_t len = N - 1;
+        if constexpr (len > 0) {
+            ensure(len);
+            std::memcpy(cur_, s, len);
+            cur_ += len;
+        }
         return *this;
     }
 
