@@ -108,9 +108,11 @@ inline auto find_first_html_special_simd(std::string_view s, size_t pos) noexcep
     }
 #endif
 
+    static constexpr std::uint64_t kHtmlSpecialMask =
+        (1ULL << '&') | (1ULL << '<') | (1ULL << '>') | (1ULL << '"') | (1ULL << '\'');
     for (; i < n; ++i) {
-        const char c = data[i];
-        if (c == '&' || c == '<' || c == '>' || c == '"' || c == '\'') {
+        const auto u = static_cast<unsigned char>(data[i]);
+        if (u < 64U && ((kHtmlSpecialMask >> u) & 1ULL) != 0) {
             return i;
         }
     }
@@ -501,8 +503,9 @@ inline auto url_decode(std::string_view str) -> std::string {
                         bits &= ~(0xFULL << (lane << 2U));
                         continue;
                     }
-                    while (cur < lane) {
-                        *out++ = data[i + cur++];
+                    if (const size_t span = lane - cur; span > 0) {
+                        std::memcpy(out, data + i + cur, span);
+                        out += span;
                     }
                     if (data[i + lane] == '+') {
                         *out++ = ' ';
@@ -524,8 +527,9 @@ inline auto url_decode(std::string_view str) -> std::string {
                     bits &= ~(0xFULL << (lane << 2U));
                 }
                 if (cur <= 16) {
-                    while (cur < 16) {
-                        *out++ = data[i + cur++];
+                    if (const size_t tail = 16 - cur; tail > 0) {
+                        std::memcpy(out, data + i + cur, tail);
+                        out += tail;
                     }
                     i += 16;
                 } else {
@@ -633,8 +637,9 @@ inline auto url_encode(std::string_view str) -> std::string {
                 size_t cur = 0;
                 while (bits != 0) {
                     const size_t lane = static_cast<size_t>(std::countr_zero(bits)) >> 2U;
-                    while (cur < lane) {
-                        *dst++ = data[i + cur++];
+                    if (const size_t span = lane - cur; span > 0) {
+                        std::memcpy(dst, data + i + cur, span);
+                        dst += span;
                     }
                     const auto c = static_cast<unsigned char>(data[i + lane]);
                     dst[0] = '%';
@@ -644,8 +649,9 @@ inline auto url_encode(std::string_view str) -> std::string {
                     cur = lane + 1;
                     bits &= ~(0xFULL << (lane << 2U));
                 }
-                while (cur < 16) {
-                    *dst++ = data[i + cur++];
+                if (const size_t tail = 16 - cur; tail > 0) {
+                    std::memcpy(dst, data + i + cur, tail);
+                    dst += tail;
                 }
                 i += 16;
             }
